@@ -74,9 +74,11 @@ fn tag(message: u16, payload: &[u8]) -> Option<FrameTag> {
             ("compact_hints", hash(0)?, Some(u32::from(piece)))
         }
         message_type::PART => ("part", hash(0)?, index(32)),
+        message_type::PART_PAYLOAD => ("part_payload", hash(0)?, index(32)),
         message_type::HAVE => ("have", hash(0)?, None),
         // The index of a request or stop is its stripe.
         message_type::WANT => ("want", hash(4)?, index(36)),
+        message_type::WANT_PAYLOAD => ("want_payload", hash(4)?, index(36)),
         message_type::STRIPE_DONE => ("stripe_done", hash(0)?, index(32)),
         message_type::BLOCK_DONE => ("block_done", hash(0)?, None),
         message_type::NO_PUSH => ("no_push", hash(0)?, None),
@@ -308,6 +310,7 @@ mod tests {
                 | Bpv1Message::NoPush { block_id }
                 | Bpv1Message::Interest(super::super::interest::Interest { block_id, .. })
                 | Bpv1Message::Part { block_id, .. }
+                | Bpv1Message::PartPayload { block_id, .. }
                 | Bpv1Message::CompactHints { block_id, .. }
                 | Bpv1Message::Have { block_id, .. } => Some(block_id.to_string()),
             };
@@ -326,7 +329,7 @@ mod tests {
             }
             kinds.extend(named.map(|tag| tag.kind));
         }
-        assert_eq!(kinds.len(), 8, "{kinds:?}");
+        assert_eq!(kinds.len(), 10, "{kinds:?}");
         assert!(encoded_tag(&[8, 0, 0]).is_none());
     }
 

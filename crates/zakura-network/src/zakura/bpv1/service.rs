@@ -67,14 +67,15 @@ use super::{
     },
     split::{Manifest, PieceFrame},
     stripe_gate::{DecodeOrder, StripeJobGate, VerificationGuard},
-    tree::{verify_part_proof, VerifiedPart},
+    tree::{verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
         UnknownParentVerdict,
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_SPLIT_STREAM_VERSION,
+        PartForm, PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
+        BPV1_SPLIT_STREAM_VERSION,
     },
 };
 use crate::zakura::{
@@ -1088,7 +1089,7 @@ impl SharedNode {
         self: &Arc<Self>,
         (work_id, block_id): (super::blocks::WorkId, block::Hash),
         coding: Coding,
-        part_root: [u8; 32],
+        (part_root, tree): ([u8; 32], Option<Arc<PartTree>>),
         (compact, known): (super::compact::Compact, Vec<Arc<super::compact::PieceHits>>),
         (normal, urgent): (DriverTx, DriverTx),
     ) {
@@ -1165,7 +1166,7 @@ impl SharedNode {
                     }
                     task::spawn_blocking_named("bpv1-compact-rebuild", move || {
                         let rebuild = Instant::now();
-                        let parts = compact.rebuild(&coding, &part_root, matches);
+                        let parts = compact.rebuild(&coding, &part_root, tree.as_ref(), matches);
                         metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
                             .record(rebuild.elapsed().as_secs_f64());
                         metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
@@ -1361,30 +1362,31 @@ impl SharedNode {
                         work_id = work_id.0, "commitment_check_started");
                     let network = node.network.clone();
                     let chain_id = node.chain_id;
-                    let ok = match task::spawn_blocking(move || {
+                    let checked = match task::spawn_blocking(move || {
                         verify_envelope_commitment(&network, Height(height), chain_id, &envelope)
                     })
                     .await
                     {
-                        Ok(ok) => ok,
+                        Ok(checked) => checked,
                         // The check ends early only by panicking on the
                         // peer's envelope or at shutdown. A rerun on the
                         // runtime worker would panic there too, so the
                         // envelope fails.
                         Err(error) => {
                             tracing::warn!(%block_id, %error, "BPv1 commitment check did not finish");
-                            false
+                            None
                         }
                     };
                     tracing::debug!(target: "bpv1_stage", %block_id,
-                        work_id = work_id.0, ok, "commitment_check_finished");
+                        work_id = work_id.0, ok = checked.is_some(), "commitment_check_finished");
                     // decision-26: admission picks the `Have` initial group
                     // among the live peers.
                     let peers: Vec<NodeId> = node.lock_sessions().keys().copied().collect();
                     let rng_seed = zakura_rt::rand::rng().random::<u64>();
                     node.drive(BlockInput::CommitmentChecked {
                         work_id,
-                        ok,
+                        ok: checked.is_some(),
+                        tree: checked.flatten(),
                         peers,
                         rng_seed,
                     });
@@ -1409,11 +1411,12 @@ impl SharedNode {
                 coding,
                 part_root,
                 compact,
+                tree,
                 known,
             } => self.start_compact(
                 (work_id, block_id),
                 coding,
-                part_root,
+                (part_root, tree),
                 (compact, known),
                 (self.driver_tx.clone(), self.driver_urgent_tx.clone()),
             ),
@@ -1426,11 +1429,11 @@ impl SharedNode {
             } => {
                 let node = Arc::clone(self);
                 drop(task::spawn_blocking_named("bpv1-hint-tree", move || {
-                    let valid = compact.checked_tree(&coding, &part_root).is_some();
+                    let tree = compact.checked_tree(&coding, &part_root).map(Arc::new);
                     node.drive(BlockInput::HintsChecked {
                         block_id,
                         work_id,
-                        valid,
+                        tree,
                         peer_states: node.collect_peer_states(),
                     });
                 }));
@@ -1716,17 +1719,16 @@ fn trace_assembled(block_id: block::Hash) {
     tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
 }
 
-/// Whether `envelope`'s coinbase commits its layout under `chain_id` at
-/// `admitted_height` (bpv1-2, check-3).
+/// The part tree that `envelope`'s hints describe, if it has any. `None` unless
+/// its coinbase commits its layout under `chain_id` at `admitted_height`
+/// (bpv1-2, check-3).
 pub(super) fn verify_envelope_commitment(
     network: &Network,
     admitted_height: Height,
     chain_id: [u8; 32],
     envelope: &MetaEnvelope,
-) -> bool {
-    let Some(header) = parse_header(&envelope.header_bytes) else {
-        return false;
-    };
+) -> Option<Option<Arc<PartTree>>> {
+    let header = parse_header(&envelope.header_bytes)?;
     let fields = CommitmentFields {
         compact: envelope.compact.clone(),
         manifest: envelope.manifest.clone(),
@@ -1736,14 +1738,15 @@ pub(super) fn verify_envelope_commitment(
         part_root: envelope.part_root,
         proposer_node: envelope.proposer_node,
     };
-    verify_commitment(
+    let (_, tree) = verify_commitment(
         network,
         admitted_height,
         &header,
         &envelope.binding,
         &fields,
     )
-    .is_ok()
+    .ok()?;
+    Some(tree.map(Arc::new))
 }
 
 /// Runs the checks on `envelope`, whose parent header is unknown, in their
@@ -2559,6 +2562,7 @@ impl Bpv1Service {
                 hint_mode: overlap.hint_mode,
                 two_suppliers: overlap.two_suppliers,
                 late_suppliers: overlap.late_suppliers,
+                tree_use: overlap.tree_use,
                 ..config.block_config(profile, have_pacing)
             }))),
             proposer: Mutex::new(memory.leased(ProposerState::new(
@@ -3488,8 +3492,9 @@ impl Session {
                     block_id,
                     stripe,
                     eligible_slots,
+                    form,
                 } => {
-                    let sent = self.serve_want(want_id, block_id, stripe, eligible_slots);
+                    let sent = self.serve_want(want_id, block_id, stripe, eligible_slots, form);
                     let done = self.state.step(
                         Instant::now(),
                         PeerInput::ServeDone(ServeDone {
@@ -3527,6 +3532,7 @@ impl Session {
         block_id: block::Hash,
         stripe: u32,
         eligible_slots: Vec<u32>,
+        form: PartForm,
     ) -> u16 {
         #[cfg(test)]
         let served = Instant::now();
@@ -3543,6 +3549,7 @@ impl Session {
                 block_id,
                 stripe,
                 part,
+                form,
             });
             // A queued part only marks the send-once record; it emits nothing.
             let _ = self.state.step(
@@ -3719,12 +3726,14 @@ impl Session {
                 want_id,
                 sent,
                 reason,
+                form,
             } => {
                 // `WantEnd` stays behind the parts it answered (bpv1-29).
                 self.data.push(DataQueueItem::WantEnd {
                     want_id,
                     sent,
                     reason,
+                    form,
                 });
             }
             PeerOutput::ServeWant { .. } => unreachable!("Session::execute serves wants"),
@@ -3743,7 +3752,11 @@ impl Session {
                         session_gen = self.state.session_gen(), "header_meta_envelope_rejected");
                 }
             }
-            PeerOutput::VerifyPart { token, payload } => {
+            PeerOutput::VerifyPart {
+                token,
+                payload,
+                tree,
+            } => {
                 // Charge the part buffer before proof and take
                 // `(coding, part_root)` from the block table's admitted descriptor.
                 // usize -> u64 widens on every supported target.
@@ -3799,7 +3812,12 @@ impl Session {
                     token,
                     self.verify_tx.clone(),
                     node.driver_tx.clone(),
-                    move || parse_and_verify_part_frame(&payload, &key, token.index),
+                    move || match tree {
+                        Some(tree) => {
+                            parse_and_verify_payload_frame(&payload, &key, &tree, token.index)
+                        }
+                        None => parse_and_verify_part_frame(&payload, &key, token.index),
+                    },
                 );
                 if immediate {
                     // Forwarded parts and replies still yield after every proof.
@@ -3986,6 +4004,7 @@ impl Written {
                 block_id,
                 stripe,
                 part,
+                ..
             } => Written::Part {
                 block_id,
                 stripe,
@@ -4023,6 +4042,7 @@ impl Written {
                 want_id,
                 sent,
                 reason,
+                ..
             } => Written::WantEnd {
                 want_id,
                 sent,
@@ -4235,6 +4255,7 @@ fn trace_control_written(msg: &Bpv1Message, peer: NodeId, session_gen: u64) {
         want_id,
         stripe,
         requested,
+        ..
     } = msg
     {
         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, want_id, stripe,
@@ -4422,11 +4443,13 @@ pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
             block_id,
             stripe,
             requested,
+            form,
         } => PeerInput::RecvWant(RecvWant {
             want_id,
             block_id,
             stripe,
             requested,
+            form,
         }),
         Bpv1Message::StripeDone { block_id, stripe } => {
             PeerInput::RecvStripeDone { block_id, stripe }
@@ -4443,18 +4466,24 @@ pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
 /// verification copies it into a verified part.
 pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
     Ok(match frame.message_type {
-        message_type::PART => {
+        message_type::PART | message_type::PART_PAYLOAD => {
             // bpv1-13: inspect only the 36-byte `(block_id, index)` prefix first.
             let prefix = read_part_prefix(&frame.payload).map_err(|_| Bpv1CloseRow::Row2Decode)?;
             PeerInput::RecvPartPrefix(RecvPartPrefix {
                 block_id: prefix.block_id,
                 index: prefix.index,
                 payload: frame.payload,
+                form: if frame.message_type == message_type::PART {
+                    PartForm::Proven
+                } else {
+                    PartForm::Payload
+                },
             })
         }
         message_type::HEADER_META
         | message_type::HAVE
         | message_type::WANT_END
+        | message_type::WANT_PAYLOAD_END
         | message_type::COMPACT_HINTS => {
             match decode_frame::<Bpv1Message>(&frame) {
                 Ok(msg @ Bpv1Message::HeaderMeta { .. }) => {
@@ -4492,6 +4521,7 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                     want_id,
                     sent,
                     reason,
+                    ..
                 }) => PeerInput::RecvWantEnd(RecvWantEnd {
                     want_id,
                     sent,
@@ -4786,6 +4816,24 @@ pub(super) fn parse_and_verify_part_frame(
     .ok()
 }
 
+/// Parses a `PartPayload` frame payload and verifies it for `expected_index`
+/// against the block's checked `tree`. Returns `None` for any malformed or
+/// different part.
+pub(super) fn parse_and_verify_payload_frame(
+    payload: &[u8],
+    key: &PartProofKey,
+    tree: &Arc<PartTree>,
+    expected_index: u32,
+) -> Option<VerifiedPart> {
+    let mut reader = BoundedReader::new(payload);
+    let (_block_id, index) = reader.read::<(BlockHash, LeU32)>().ok()?;
+    if index != expected_index || tree.root() != key.part_root {
+        return None;
+    }
+    let wire_payload = reader.bytes(reader.remaining(), "part_payload").ok()?;
+    verify_tree_part(&key.coding, &key.enc_id, tree, index, wire_payload).ok()
+}
+
 /// Parses `bytes` as exactly one block header, with no trailing bytes.
 pub(super) fn parse_header(bytes: &[u8]) -> Option<Header> {
     let mut slice = bytes;
@@ -4870,6 +4918,7 @@ impl Session {
                         block_id,
                         stripe,
                         requested,
+                        ..
                     } = msg.as_ref()
                     {
                         // The trace keeps the RTT and rate the planner used.
@@ -5482,6 +5531,7 @@ mod tests {
                 ok: true,
                 peers: vec![peer],
                 rng_seed: 0,
+                tree: None,
             },
             // An empty result still frees its job's scratch.
             BlockInput::CompactDone {
@@ -6446,7 +6496,7 @@ mod compact_tests {
             handle.node.start_compact(
                 (WorkId(u64::MAX), block::Hash([0; 32])),
                 envelope.coding,
-                envelope.part_root,
+                (envelope.part_root, None),
                 (envelope.compact.clone().unwrap(), Vec::new()),
                 (DriverTx(normal), DriverTx(urgent)),
             );

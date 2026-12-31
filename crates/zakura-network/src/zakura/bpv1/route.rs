@@ -265,6 +265,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
             stripe,
             requested,
             arrival,
+            tree,
         } => BlockRoute::Peer {
             peer,
             session_gen: Some(session_gen),
@@ -273,6 +274,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 stripe,
                 requested,
                 arrival,
+                tree,
             }),
         },
         BlockOutput::Interest {

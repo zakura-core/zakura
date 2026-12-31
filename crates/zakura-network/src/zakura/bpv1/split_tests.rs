@@ -21,7 +21,7 @@ use super::{
         sample_manifest, HintMode, Manifest, PieceFrame, Pieces, MAX_PIECES, MAX_PIECE_ENTRIES,
     },
     test_support::{admit_meta, build_large_v6_tx, make_envelope, node_id},
-    tree::VerifiedPart,
+    tree::{TreeUse, VerifiedPart},
     wire::{BPV1_CONTROL_KIND, BPV1_DATA_KIND},
     *,
 };
@@ -539,13 +539,13 @@ impl Table {
             } = output
             {
                 assert!(self.table.split_hints(&block_id).is_none());
-                let valid = compact.checked_tree(&coding, &part_root).is_some();
+                let tree = compact.checked_tree(&coding, &part_root).map(Arc::new);
                 let checked = self.table.step(
                     self.now,
                     BlockInput::HintsChecked {
                         block_id,
                         work_id,
-                        valid,
+                        tree,
                         peer_states: vec![],
                     },
                 );
@@ -642,10 +642,12 @@ fn only_the_current_table_check_can_publish_hints() {
     assert_eq!(case.table.retained_bytes(), before);
     // A session that joins during the check gets every piece.
     assert_eq!(case.table.held_hints(&id()).len(), case.frames.len());
+    let tree = compact.checked_tree(&encoded.coding, &encoded.part_root);
+    let tree = tree.map(Arc::new);
     let reply = |work_id| BlockInput::HintsChecked {
         block_id: id(),
         work_id,
-        valid: true,
+        tree: tree.clone(),
         peer_states: vec![],
     };
     let stale = case
@@ -711,26 +713,30 @@ fn split_blocks_cross_the_mesh_like_compact_ones() {
         ("one miss", |_, tx| tx != 40, 14..15, ms(120)),
         ("empty pools", |node, _| node == 0, 0..2 * 7 * 62, ms(520)),
     ] {
-        for (ctrl, hint_mode, two_suppliers, late_suppliers) in [
-            (ms(1), HintMode::Buffer, false, false),
-            (ms(20), HintMode::Buffer, false, false),
-            (ms(35), HintMode::Buffer, false, false),
-            (ms(20), HintMode::Lookup, false, false),
-            (ms(20), HintMode::Forward, false, false),
-            (ms(20), HintMode::Forward, true, false),
-            (ms(20), HintMode::Forward, false, true),
+        let check = TreeUse::Check;
+        for (ctrl, hint_mode, two_suppliers, late_suppliers, tree_use) in [
+            (ms(1), HintMode::Buffer, false, false, check),
+            (ms(20), HintMode::Buffer, false, false, check),
+            (ms(35), HintMode::Buffer, false, false, check),
+            (ms(20), HintMode::Lookup, false, false, check),
+            (ms(20), HintMode::Forward, false, false, check),
+            (ms(20), HintMode::Forward, true, false, check),
+            (ms(20), HintMode::Forward, false, true, check),
+            (ms(20), HintMode::Forward, false, false, TreeUse::Keep),
+            (ms(20), HintMode::Forward, false, false, TreeUse::Pull),
         ] {
             let config = BlockConfig {
                 hint_mode,
                 two_suppliers,
                 late_suppliers,
+                tree_use,
                 ..BlockConfig::for_profile(Profile::W2)
             };
             let run = PoolMesh::run_split((16, config), ctrl, pooled);
             let slowest = run.times().into_iter().max().unwrap();
             assert!(
                 slowest < limit,
-                "{name}: {slowest:?} with {hint_mode:?}, suppliers {two_suppliers} {late_suppliers} and control {ctrl:?}"
+                "{name}: {slowest:?} with {hint_mode:?}, suppliers {two_suppliers} {late_suppliers}, {tree_use:?} and control {ctrl:?}"
             );
             assert!(
                 parts.contains(&run.parts()),

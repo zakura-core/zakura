@@ -37,7 +37,7 @@ use super::{
         node_id, pair, ports, regtest_nu7, regtest_nu7_at, solved_block, start, wait_until,
         ScriptedVerifier,
     },
-    wire::{BPV1_CONTROL_KIND, BPV1_DATA_KIND, PROPAGATION_DEPTH, ZAKURA_CAP_BPV1},
+    wire::{PartForm, BPV1_CONTROL_KIND, BPV1_DATA_KIND, PROPAGATION_DEPTH, ZAKURA_CAP_BPV1},
 };
 use crate::{
     config::Config,
@@ -1190,6 +1190,7 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
             block_id,
             stripe: 0,
             part: part.clone(),
+            form: PartForm::Proven,
         });
     }
     // The writer hands frames on until the reader's queue is full.
@@ -1227,6 +1228,7 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
             block_id,
             stripe: 0,
             part: part.clone(),
+            form: PartForm::Proven,
         });
     }
     writer.push(DataQueueItem::Have {
@@ -1239,6 +1241,7 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         want_id: 1,
         sent: 3,
         reason: WantEndReason::Served,
+        form: PartForm::Proven,
     });
 
     // The first part fills the channel; the second waits for the reader.
@@ -1288,7 +1291,9 @@ fn compact_proposal_respects_the_transaction_limit() {
     let limit = super::compact::MAX_AFTER_COINBASE;
     if limit > 1024 {
         for bytes in [32_000_000, 64_000_000, 128_000_000, 256_000_000] {
-            if bytes > zakura_chain::block::MAX_BLOCK_BYTES { continue; }
+            if bytes > zakura_chain::block::MAX_BLOCK_BYTES {
+                continue;
+            }
             let count = (bytes / 7990) as u32;
             let coding = Profile::W2.derive_coding(bytes, count + 1).unwrap();
             assert!(Compact::should_propose(&coding));
@@ -1405,6 +1410,7 @@ async fn a_reply_overtakes_a_holder_push_without_waves() {
         want_id: 7,
         sent: 0,
         reason: WantEndReason::Served,
+        form: PartForm::Proven,
     });
     tokio::spawn(async move {
         while let Some(queued) = receiver.recv().await {
@@ -1444,6 +1450,7 @@ async fn cancelling_a_queued_push_removes_its_flag() {
         want_id: 1,
         sent: 0,
         reason: WantEndReason::Served,
+        form: PartForm::Proven,
     });
     for index in [0, 1, n, n + 1] {
         writer.push(DataQueueItem::FlaggedPart {

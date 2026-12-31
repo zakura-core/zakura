@@ -19,9 +19,10 @@ use zakura_chain::block::MAX_BLOCK_BYTES;
 use zakura_node_services::block_memory::MAX_DECODED_BLOCK_BYTES;
 
 use super::{
-    blocks::BlockTable,
+    blocks::{BlockConfig, BlockTable},
     codec::{coder_holders, coder_work_bytes, encode_work_bytes},
     config::{ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES},
+    overlap::overlap,
     peer::EARLY_CONTROL_BYTES,
     profile::{Profile, PART_PROOF_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH},
     proposer::{ProposerState, MAX_PREPARED_ENCODINGS},
@@ -80,7 +81,10 @@ impl PropagationReserve {
     /// stripe checks code on `coding_threads` threads
     /// ([`coding_threads`](super::codec::coding_threads)).
     pub fn new(config: &ZakuraBpv1Config, profile: Profile, coding_threads: usize) -> Self {
-        let block_config = config.block_config(profile, Default::default());
+        let block_config = BlockConfig {
+            tree_use: overlap().tree_use,
+            ..config.block_config(profile, Default::default())
+        };
         let coding = profile.max_coding();
         // Widening usize to u64 is lossless on supported targets.
         let encodes = MAX_PREPARED_ENCODINGS as u64 + 1;

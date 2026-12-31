@@ -341,6 +341,7 @@ pub(super) fn commitment_ok(
             ok: true,
             peers: Vec::new(),
             rng_seed: 0,
+            tree: None,
         },
     )
 }
@@ -6678,6 +6679,7 @@ fn offer_child(
             ok: true,
             peers: Vec::new(),
             rng_seed: 7,
+            tree: None,
         },
     );
     merge_step(&mut offered, checked);
@@ -7393,6 +7395,7 @@ fn every_admission_exit_releases_the_early_claim() {
             ok: false,
             peers: Vec::new(),
             rng_seed: 0,
+            tree: None,
         },
     );
     apply_claims(&claims, t0, &failed);

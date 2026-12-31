@@ -20,8 +20,8 @@ use super::{
         AcceptingHeaderAdmission,
     },
     wire::{
-        message_type, Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason, BPV1_STREAMS,
-        ZAKURA_CAP_BPV1,
+        message_type, Bpv1Message, HaveFlags, HaveForm, PartForm, WantBitmap, WantEndReason,
+        BPV1_STREAMS, ZAKURA_CAP_BPV1,
     },
 };
 use crate::{
@@ -79,6 +79,7 @@ impl StreamConformance for Bpv1Conformance {
                     block_id: block_for_exchange(exchange),
                     stripe: 0,
                     requested,
+                    form: PartForm::Proven,
                 }
             }
             message_type::STRIPE_DONE => Bpv1Message::StripeDone {
@@ -107,6 +108,7 @@ impl StreamConformance for Bpv1Conformance {
                 want_id: exchange.wrapping_add(1),
                 sent: 1,
                 reason: WantEndReason::Served,
+                form: PartForm::Proven,
             },
             other => unreachable!("bpv1 declares seven message kinds, got {other}"),
         }
@@ -118,6 +120,7 @@ impl StreamConformance for Bpv1Conformance {
                 want_id.wrapping_sub(1)
             }
             Bpv1Message::Part { block_id, .. }
+            | Bpv1Message::PartPayload { block_id, .. }
             | Bpv1Message::Have { block_id, .. }
             | Bpv1Message::StripeDone { block_id, .. }
             | Bpv1Message::BlockDone { block_id }
@@ -376,6 +379,7 @@ async fn send_want(
         block_id,
         stripe: 0,
         requested,
+        form: PartForm::Proven,
     };
     raw.send(CONTROL, &encode_frame(&want)?).await
 }
@@ -444,6 +448,7 @@ async fn assert_session_open(raw: &mut RawLayoutPeer, want_id: u32) -> Result<()
                 want_id: id,
                 sent: 0,
                 reason: WantEndReason::UnknownBlock,
+                ..
             } if id == want_id => return Ok(()),
             Bpv1Message::HeaderMeta { .. }
             | Bpv1Message::Part { .. }
@@ -517,6 +522,7 @@ async fn close_2_zero_want_id_closes_the_connection() -> Result<(), BoxError> {
             requested.set(0);
             requested
         },
+        form: PartForm::Proven,
     })?;
     zero.payload[..4].fill(0);
     raw.send(CONTROL, &zero).await?;

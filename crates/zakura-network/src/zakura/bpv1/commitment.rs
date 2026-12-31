@@ -34,7 +34,7 @@ use zakura_quic::NodeId;
 
 use super::{
     profile::{Coding, W2_MAX_COINBASE_BYTES},
-    tree::{Bpv1Hash, COMMIT},
+    tree::{Bpv1Hash, PartTree, COMMIT},
 };
 
 /// Exact 5-byte prefix of a version-01 commitment script:
@@ -187,14 +187,15 @@ pub const fn expected_tx_path_depth(tx_count: u32) -> usize {
 }
 
 /// Verifies a `HeaderMeta`'s coinbase commitment binding against an already
-/// headerchain-admitted header (bpv1-2, decision-9).
+/// headerchain-admitted header (bpv1-2, decision-9). Returns the coinbase and
+/// the part tree that the fields' hints describe.
 pub fn verify_commitment(
     network: &Network,
     admitted_height: Height,
     header: &Header,
     binding: &CoinbaseBinding,
     fields: &CommitmentFields,
-) -> Result<Transaction, CommitmentError> {
+) -> Result<(Transaction, Option<PartTree>), CommitmentError> {
     // decision-9: post-NU7 blocks only (v6 coinbases under NU5+ hashBlockCommitments).
     if NetworkUpgrade::current(network, admitted_height) < NetworkUpgrade::Nu7 {
         return Err(CommitmentError::UnsupportedNetworkUpgrade);
@@ -221,21 +222,20 @@ pub fn verify_commitment(
         return Err(CommitmentError::CommitmentHashMismatch);
     }
 
+    let mut tree = None;
     if let Some(manifest) = &fields.manifest {
         // The hints follow, and each one verifies against the manifest.
         if !manifest.fits(&fields.coding) {
             return Err(CommitmentError::InvalidCompact);
         }
     } else if let Some(data) = &fields.compact {
-        if data
-            .tree(&fields.coding)
-            .is_none_or(|tree| tree.root() != fields.part_root)
-        {
+        tree = data.checked_tree(&fields.coding, &fields.part_root);
+        if tree.is_none() {
             return Err(CommitmentError::InvalidCompact);
         }
     }
 
-    Ok(coinbase)
+    Ok((coinbase, tree))
 }
 
 /// check-2: decodes the binding's coinbase and checks that its txid at index 0

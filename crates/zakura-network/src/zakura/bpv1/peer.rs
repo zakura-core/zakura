@@ -18,10 +18,11 @@ use super::{
     paths::{Arrival, RateSample},
     profile::{Coding, Profile, W2_MAX_HAVE_INDICES},
     split::{PieceFrame, MAX_PIECES},
-    tree::VerifiedPart,
+    tree::{PartTree, VerifiedPart},
     wire::{
-        part_payload_len, Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason,
-        BPV1_CONTROL_KIND, BPV1_DATA_KIND, HAVE_FLUSH_INTERVAL, MAX_WANTS_INFLIGHT, PART_RULE,
+        bare_part_payload_len, part_payload_len, Bpv1Message, HaveFlags, HaveForm, PartForm,
+        WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, HAVE_FLUSH_INTERVAL,
+        MAX_WANTS_INFLIGHT, PART_RULE,
     },
 };
 
@@ -256,6 +257,8 @@ pub struct RecvPartPrefix {
     /// Whole `Part` frame payload. Its length is the frame's
     /// early-record charge.
     pub payload: Vec<u8>,
+    /// Whether the frame has a proof.
+    pub form: PartForm,
 }
 
 /// Inbound `CompactHints` decoded on the data stream.
@@ -296,6 +299,8 @@ pub struct PullGranted {
     pub requested: WantBitmap,
     /// `PeerPaths`' arrival estimate for the last requested part (decision-12).
     pub arrival: Arrival,
+    /// The block's checked part tree, if the parts can come without proofs.
+    pub tree: Option<Arc<PartTree>>,
 }
 
 /// One proposer seed for this peer (decision-19).
@@ -404,6 +409,8 @@ pub struct RecvWant {
     pub stripe: u32,
     /// Exact requested indices.
     pub requested: WantBitmap,
+    /// Whether the parts go with their proofs.
+    pub form: PartForm,
 }
 
 /// Server queued a part in answer to an admitted `RecvWant`.
@@ -682,6 +689,8 @@ pub enum PeerOutput {
         sent: u16,
         /// End reason.
         reason: WantEndReason,
+        /// How the `Want` asked for its parts.
+        form: PartForm,
     },
     /// Forward a decoded `HeaderMeta` to `BlockTable` for headerchain admission.
     SubmitHeaderMeta {
@@ -694,8 +703,10 @@ pub enum PeerOutput {
     VerifyPart {
         /// Completion token.
         token: PartToken,
-        /// Whole `Part` frame payload to parse and verify.
+        /// Whole `Part` or `PartPayload` frame payload to parse and verify.
         payload: Vec<u8>,
+        /// The checked tree that a `PartPayload` verifies against.
+        tree: Option<Arc<PartTree>>,
     },
     /// Hand a verified part to `BlockTable`.
     InsertPart {
@@ -733,6 +744,8 @@ pub enum PeerOutput {
         stripe: u32,
         /// Eligible stripe-relative slots (filtered for send-once & peer view).
         eligible_slots: Vec<u32>,
+        /// Whether the parts go with their proofs.
+        form: PartForm,
     },
     /// Cancel the queued unsent push of part `index` of `block_id`: the peer
     /// announced or sent the part meanwhile.
@@ -1271,6 +1284,9 @@ struct OutgoingWant {
     block_id: block::Hash,
     stripe: u32,
     requested: WantBitmap,
+    /// The checked tree that the parts verify against, held until the `Want`
+    /// ends. `None` if they come with their proofs.
+    tree: Option<Arc<PartTree>>,
     /// Requested slots delivered under this `Want`. Its count is the parts
     /// attributed to the `Want`.
     received: WantBitmap,
@@ -1286,6 +1302,14 @@ struct OutgoingWant {
 }
 
 impl OutgoingWant {
+    /// Whether the peer still owes `slot` of `stripe` under this `Want`.
+    fn owes(&self, block_id: &block::Hash, stripe: u32, slot: u32) -> bool {
+        self.block_id == *block_id
+            && self.stripe == stripe
+            && self.requested.contains(slot)
+            && !self.received.contains(slot)
+    }
+
     /// Requested slots not yet delivered.
     fn unreceived_slots(&self) -> Vec<u32> {
         self.requested
@@ -1300,6 +1324,7 @@ struct IncomingWant {
     block_id: block::Hash,
     stripe: u32,
     requested: WantBitmap,
+    form: PartForm,
 }
 
 #[derive(Clone, Debug)]
@@ -1814,11 +1839,13 @@ impl PeerState {
         reason: WantEndReason,
         step: &mut PeerStep,
     ) {
+        let form = want.form;
         self.unwritten_ends.push_back((want_id, want));
         step.outputs.push(PeerOutput::SendWantEnd {
             want_id,
             sent,
             reason,
+            form,
         });
     }
 
@@ -2017,6 +2044,15 @@ impl PeerState {
 
         // 2. Unadmitted block -> hold, drop, or close 21 (bpv1-14).
         let Some(block) = self.blocks.get(&block_id) else {
+            if prefix.form == PartForm::Payload {
+                // Only a `Want` for an admitted block asks for it.
+                self.close_protocol(
+                    BPV1_DATA_KIND,
+                    Bpv1CloseRow::Row21DataBeforeHeaderMeta,
+                    step,
+                );
+                return;
+            }
             self.recv_unadmitted(now, EarlyDataKind::Part(prefix), step);
             return;
         };
@@ -2027,7 +2063,11 @@ impl PeerState {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
             return;
         };
-        if part_payload_len(&block.coding, index) != Some(prefix.payload.len()) {
+        let expected = match prefix.form {
+            PartForm::Proven => part_payload_len(&block.coding, index),
+            PartForm::Payload => bare_part_payload_len(&block.coding, index),
+        };
+        if expected != Some(prefix.payload.len()) {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row13BadPartIndexOrProof, step);
             return;
         }
@@ -2050,7 +2090,17 @@ impl PeerState {
         // arrival (bpv1-60). No `Want` names such a stripe, so the part
         // cannot be a `Want`'s.
         let lost_push = !flagged && block.lost_push_open(stripe, self.remote_node);
-        let auth = if flagged || lost_push {
+        let mut tree = None;
+        let auth = if prefix.form == PartForm::Payload {
+            // Only a `Want` that holds the tree asks for a part without proof.
+            let want = self
+                .wants_out
+                .iter()
+                .find(|(_, w)| w.owes(&block_id, stripe, slot));
+            tree = want.and_then(|(_, w)| w.tree.clone());
+            want.filter(|_| tree.is_some())
+                .map(|(&want_id, _)| PartAuth::Want(want_id))
+        } else if flagged || lost_push {
             Some(if self.remote_node == block.proposer_node {
                 PartAuth::Seed
             } else {
@@ -2059,12 +2109,7 @@ impl PeerState {
         } else {
             self.wants_out
                 .iter()
-                .find(|(_, w)| {
-                    w.block_id == block_id
-                        && w.stripe == stripe
-                        && w.requested.contains(slot)
-                        && !w.received.contains(slot)
-                })
+                .find(|(_, w)| w.owes(&block_id, stripe, slot))
                 .map(|(&want_id, _)| PartAuth::Want(want_id))
         };
 
@@ -2154,6 +2199,7 @@ impl PeerState {
         step.outputs.push(PeerOutput::VerifyPart {
             token,
             payload: prefix.payload,
+            tree,
         });
     }
 
@@ -2527,7 +2573,13 @@ impl PeerState {
             stripe,
             requested,
             arrival,
+            tree,
         } = grant;
+        let tree = tree.filter(|_| self.config.split);
+        let form = match &tree {
+            Some(_) => PartForm::Payload,
+            None => PartForm::Proven,
+        };
         let reject_with = |step: &mut PeerStep, reason: ReleaseReason| {
             let slots: Vec<u32> = requested.iter().collect();
             if !slots.is_empty() {
@@ -2621,6 +2673,7 @@ impl PeerState {
                 block_id,
                 stripe,
                 requested,
+                tree,
                 received: WantBitmap::EMPTY,
                 sent_at: now,
                 arrived: None,
@@ -2638,6 +2691,7 @@ impl PeerState {
                 block_id,
                 stripe,
                 requested,
+                form,
             })));
     }
 
@@ -2858,6 +2912,7 @@ impl PeerState {
             block_id,
             stripe,
             requested,
+            form,
         } = want;
         // The decoder already rejected a zero `want_id` and an empty bitmap.
         // bpv1-28 / close-9: reused live want_id. A `Want` whose end this
@@ -2899,6 +2954,7 @@ impl PeerState {
             block_id,
             stripe,
             requested,
+            form,
         };
         // Reservation messages never enter early record: unknown or retired blocks
         // end immediately with sent = 0 (bpv1-29).
@@ -2946,6 +3002,7 @@ impl PeerState {
             block_id,
             stripe,
             eligible_slots,
+            form,
         });
     }
 

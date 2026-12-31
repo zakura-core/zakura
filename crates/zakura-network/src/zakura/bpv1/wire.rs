@@ -91,6 +91,12 @@ pub mod message_type {
     pub const COMPACT_HINTS: u16 = 14;
     /// `Interest` (control, Announcement, version 4 only).
     pub const INTEREST: u16 = 15;
+    /// `WantPayload` (control, Request, version 4 only).
+    pub const WANT_PAYLOAD: u16 = 16;
+    /// `PartPayload` (data, Response, version 4 only).
+    pub const PART_PAYLOAD: u16 = 17;
+    /// `WantPayloadEnd` (data, Response, version 4 only).
+    pub const WANT_PAYLOAD_END: u16 = 18;
 }
 
 /// Exact-index 11-byte bitmap carried by `Want` (decision-14).
@@ -510,6 +516,22 @@ pub fn part_payload_len(coding: &Coding, index: u32) -> Option<usize> {
     Some(32 + 4 + 1 + 32 * coding.tree_depth() + wire_len)
 }
 
+/// Exact `PartPayload` frame payload length for `index` under `coding`.
+pub fn bare_part_payload_len(coding: &Coding, index: u32) -> Option<usize> {
+    // Widening u32 to usize is lossless on supported targets.
+    Some(32 + 4 + coding.wire_len(index)? as usize)
+}
+
+/// How a `Want` asks for its parts, and how they come.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum PartForm {
+    /// Each part with its proof.
+    #[default]
+    Proven,
+    /// Each part without its proof. The requester holds the checked tree.
+    Payload,
+}
+
 /// `Have` flag bit 0: the sender pushes the listed parts behind this `Have`
 /// on the same data stream (decision-24).
 pub const HAVE_FLAG_PUSH: u8 = 0b0000_0001;
@@ -925,6 +947,7 @@ type BlockDonePayload = BlockHash;
 type NoPushPayload = BlockHash;
 type InterestPayload = (BlockHash, LeU32, InterestOpItem);
 type PartPayload = (BlockHash, LeU32, PartSiblings, PartPayloadItem);
+type BarePartPayload = (BlockHash, LeU32, PartPayloadItem);
 type HavePayload = (BlockHash, HaveIndicesItem);
 type WantEndPayload = (NonZeroLeU32, LeU16, U8);
 
@@ -976,6 +999,18 @@ pub const WANT_RULE: MessageRule = MessageRule {
     },
 };
 
+/// `WantPayload` message rule: a `Want` whose sender holds the block's checked
+/// part tree, so the parts come without proofs. It shares the `Want` bounds.
+pub const WANT_PAYLOAD_RULE: MessageRule = MessageRule {
+    name: "want-payload",
+    message_type: message_type::WANT_PAYLOAD,
+    payload: PayloadLen::of::<WantPayload>(),
+    role: MessageRole::Request {
+        max_in_flight: MAX_WANTS_INFLIGHT,
+        cadence: None,
+    },
+};
+
 /// `StripeDone` message rule.
 pub const STRIPE_DONE_RULE: MessageRule = MessageRule {
     name: "stripe-done",
@@ -1018,6 +1053,18 @@ pub const PART_RULE: MessageRule = MessageRule {
     },
 };
 
+/// `PartPayload` message rule: a part without its proof, in answer to a
+/// `WantPayload`. The `WantPayloadEnd` that follows ends the exchange.
+pub const PART_PAYLOAD_RULE: MessageRule = MessageRule {
+    name: "part-payload",
+    message_type: message_type::PART_PAYLOAD,
+    payload: PayloadLen::of::<BarePartPayload>(),
+    role: MessageRole::Response {
+        request: message_type::WANT_PAYLOAD,
+        ends_exchange: false,
+    },
+};
+
 /// `Have` message rule.
 pub const HAVE_RULE: MessageRule = MessageRule {
     name: "have",
@@ -1035,6 +1082,17 @@ pub const WANT_END_RULE: MessageRule = MessageRule {
     payload: PayloadLen::of::<WantEndPayload>(),
     role: MessageRole::Response {
         request: message_type::WANT,
+        ends_exchange: true,
+    },
+};
+
+/// `WantPayloadEnd` message rule: a `WantEnd` for a `WantPayload`.
+pub const WANT_PAYLOAD_END_RULE: MessageRule = MessageRule {
+    name: "want-payload-end",
+    message_type: message_type::WANT_PAYLOAD_END,
+    payload: PayloadLen::of::<WantEndPayload>(),
+    role: MessageRole::Response {
+        request: message_type::WANT_PAYLOAD,
         ends_exchange: true,
     },
 };
@@ -1194,6 +1252,7 @@ pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
             NO_PUSH_RULE,
             HEADER_ANNOUNCE_RULE,
             INTEREST_RULE,
+            WANT_PAYLOAD_RULE,
         ]),
         ..BPV1_STREAMS[0]
     },
@@ -1206,6 +1265,8 @@ pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
             PART_RULE,
             HAVE_RULE,
             WANT_END_RULE,
+            PART_PAYLOAD_RULE,
+            WANT_PAYLOAD_END_RULE,
         ]),
         ..BPV1_STREAMS[1]
     },
@@ -1324,6 +1385,8 @@ pub enum Bpv1Message {
         stripe: u32,
         /// Exact stripe-relative indices requested.
         requested: WantBitmap,
+        /// Whether the parts come with their proofs.
+        form: PartForm,
     },
     /// Sender holds `k` verified parts of `stripe`.
     StripeDone {
@@ -1356,6 +1419,15 @@ pub enum Bpv1Message {
         /// The payload's first `wire_len(index)` bytes (decision-18).
         payload: Vec<u8>,
     },
+    /// One coded part without its proof.
+    PartPayload {
+        /// Block consensus hash.
+        block_id: block::Hash,
+        /// Wire part index.
+        index: u32,
+        /// The payload, `wire_len(index)` bytes.
+        payload: Vec<u8>,
+    },
     /// Strictly increasing list of verified part indices held by the sender.
     Have {
         /// Block consensus hash.
@@ -1375,6 +1447,8 @@ pub enum Bpv1Message {
         sent: u16,
         /// Reason the `Want` ended.
         reason: WantEndReason,
+        /// How the `Want` asked for its parts.
+        form: PartForm,
     },
 }
 
@@ -1392,6 +1466,9 @@ impl WireMessage for Bpv1Message {
         HEADER_ANNOUNCE_RULE,
         COMPACT_HINTS_RULE,
         INTEREST_RULE,
+        WANT_PAYLOAD_RULE,
+        PART_PAYLOAD_RULE,
+        WANT_PAYLOAD_END_RULE,
     ];
 
     fn message_type(&self) -> u16 {
@@ -1399,14 +1476,29 @@ impl WireMessage for Bpv1Message {
             Self::HeaderMeta { .. } => message_type::HEADER_META,
             Self::HeaderAnnounce { .. } => message_type::HEADER_ANNOUNCE,
             Self::CompactHints { .. } => message_type::COMPACT_HINTS,
-            Self::Want { .. } => message_type::WANT,
+            Self::Want {
+                form: PartForm::Proven,
+                ..
+            } => message_type::WANT,
+            Self::Want {
+                form: PartForm::Payload,
+                ..
+            } => message_type::WANT_PAYLOAD,
             Self::StripeDone { .. } => message_type::STRIPE_DONE,
             Self::BlockDone { .. } => message_type::BLOCK_DONE,
             Self::NoPush { .. } => message_type::NO_PUSH,
             Self::Interest(_) => message_type::INTEREST,
             Self::Part { .. } => message_type::PART,
+            Self::PartPayload { .. } => message_type::PART_PAYLOAD,
             Self::Have { .. } => message_type::HAVE,
-            Self::WantEnd { .. } => message_type::WANT_END,
+            Self::WantEnd {
+                form: PartForm::Proven,
+                ..
+            } => message_type::WANT_END,
+            Self::WantEnd {
+                form: PartForm::Payload,
+                ..
+            } => message_type::WANT_PAYLOAD_END,
         }
     }
 
@@ -1456,6 +1548,7 @@ impl WireMessage for Bpv1Message {
                 block_id,
                 stripe,
                 requested,
+                ..
             } => WantPayload::encode(&(*want_id, *block_id, *stripe, *requested), out),
             Self::StripeDone { block_id, stripe } => {
                 StripeDonePayload::encode(&(*block_id, *stripe), out)
@@ -1467,6 +1560,15 @@ impl WireMessage for Bpv1Message {
                 stripe,
                 op,
             }) => InterestPayload::encode(&(*block_id, *stripe, *op), out),
+            Self::PartPayload {
+                block_id,
+                index,
+                payload,
+            } => {
+                BlockHash::encode(block_id, out)?;
+                LeU32::encode(index, out)?;
+                PartPayloadItem::encode(payload, out)
+            }
             Self::Part {
                 block_id,
                 index,
@@ -1492,6 +1594,7 @@ impl WireMessage for Bpv1Message {
                 want_id,
                 sent,
                 reason,
+                ..
             } => WantEndPayload::encode(&(*want_id, *sent, *reason as u8), out),
         }
     }
@@ -1533,13 +1636,18 @@ impl WireMessage for Bpv1Message {
                     bytes,
                 }
             }
-            message_type::WANT => {
+            message_type::WANT | message_type::WANT_PAYLOAD => {
                 let (want_id, block_id, stripe, requested) = reader.read::<WantPayload>()?;
                 Self::Want {
                     want_id,
                     block_id,
                     stripe,
                     requested,
+                    form: if message_type == message_type::WANT {
+                        PartForm::Proven
+                    } else {
+                        PartForm::Payload
+                    },
                 }
             }
             message_type::STRIPE_DONE => {
@@ -1569,6 +1677,14 @@ impl WireMessage for Bpv1Message {
                     payload,
                 }
             }
+            message_type::PART_PAYLOAD => {
+                let (block_id, index, payload) = reader.read::<BarePartPayload>()?;
+                Self::PartPayload {
+                    block_id,
+                    index,
+                    payload,
+                }
+            }
             message_type::HAVE => {
                 let (block_id, (flags, form, indices)) = reader.read::<HavePayload>()?;
                 Self::Have {
@@ -1578,12 +1694,17 @@ impl WireMessage for Bpv1Message {
                     indices,
                 }
             }
-            message_type::WANT_END => {
+            message_type::WANT_END | message_type::WANT_PAYLOAD_END => {
                 let (want_id, sent, reason) = reader.read::<WantEndPayload>()?;
                 Self::WantEnd {
                     want_id,
                     sent,
                     reason: WantEndReason::from_u8(reason)?,
+                    form: if message_type == message_type::WANT_END {
+                        PartForm::Proven
+                    } else {
+                        PartForm::Payload
+                    },
                 }
             }
             other => return Err(WireError::UnknownMessageType(other)),
@@ -1596,6 +1717,7 @@ impl WireMessage for Bpv1Message {
             message_type::HEADER_ANNOUNCE => HeaderAnnouncePayload::max_heap_bytes(payload_len),
             message_type::COMPACT_HINTS => CompactHintsPayload::max_heap_bytes(payload_len),
             message_type::PART => PartPayload::max_heap_bytes(payload_len),
+            message_type::PART_PAYLOAD => BarePartPayload::max_heap_bytes(payload_len),
             message_type::HAVE => HavePayload::max_heap_bytes(payload_len),
             _ => 0,
         }
@@ -1628,6 +1750,8 @@ pub enum DataQueueItem {
         stripe: u32,
         /// The verified part to write. Its payload is shared with `BlockTable`.
         part: VerifiedPart,
+        /// Whether the part goes with its proof.
+        form: PartForm,
     },
     /// A pushed part and the single-index `Have` that must precede it.
     FlaggedPart {
@@ -1664,6 +1788,8 @@ pub enum DataQueueItem {
         sent: u16,
         /// End reason.
         reason: WantEndReason,
+        /// How the `Want` asked for its parts.
+        form: PartForm,
     },
 }
 
@@ -1677,6 +1803,17 @@ impl DataQueueItem {
                 flags: 0,
                 payload: frame.wire()[FRAME_HEADER_BYTES..].to_vec(),
             }),
+            Self::Part {
+                block_id,
+                part,
+                form: PartForm::Payload,
+                ..
+            } => encode_frame(&Bpv1Message::PartPayload {
+                block_id: *block_id,
+                index: part.index(),
+                payload: part.wire_payload().to_vec(),
+            })
+            .ok(),
             Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {
                 Some(encode_part_frame(*block_id, part))
             }
@@ -1690,11 +1827,12 @@ impl DataQueueItem {
                 want_id,
                 sent,
                 reason,
-                ..
+                form,
             } => encode_frame(&Bpv1Message::WantEnd {
                 want_id: *want_id,
                 sent: *sent,
                 reason: *reason,
+                form: *form,
             })
             .ok(),
         }
@@ -1739,6 +1877,20 @@ impl DataQueueItem {
                     payload_len: bytes.len() - FRAME_HEADER_BYTES,
                     message_type: message_type::COMPACT_HINTS,
                     bytes,
+                }))
+            }
+            Self::Part {
+                block_id,
+                part,
+                form: PartForm::Payload,
+                ..
+            } => {
+                let (bytes, payload_len) =
+                    part.preencoded_payload_frame(*block_id, message_type::PART_PAYLOAD);
+                Some(OutboundFrame::PreEncoded(PreEncodedFrame {
+                    bytes,
+                    message_type: message_type::PART_PAYLOAD,
+                    payload_len,
                 }))
             }
             Self::Part { block_id, part, .. } | Self::FlaggedPart { block_id, part, .. } => {

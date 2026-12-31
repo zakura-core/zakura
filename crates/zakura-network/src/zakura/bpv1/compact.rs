@@ -25,7 +25,7 @@ use super::{
     codec::EncodedBody,
     profile::Coding,
     split::HintRun,
-    tree::{encoding_id, verify_part_proof, PartTree, VerifiedPart},
+    tree::{encoding_id, verify_part_proof, verify_tree_part, PartTree, VerifiedPart},
 };
 use crate::zakura::memory::PoolLease;
 
@@ -326,16 +326,24 @@ impl Compact {
             })
     }
 
-    /// Rebuilds every source part whose transactions all matched. The caller
-    /// releases the snapshot before this pass.
+    /// Rebuilds every source part whose transactions all matched, and checks
+    /// each one against `kept`, the block's checked part tree. Without it, the
+    /// rebuild makes the tree and every proof. The caller releases the snapshot
+    /// before this pass.
     pub(super) fn rebuild(
         &self,
         coding: &Coding,
         root: &[u8; 32],
+        kept: Option<&Arc<PartTree>>,
         matches: Matches,
     ) -> Vec<VerifiedPart> {
-        let Some(tree) = self.checked_tree(coding, root) else {
-            return Vec::new();
+        let tree = match kept {
+            Some(tree) if self.valid_layout(coding) => Arc::clone(tree),
+            Some(_) => return Vec::new(),
+            None => match self.checked_tree(coding, root) {
+                Some(tree) => Arc::new(tree),
+                None => return Vec::new(),
+            },
         };
         // Admission bounds both the body size and the number of slots.
         let size = coding.part_bytes as usize;
@@ -365,6 +373,9 @@ impl Compact {
                     let (stripe, source) = coding.source_slot(first + slot);
                     let index =
                         coding.wire_index(stripe.try_into().ok()?, source.try_into().ok()?)?;
+                    if kept.is_some() {
+                        return verify_tree_part(coding, &enc_id, &tree, index, &bytes).ok();
+                    }
                     let siblings = tree.proof(coding.tree_position(index)?);
                     verify_part_proof(coding, &enc_id, root, index, siblings, &bytes).ok()
                 })

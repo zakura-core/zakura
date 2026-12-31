@@ -102,7 +102,7 @@ use crate::zakura::{
         unknown_parent::UnknownParentVerdict,
         wire::{
             encode_part_frame, message_type, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-            HaveForm, PushPrefix, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
+            HaveForm, PartForm, PushPrefix, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
         },
     },
     wire_codec::encode_frame,
@@ -649,6 +649,7 @@ impl Mesh {
                         ok,
                         peers,
                         rng_seed,
+                        tree: None,
                     },
                 );
             }
@@ -868,7 +869,7 @@ impl Mesh {
     }
 
     fn commitment_holds(&self, height: u32, envelope: &MetaEnvelope) -> bool {
-        verify_envelope_commitment(&self.network, Height(height), self.chain_id, envelope)
+        verify_envelope_commitment(&self.network, Height(height), self.chain_id, envelope).is_some()
     }
 
     /// Builds the template of the planned block `a` picks.
@@ -1048,6 +1049,7 @@ impl Mesh {
                     block_id,
                     stripe: u32::from(a >> 7),
                     requested,
+                    form: PartForm::Proven,
                 };
                 (true, encode_frame(&message).ok())
             }
@@ -1082,6 +1084,7 @@ impl Mesh {
                         WantEndReason::UnknownBlock,
                         WantEndReason::Retired,
                     ][usize::from(a >> 5) % 3],
+                    form: PartForm::Proven,
                 };
                 (false, encode_frame(&message).ok())
             }
@@ -1389,10 +1392,11 @@ impl Mesh {
                 block_id,
                 stripe,
                 eligible_slots,
+                form,
             } = output
             {
                 let served =
-                    self.serve_want(node, peer, want_id, block_id, stripe, &eligible_slots);
+                    self.serve_want(node, peer, want_id, block_id, stripe, &eligible_slots, form);
                 let Some(session) = self.nodes[node].sessions.get_mut(&peer) else {
                     return;
                 };
@@ -1435,6 +1439,7 @@ impl Mesh {
         block_id: block::Hash,
         stripe: u32,
         eligible_slots: &[u32],
+        form: PartForm,
     ) -> u16 {
         let parts = held_parts(&self.nodes[node].table, &block_id, stripe, eligible_slots);
         // A `Want` names at most `n` slots of one stripe, so the count fits.
@@ -1449,6 +1454,7 @@ impl Mesh {
                 block_id,
                 stripe,
                 part,
+                form,
             });
             let queued = PeerInput::ServePartQueued(ServePartQueued {
                 want_id,
@@ -1528,6 +1534,7 @@ impl Mesh {
                 want_id,
                 sent,
                 reason,
+                form,
             } => self.push_data(
                 node,
                 peer,
@@ -1535,6 +1542,7 @@ impl Mesh {
                     want_id,
                     sent,
                     reason,
+                    form,
                 },
             ),
             PeerOutput::SubmitHeaderMeta { block_id, message } => {
@@ -1552,7 +1560,7 @@ impl Mesh {
                     );
                 }
             }
-            PeerOutput::VerifyPart { token, payload } => {
+            PeerOutput::VerifyPart { token, payload, .. } => {
                 let from = self.nodes[peer].id;
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
@@ -1720,6 +1728,7 @@ impl Mesh {
                 coding,
                 part_root,
                 compact,
+                tree,
                 ..
             } => {
                 let pool = self
@@ -1733,7 +1742,7 @@ impl Mesh {
                 Job::Compact {
                     work_id,
                     body: compact.body(&coding, &matches, None),
-                    parts: compact.rebuild(&coding, &part_root, matches),
+                    parts: compact.rebuild(&coding, &part_root, tree.as_ref(), matches),
                 }
             }
             BlockOutput::StartStripeJob {

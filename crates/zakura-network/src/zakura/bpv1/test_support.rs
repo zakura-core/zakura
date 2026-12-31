@@ -46,13 +46,13 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, route_block_output, route_peer_output,
         BlockRoute, PeerRoute,
     },
-    service::{Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup},
+    service::{parse_and_verify_payload_frame, Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup},
     split::PieceFrame,
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
     wire::{
-        encode_part_frame, part_payload_len, Bpv1Message, DataQueueItem, HaveFlags, HaveForm,
-        PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
+        part_payload_len, Bpv1Message, DataQueueItem, HaveFlags, HaveForm, PartForm, PushPrefix,
+        WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
     },
 };
 
@@ -518,6 +518,7 @@ pub(super) fn admit_meta_seeded(
             ok: true,
             peers: peers.to_vec(),
             rng_seed,
+            tree: None,
         },
     );
     assert_claim_precedes_admission(&s1, block_id);
@@ -604,6 +605,7 @@ enum MeshFrame {
     Part {
         block_id: block::Hash,
         part: VerifiedPart,
+        form: PartForm,
     },
     Have {
         block_id: block::Hash,
@@ -1213,7 +1215,15 @@ impl MachineMesh {
                 indices: vec![index],
             },
         );
-        self.send(node, peer, MeshFrame::Part { block_id, part });
+        self.send(
+            node,
+            peer,
+            MeshFrame::Part {
+                block_id,
+                part,
+                form: PartForm::Proven,
+            },
+        );
     }
 
     fn apply_block_step(&mut self, node: usize, step: BlockStep) {
@@ -1275,7 +1285,9 @@ impl MachineMesh {
                 work_id,
                 verdict: UnknownParentVerdict::Park,
             },
-            BlockOutput::VerifyCommitment { work_id, .. } => {
+            BlockOutput::VerifyCommitment {
+                work_id, envelope, ..
+            } => {
                 let peers = self.nodes[node]
                     .peers
                     .keys()
@@ -1287,6 +1299,10 @@ impl MachineMesh {
                     ok: true,
                     peers,
                     rng_seed: self.seq,
+                    tree: envelope.compact.as_ref().and_then(|compact| {
+                        let tree = compact.checked_tree(&envelope.coding, &envelope.part_root);
+                        tree.map(Arc::new)
+                    }),
                 }
             }
             BlockOutput::CheckHints {
@@ -1298,7 +1314,7 @@ impl MachineMesh {
             } => BlockInput::HintsChecked {
                 block_id,
                 work_id,
-                valid: compact.checked_tree(&coding, &part_root).is_some(),
+                tree: compact.checked_tree(&coding, &part_root).map(Arc::new),
                 peer_states: self.peer_states_for(node),
             },
             BlockOutput::LookupHints {
@@ -1318,6 +1334,7 @@ impl MachineMesh {
                 coding,
                 part_root,
                 compact,
+                tree,
                 known,
                 ..
             } => {
@@ -1330,7 +1347,7 @@ impl MachineMesh {
                     };
                     self.step_table(node, found);
                 }
-                let parts = compact.rebuild(&coding, &part_root, matches);
+                let parts = compact.rebuild(&coding, &part_root, tree.as_ref(), matches);
                 self.rebuilds
                     .push((self.now + self.rebuild_takes, node, work_id, parts));
                 return;
@@ -1464,6 +1481,7 @@ impl MachineMesh {
                 want_id,
                 sent,
                 reason,
+                ..
             } => {
                 self.send(
                     node,
@@ -1483,6 +1501,7 @@ impl MachineMesh {
                 block_id,
                 stripe,
                 eligible_slots,
+                form,
             } => {
                 let parts = held_parts(&self.nodes[node].table, &block_id, stripe, &eligible_slots);
                 // A `Want` names at most `n` slots of one stripe.
@@ -1499,7 +1518,15 @@ impl MachineMesh {
                             }),
                         );
                     }
-                    self.send(node, peer, MeshFrame::Part { block_id, part });
+                    self.send(
+                        node,
+                        peer,
+                        MeshFrame::Part {
+                            block_id,
+                            part,
+                            form,
+                        },
+                    );
                 }
                 self.step_peer(
                     node,
@@ -1528,7 +1555,11 @@ impl MachineMesh {
                     );
                 }
             }
-            PeerOutput::VerifyPart { token, payload } => {
+            PeerOutput::VerifyPart {
+                token,
+                payload,
+                tree,
+            } => {
                 let key = (node, peer, token.block_id, token.index);
                 let Some(part) = self.wire.arrived.remove(&key) else {
                     return;
@@ -1538,7 +1569,19 @@ impl MachineMesh {
                 let bytes = payload.len() as u64;
                 let input =
                     match charge_part(&mut self.nodes[node].table, self.now, from, token, bytes) {
-                        Ok(_) => PeerInput::PartVerified { token, part },
+                        Ok(key) => {
+                            let part = match tree {
+                                Some(tree) => parse_and_verify_payload_frame(
+                                    &payload,
+                                    &key,
+                                    &tree,
+                                    token.index,
+                                )
+                                .expect("an honest part matches the checked tree"),
+                                None => part,
+                            };
+                            PeerInput::PartVerified { token, part }
+                        }
                         Err(refused) => refused,
                     };
                 self.step_peer(node, peer, input);
@@ -1613,7 +1656,7 @@ impl MachineMesh {
                     "metadata piece sent twice on one link"
                 );
             }
-            MeshFrame::Part { block_id, part } => {
+            MeshFrame::Part { block_id, part, .. } => {
                 assert!(
                     table
                         .get_part(block_id, part.index())
@@ -1782,11 +1825,13 @@ impl MachineMesh {
                 block_id,
                 stripe,
                 requested,
+                form,
             }) => PeerInput::RecvWant(RecvWant {
                 want_id,
                 block_id,
                 stripe,
                 requested,
+                form,
             }),
             MeshFrame::Control(Bpv1Message::StripeDone { block_id, stripe }) => {
                 PeerInput::RecvStripeDone { block_id, stripe }
@@ -1809,14 +1854,27 @@ impl MachineMesh {
                 // The frame header, the block id and the piece's index.
                 bytes: frame.wire()[FRAME_HEADER_BYTES + 34..].to_vec(),
             }),
-            MeshFrame::Part { block_id, part } => {
+            MeshFrame::Part {
+                block_id,
+                part,
+                form,
+            } => {
                 let index = part.index();
-                let payload = encode_part_frame(block_id, &part).payload;
+                let payload = DataQueueItem::Part {
+                    block_id,
+                    stripe: 0,
+                    part: part.clone(),
+                    form,
+                }
+                .encode()
+                .expect("a verified part encodes")
+                .payload;
                 self.wire.arrived.insert((to, from, block_id, index), part);
                 PeerInput::RecvPartPrefix(RecvPartPrefix {
                     block_id,
                     index,
                     payload,
+                    form,
                 })
             }
             MeshFrame::Have {

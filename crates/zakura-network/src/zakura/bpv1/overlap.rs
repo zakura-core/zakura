@@ -7,6 +7,7 @@ use crate::zakura::transport::{Stream, StreamQueueDepths};
 
 use super::{
     split::{HintMode, MAX_PIECE_ENTRIES},
+    tree::TreeUse,
     wire::{BPV1_DATA_KIND, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
 };
 
@@ -32,6 +33,10 @@ pub(in crate::zakura) struct Overlap {
     /// Subscribe to parts that no known peer holds (`WAVE_LATE_SUPPLIERS=1`).
     /// It needs split announcements.
     pub(super) late_suppliers: bool,
+    /// What this node does with a block's part tree (`WAVE_PART_TREE`): 0 checks
+    /// it, 1 also keeps it for the parts that it rebuilds, 2 also pulls parts
+    /// without proofs. The pulls need split announcements.
+    pub(super) tree_use: TreeUse,
 }
 
 /// This node's switches, read once.
@@ -52,6 +57,11 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
         },
         two_suppliers: number("WAVE_TWO_SUPPLIERS") == Some(1),
         late_suppliers: number("WAVE_LATE_SUPPLIERS") == Some(1),
+        tree_use: match number("WAVE_PART_TREE").unwrap_or(0) {
+            0 => TreeUse::Check,
+            1 => TreeUse::Keep,
+            _ => TreeUse::Pull,
+        },
     })
 }
 

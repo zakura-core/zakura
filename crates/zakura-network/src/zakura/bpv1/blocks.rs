@@ -39,7 +39,7 @@ use super::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
     split::{HintMode, HintRun, PieceFrame},
-    tree::{encoding_id, VerifiedPart},
+    tree::{encoding_id, PartTree, TreeUse, VerifiedPart},
     unknown_parent::UnknownParentVerdict,
     wire::{Bpv1Message, WantBitmap, PROPAGATION_DEPTH},
 };
@@ -208,6 +208,8 @@ pub struct BlockConfig {
     pub two_suppliers: bool,
     /// Whether this node subscribes to parts that no known peer holds.
     pub late_suppliers: bool,
+    /// What this node does with a block's checked part tree.
+    pub tree_use: TreeUse,
 }
 
 impl BlockConfig {
@@ -225,6 +227,7 @@ impl BlockConfig {
             hint_mode: HintMode::default(),
             two_suppliers: false,
             late_suppliers: false,
+            tree_use: TreeUse::default(),
         }
     }
 }
@@ -550,6 +553,8 @@ pub enum BlockInput {
         work_id: WorkId,
         /// Whether the commitment verified cleanly.
         ok: bool,
+        /// The tree that the check built from the metadata's hints.
+        tree: Option<Arc<PartTree>>,
         /// Live peers, among which admission picks the `Have` initial group
         /// (decision-26).
         peers: Vec<NodeId>,
@@ -697,8 +702,8 @@ pub enum BlockInput {
         block_id: block::Hash,
         /// Identifies the admission that requested this check.
         work_id: WorkId,
-        /// Whether the table matches the commitment.
-        valid: bool,
+        /// The table's part tree, if its root is the admitted part root.
+        tree: Option<Arc<PartTree>>,
         /// Live pull capacity after the check.
         peer_states: Vec<PullPeerState>,
     },
@@ -940,6 +945,8 @@ pub enum BlockOutput {
         requested: WantBitmap,
         /// Arrival estimate for the last requested part (arms `WantLate`).
         arrival: Arrival,
+        /// The block's checked part tree, if the parts can come without proofs.
+        tree: Option<Arc<PartTree>>,
     },
     /// Offer a snapshot of verified parts to one nearby session.
     OfferParts {
@@ -1049,6 +1056,8 @@ pub enum BlockOutput {
         part_root: [u8; 32],
         /// Authenticated hints.
         compact: super::compact::Compact,
+        /// Their checked part tree, if this node keeps it.
+        tree: Option<Arc<PartTree>>,
         /// What earlier lookups of single pieces found.
         known: Vec<Arc<PieceHits>>,
     },
@@ -2292,6 +2301,9 @@ struct ActiveBlock {
     pieces: Option<super::split::Pieces>,
     /// Keep the joined bytes charged and private until their tree checks out.
     hint_check: Option<(WorkId, super::compact::Compact)>,
+    /// The part tree that the block's hints describe. Its root is the admitted
+    /// part root.
+    part_tree: Option<Arc<PartTree>>,
     /// What the pool holds of the pieces that were looked up on their own, until
     /// the lookup of the whole block takes them.
     piece_hits: Vec<Arc<PieceHits>>,
@@ -2394,6 +2406,7 @@ impl ActiveBlock {
             },
             compact_work: None,
             hint_check: None,
+            part_tree: None,
             pieces: match (&env.compact, &env.manifest) {
                 (None, Some(manifest)) => super::split::Pieces::new(manifest.clone(), &coding),
                 _ => None,
@@ -2551,6 +2564,7 @@ impl ActiveBlock {
         self.meta.manifest = None;
         self.pieces = None;
         self.hint_check = None;
+        self.part_tree = None;
         self.piece_hits = Vec::new();
         self.early_lacks = BTreeMap::new();
         self.compact_work = None;
@@ -3096,6 +3110,10 @@ impl BlockTable {
                     .as_ref()
                     .map_or(0, |(_, compact)| compact.0.len());
                 let meta = (block.meta.estimated_bytes() + pieces + checking) as u64;
+                let tree = block
+                    .part_tree
+                    .as_ref()
+                    .map_or(0, |_| PartTree::max_bytes(&block.meta.coding));
                 let local = if block.as_proposer {
                     block.meta.coding.encoded_bytes()
                 } else {
@@ -3104,6 +3122,7 @@ impl BlockTable {
                 block
                     .charged_bytes()
                     .saturating_add(meta)
+                    .saturating_add(tree)
                     .saturating_add(local)
             })
             .fold(self.retired_job_bytes(), u64::saturating_add);
@@ -3125,14 +3144,20 @@ impl BlockTable {
 
     /// The most bytes [`Self::retained_bytes`] reaches under `config`: the part
     /// buffer budget, the pending and admitting metadata budgets, and, for
-    /// every concurrent block, a largest `HeaderMeta` and a largest
-    /// encoding. That encoding holds this node's own block's parts, or the
+    /// every concurrent block, a largest `HeaderMeta`, the part tree if this
+    /// node keeps it, and a largest encoding. That encoding holds this node's own block's parts, or the
     /// parts a peer block's stripe jobs regenerated, which never exceed the
     /// block's encoded bytes.
     pub fn retained_bound(config: &BlockConfig) -> u64 {
+        let coding = config.profile.max_coding();
+        let tree = match config.tree_use {
+            TreeUse::Check => 0,
+            TreeUse::Keep | TreeUse::Pull => PartTree::max_bytes(&coding),
+        };
         // Widening usize to u64 is lossless on supported targets.
         let per_block = (MetaEnvelope::MAX_ESTIMATED_BYTES as u64)
-            .saturating_add(config.profile.max_coding().encoded_bytes());
+            .saturating_add(tree)
+            .saturating_add(coding.encoded_bytes());
         config
             .part_buffer_bytes
             .saturating_add(MAX_PENDING_META_BYTES as u64)
@@ -3275,10 +3300,12 @@ impl BlockTable {
             BlockInput::CommitmentChecked {
                 work_id,
                 ok,
+                tree,
                 peers,
                 rng_seed,
             } => {
-                self.handle_commitment_checked(now, work_id, ok, &peers, rng_seed, step);
+                let tree = ok.then_some(tree);
+                self.handle_commitment_checked(now, work_id, tree, &peers, rng_seed, step);
             }
             BlockInput::BlockAdmittedLocal {
                 height,
@@ -3398,7 +3425,7 @@ impl BlockTable {
             BlockInput::HintsChecked {
                 block_id,
                 work_id,
-                valid,
+                tree,
                 peer_states,
             } => {
                 let Some(block) = self.blocks.get_mut(&block_id) else {
@@ -3407,9 +3434,11 @@ impl BlockTable {
                 if block.hint_check.as_ref().map(|(id, _)| *id) != Some(work_id) {
                     return;
                 }
+                let tree_use = self.config.tree_use;
                 let checked = block.hint_check.take().map(|(_, compact)| compact);
-                if valid {
+                if let Some(tree) = tree {
                     block.meta.compact = checked;
+                    block.part_tree = Some(tree).filter(|_| tree_use != TreeUse::Check);
                 }
                 self.finish_hints(now, block_id, &peer_states, step);
             }
@@ -4179,7 +4208,7 @@ impl BlockTable {
         &mut self,
         now: Instant,
         work_id: WorkId,
-        ok: bool,
+        checked: Option<Option<Arc<PartTree>>>,
         peers: &[NodeId],
         rng_seed: u64,
         step: &mut BlockStep,
@@ -4201,10 +4230,10 @@ impl BlockTable {
             .remove(&block_id)
             .expect("admitting entry verified present");
 
-        if !ok {
+        let Some(tree) = checked else {
             self.handle_commitment_failed(block_id, entry, step);
             return;
-        }
+        };
         // This node admitted the block itself while the check ran: its miner
         // solved the block that a peer's copy also carries. That admission
         // published the block to every session, so this copy ends here.
@@ -4259,6 +4288,7 @@ impl BlockTable {
             ActiveBlock::from_envelope(entry.envelope, height, now, entry.arrived_at, false);
         active.body_claimed = true;
         active.parent_hash = entry.parent_hash;
+        active.part_tree = tree.filter(|_| self.config.tree_use != TreeUse::Check);
         // decision-26: pick the `Have` initial group once, at admission.
         let pacing = self.config.have_pacing;
         let window = pacing.window(active.meta.coding.body_bytes);
@@ -5713,6 +5743,8 @@ impl BlockTable {
         let mut grant_list: Vec<(NodeId, PlannedPull)> = grants.into_iter().collect();
         grant_list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
+        let pulls = self.config.tree_use == TreeUse::Pull;
+        let tree = block.part_tree.as_ref().filter(|_| pulls);
         for (peer, grant) in grant_list {
             step.outputs.push(BlockOutput::GrantPull {
                 peer,
@@ -5721,6 +5753,7 @@ impl BlockTable {
                 stripe,
                 requested: grant.requested,
                 arrival: grant.arrival,
+                tree: tree.cloned(),
             });
         }
     }
@@ -5887,6 +5920,7 @@ impl BlockTable {
             coding,
             part_root: block.meta.part_root,
             compact: compact.clone(),
+            tree: block.part_tree.clone(),
         });
     }
 

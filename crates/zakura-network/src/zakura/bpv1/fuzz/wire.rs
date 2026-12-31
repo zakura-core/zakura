@@ -39,7 +39,7 @@ use crate::zakura::{
         service::{control_input, data_input, decode_meta_envelope, parse_and_verify_part_frame},
         wire::{
             encode_have_frame, encode_part_frame, message_type, Bpv1Message, DataQueueItem,
-            HaveForm, HAVE_BITMAP_MAX_BYTES,
+            HaveForm, PartForm, HAVE_BITMAP_MAX_BYTES,
         },
     },
     wire_codec::{decode_frame, encode_frame, WireError, WireMessage},
@@ -333,7 +333,9 @@ fn check_meta(input: &PeerInput, frame: &Frame, reached: &mut Reached) {
             zakura_chain::block::Height(1),
             network.genesis_hash().0,
             &envelope,
-        ) {
+        )
+        .is_some()
+        {
             reached.hit("meta:compact-bound");
         }
     }
@@ -447,10 +449,12 @@ fn check_queue_item(message: &Bpv1Message, frame: &Frame, reached: &mut Reached)
             want_id,
             sent,
             reason,
+            ..
         } => DataQueueItem::WantEnd {
             want_id: *want_id,
             sent: *sent,
             reason: *reason,
+            form: PartForm::Proven,
         },
         _ => return,
     };

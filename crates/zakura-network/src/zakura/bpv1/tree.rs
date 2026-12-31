@@ -354,17 +354,54 @@ fn stripe_parts(
                 .wire_len(stripe * coding.n + slot)
                 .expect("slot is inside the stripe's layout"),
             payload,
-            siblings: path(levels, slot as usize)
-                .chain(upper_siblings.iter().copied())
-                .collect(),
+            path: PartPath::Siblings(
+                path(levels, slot as usize)
+                    .chain(upper_siblings.iter().copied())
+                    .collect(),
+            ),
             leaf_hash: leaves[slot as usize],
             encoding_id: *enc_id,
             stripe_root,
             part_root,
             wire_frame: CachedWireFrame::default(),
+            payload_frame: CachedWireFrame::default(),
         })
         .collect()
 }
+
+/// Where a [`VerifiedPart`]'s proof comes from.
+#[derive(Clone, Debug)]
+enum PartPath {
+    /// The siblings that came with the part, or that its encoder computed.
+    Siblings(Arc<[[u8; 32]]>),
+    /// The block's checked tree. The siblings are built once a peer needs them.
+    Tree {
+        tree: Arc<PartTree>,
+        position: u32,
+        siblings: Arc<OnceLock<Vec<[u8; 32]>>>,
+    },
+}
+
+impl PartPath {
+    fn siblings(&self) -> &[[u8; 32]] {
+        match self {
+            Self::Siblings(siblings) => siblings,
+            Self::Tree {
+                tree,
+                position,
+                siblings,
+            } => siblings.get_or_init(|| tree.proof(*position)),
+        }
+    }
+}
+
+impl PartialEq for PartPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.siblings() == other.siblings()
+    }
+}
+
+impl Eq for PartPath {}
 
 /// Lazily cached complete wire frame `(block_id, framed_bytes)` for zero-copy
 /// fanout of a [`VerifiedPart`] across all peers without re-encoding or copying.
@@ -390,7 +427,7 @@ pub struct VerifiedPart {
     /// `wire_len(index)`: the payload bytes that cross the wire (decision-18).
     wire_len: u32,
     payload: Arc<[u8]>,
-    siblings: Arc<[[u8; 32]]>,
+    path: PartPath,
     /// Verified leaf digest `T("leaf", encoding_id || u32(index) || payload)`.
     leaf_hash: [u8; 32],
     /// `encoding_id` under which `leaf_hash` was computed.
@@ -398,6 +435,9 @@ pub struct VerifiedPart {
     stripe_root: [u8; 32],
     part_root: [u8; 32],
     wire_frame: CachedWireFrame,
+    /// The frame without the proof, which only a requester that holds the
+    /// block's checked tree can read.
+    payload_frame: CachedWireFrame,
 }
 
 impl VerifiedPart {
@@ -425,7 +465,7 @@ impl VerifiedPart {
 
     /// Verified Merkle proof siblings in leaf-to-root order (forwarded as-is, opt-1).
     pub fn siblings(&self) -> &[[u8; 32]] {
-        &self.siblings
+        self.path.siblings()
     }
 
     /// Verified leaf digest `T("leaf", encoding_id || u32(index) || payload)`.
@@ -479,6 +519,35 @@ impl VerifiedPart {
         (bytes, payload_len)
     }
 
+    /// Like [`Self::preencoded_wire_frame`], without the proof:
+    /// `block_id(32) || index(4) || payload`.
+    pub(crate) fn preencoded_payload_frame(
+        &self,
+        block_id: block::Hash,
+        message_type: u16,
+    ) -> (Bytes, usize) {
+        let wire_payload = self.wire_payload();
+        let payload_len = 32 + 4 + wire_payload.len();
+        let build = || {
+            let mut buf = Vec::with_capacity(FRAME_HEADER_BYTES + payload_len);
+            buf.extend_from_slice(&message_type.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            // Verified part frames are bounded well below u32::MAX.
+            buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            buf.extend_from_slice(&block_id.0);
+            buf.extend_from_slice(&self.index.to_le_bytes());
+            buf.extend_from_slice(wire_payload);
+            Bytes::from(buf)
+        };
+        let cached = self.payload_frame.0.get_or_init(|| (block_id, build()));
+        let bytes = if cached.0 == block_id {
+            cached.1.clone()
+        } else {
+            build()
+        };
+        (bytes, payload_len)
+    }
+
     /// Authenticated full-tree `part_root` this part was verified against (`bpv1-12`).
     pub fn part_root(&self) -> [u8; 32] {
         self.part_root
@@ -487,7 +556,7 @@ impl VerifiedPart {
     /// Upper-tree siblings above `stripe_root(s)`, used when regenerating parts
     /// of this stripe so regenerated parts carry valid full proofs to `part_root`.
     pub fn upper_siblings(&self, coding: &Coding) -> &[[u8; 32]] {
-        &self.siblings[coding.stripe_tree_depth()..]
+        &self.siblings()[coding.stripe_tree_depth()..]
     }
 }
 
@@ -536,12 +605,59 @@ pub fn verify_part_proof(
         index,
         wire_len,
         payload,
-        siblings: siblings.into(),
+        path: PartPath::Siblings(siblings.into()),
         leaf_hash: leaf,
         encoding_id: *enc_id,
         stripe_root,
         part_root: *part_root,
         wire_frame: CachedWireFrame::default(),
+        payload_frame: CachedWireFrame::default(),
+    })
+}
+
+/// Verifies a part that came without a proof, or that this node rebuilt,
+/// against `tree`, whose root the caller checked. `wire_payload` obeys the same
+/// length rule as in [`verify_part_proof`], but a part of only padding fails:
+/// nobody sends one.
+pub(super) fn verify_tree_part(
+    coding: &Coding,
+    enc_id: &[u8; 32],
+    tree: &Arc<PartTree>,
+    index: u32,
+    wire_payload: &[u8],
+) -> Result<VerifiedPart, ProofError> {
+    let position = coding
+        .tree_position(index)
+        .ok_or(ProofError::IndexOutOfRange)?;
+    let wire_len = coding.wire_len(index).ok_or(ProofError::IndexOutOfRange)?;
+    // Widening u32 to usize is lossless on supported targets.
+    if wire_len == 0 || wire_payload.len() != wire_len as usize {
+        return Err(ProofError::WrongPayloadLength {
+            expected: wire_len as usize,
+            actual: wire_payload.len(),
+        });
+    }
+    let payload = padded_payload(wire_payload, coding.part_bytes as usize);
+    let leaf = leaf_hash(enc_id, index, &payload);
+    let stripe_root = tree
+        .subtree_root(position, coding.stripe_tree_depth())
+        .filter(|_| tree.leaf(position) == Some(leaf))
+        .ok_or(ProofError::RootMismatch)?;
+    Ok(VerifiedPart {
+        index,
+        wire_len,
+        payload,
+        path: PartPath::Tree {
+            tree: Arc::clone(tree),
+            position,
+            siblings: Arc::default(),
+        },
+        leaf_hash: leaf,
+        encoding_id: *enc_id,
+        stripe_root,
+        part_root: tree.root(),
+        wire_frame: CachedWireFrame::default(),
+        payload_frame: CachedWireFrame::default(),
     })
 }
 
@@ -594,8 +710,30 @@ pub enum ProofError {
     RootMismatch,
 }
 
-/// A compact receiver knows the leaves before it knows any payload.
-pub(super) struct PartTree(Vec<Vec<[u8; 32]>>);
+/// What a node does with the part tree that a block's hints describe.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TreeUse {
+    /// It checks the tree's root and drops the tree.
+    #[default]
+    Check,
+    /// It keeps the tree, and checks the parts that it rebuilds against it.
+    Keep,
+    /// It also pulls parts without their proofs.
+    Pull,
+}
+
+/// Every node of a block's part tree. A compact receiver knows the leaves
+/// before it knows any payload.
+#[derive(Eq, PartialEq)]
+pub struct PartTree(Vec<Vec<[u8; 32]>>);
+
+impl std::fmt::Debug for PartTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PartTree")
+            .field(&hex::encode(self.root()))
+            .finish()
+    }
+}
 
 impl PartTree {
     pub(super) fn from_hashes(coding: &Coding, hashes: &[[u8; 32]]) -> Option<Self> {
@@ -621,6 +759,23 @@ impl PartTree {
 
     pub(super) fn root(&self) -> [u8; 32] {
         root(&self.0)
+    }
+
+    /// The leaf hash at `position`.
+    fn leaf(&self, position: u32) -> Option<[u8; 32]> {
+        self.subtree_root(position, 0)
+    }
+
+    /// The node `depth` levels above the leaf at `position`.
+    fn subtree_root(&self, position: u32, depth: usize) -> Option<[u8; 32]> {
+        // All tree positions fit usize on supported targets.
+        self.0.get(depth)?.get(position as usize >> depth).copied()
+    }
+
+    /// The most bytes of a tree under `coding`: fewer than two nodes per leaf.
+    pub(super) fn max_bytes(coding: &Coding) -> u64 {
+        let leaves = u64::from(coding.stripe_width()) * u64::from(coding.padded_stripes());
+        leaves.saturating_mul(2 * 32)
     }
 
     pub(super) fn proof(&self, position: u32) -> Vec<[u8; 32]> {

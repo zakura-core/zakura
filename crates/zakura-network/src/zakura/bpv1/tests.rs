@@ -22,7 +22,7 @@ use super::{
     commitment::template_paths,
     interest::{Interest, InterestOp},
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
-    wire::{message_type, BPV1_SPLIT_STREAMS, HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
+    wire::{message_type, PartForm, BPV1_SPLIT_STREAMS, HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
 };
 use crate::zakura::{
@@ -729,7 +729,7 @@ fn commitment_binds_a_v7_coinbase() {
     };
     assert_eq!(
         verify_commitment(&network, height, &block.header, &binding, &fields),
-        Ok(coinbase)
+        Ok((coinbase, None))
     );
 
     // A v7 transaction without a coinbase bundle is not a coinbase.
@@ -993,6 +993,7 @@ fn fifo_queue_keeps_every_item_and_cancels_parts_but_never_ends() {
             block_id: block,
             stripe: 0,
             part: part.clone(),
+            form: PartForm::Proven,
         });
     }
     queue.push_back(DataQueueItem::Have {
@@ -1005,6 +1006,7 @@ fn fifo_queue_keeps_every_item_and_cancels_parts_but_never_ends() {
         want_id: 1,
         sent: 65,
         reason: WantEndReason::Served,
+        form: PartForm::Proven,
     });
     assert_eq!(queue.len(), 67);
     assert_eq!(queue.part_bytes(), 65 * part.payload().len());
@@ -1044,6 +1046,7 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
         block_id: block,
         stripe: 0,
         part: part(0),
+        form: PartForm::Proven,
     });
     queue.push_back(push(1));
     assert_eq!(queue.cancel_push(block, 0), 1);
@@ -1080,11 +1083,13 @@ fn fifo_queue_promotes_want_replies_in_order() {
         block_id: block,
         stripe: 0,
         part: part(2),
+        form: PartForm::Proven,
     });
     queue.push_back(DataQueueItem::WantEnd {
         want_id: 3,
         sent: 1,
         reason: WantEndReason::Served,
+        form: PartForm::Proven,
     });
     let bytes = queue.part_bytes();
     assert!(matches!(
@@ -1160,6 +1165,7 @@ fn holder_rotation_preserves_reply_priority() {
         block_id,
         stripe: 0,
         part,
+        form: PartForm::Proven,
     });
     assert!(matches!(
         queue.pop_for_write(),
@@ -1185,6 +1191,9 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
                 message_type::HEADER_ANNOUNCE,
                 message_type::COMPACT_HINTS,
                 message_type::INTEREST,
+                message_type::WANT_PAYLOAD,
+                message_type::PART_PAYLOAD,
+                message_type::WANT_PAYLOAD_END,
             ]
             .contains(&rule.message_type)
         });
@@ -1367,6 +1376,25 @@ impl MessageSample for Bpv1Message {
             block_id: zakura_chain::block::Hash([1u8; 32]),
             stripe: 0,
             requested: sample_want_bitmap(),
+            form: PartForm::Proven,
+        };
+        let want_payload = Bpv1Message::Want {
+            want_id: 1,
+            block_id: zakura_chain::block::Hash([1u8; 32]),
+            stripe: 0,
+            requested: sample_want_bitmap(),
+            form: PartForm::Payload,
+        };
+        let part_payload = |len| Bpv1Message::PartPayload {
+            block_id: zakura_chain::block::Hash([4u8; 32]),
+            index: 1,
+            payload: vec![0x77; len],
+        };
+        let want_payload_end = Bpv1Message::WantEnd {
+            want_id: 1,
+            sent: 2,
+            reason: WantEndReason::Served,
+            form: PartForm::Payload,
         };
         let stripe_done = Bpv1Message::StripeDone {
             block_id: zakura_chain::block::Hash([2u8; 32]),
@@ -1442,6 +1470,7 @@ impl MessageSample for Bpv1Message {
             want_id: 1,
             sent: 2,
             reason: WantEndReason::Served,
+            form: PartForm::Proven,
         };
 
         vec![
@@ -1452,6 +1481,10 @@ impl MessageSample for Bpv1Message {
             hints(1),
             hints(super::split::MAX_PIECE_BYTES),
             want,
+            want_payload,
+            part_payload(0),
+            part_payload(profile::W2_S_MAX as usize),
+            want_payload_end,
             stripe_done,
             block_done,
             no_push,
@@ -1477,6 +1510,7 @@ impl MessageSample for Bpv1Message {
         // exact length against the admitted coding (close-16).
         &[
             super::wire::message_type::PART,
+            super::wire::message_type::PART_PAYLOAD,
             // A metadata piece is the rest of the frame too. The admitted
             // manifest fixes its length.
             super::wire::message_type::COMPACT_HINTS,
@@ -1534,6 +1568,7 @@ impl MessageSample for Bpv1Message {
                         block_id: zakura_chain::block::Hash(hash),
                         stripe,
                         requested,
+                        form: PartForm::Proven,
                     }
                 }),
             (any::<[u8; 32]>(), 0u32..512).prop_map(|(hash, stripe)| Bpv1Message::StripeDone {
@@ -1583,6 +1618,7 @@ impl MessageSample for Bpv1Message {
                     want_id,
                     sent,
                     reason: WantEndReason::from_u8(reason).unwrap(),
+                    form: PartForm::Proven,
                 }
             }),
         ]
@@ -1596,6 +1632,7 @@ impl MessageSample for Bpv1Message {
                 block_id: zakura_chain::block::Hash([1u8; 32]),
                 stripe: 0,
                 requested: sample_want_bitmap(),
+                form: PartForm::Proven,
             })
             .unwrap()
         };
@@ -1662,6 +1699,7 @@ impl MessageSample for Bpv1Message {
             want_id: 1,
             sent: 0,
             reason: WantEndReason::Served,
+            form: PartForm::Proven,
         })
         .unwrap();
         *bad_want_end_reason.payload.last_mut().unwrap() = 3;
@@ -1825,6 +1863,7 @@ fn golden_external_hex_vectors_for_w2_discontinuities_and_wire() {
         block_id: zakura_chain::block::Hash([0xAA; 32]),
         stripe: 0,
         requested: bm,
+        form: PartForm::Proven,
     };
     let encoded_want = encode_frame(&want).expect("encode Want");
     assert_eq!(encoded_want.message_type, super::wire::message_type::WANT);
@@ -2213,11 +2252,13 @@ fn tree_pair_respects_barriers_and_prioritizes_pull_replies() {
             block_id: b,
             stripe: 1,
             part: body.parts[0].clone(),
+            form: PartForm::Proven,
         });
         q.push_back(DataQueueItem::WantEnd {
             want_id: 1,
             sent: 1,
             reason: WantEndReason::Served,
+            form: PartForm::Proven,
         });
         assert!(matches!(
             q.pop_for_write(),

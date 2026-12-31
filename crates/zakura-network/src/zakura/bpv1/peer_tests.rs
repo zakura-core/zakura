@@ -21,7 +21,7 @@ use super::{
     },
     tree::VerifiedPart,
     wire::{
-        encode_part_frame, Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason,
+        encode_part_frame, Bpv1Message, HaveFlags, HaveForm, PartForm, WantBitmap, WantEndReason,
         MAX_WANTS_INFLIGHT, PROPAGATION_DEPTH,
     },
 };
@@ -139,6 +139,7 @@ pub(super) fn pull(block_id: block::Hash, stripe: u32, slots: &[u32], now: Insta
             rtt: Duration::from_millis(20),
             rate_bps: 1_000_000,
         },
+        tree: None,
     })
 }
 
@@ -154,6 +155,7 @@ pub(super) fn recv_want(
         block_id,
         stripe,
         requested: bitmap(slots),
+        form: PartForm::Proven,
     })
 }
 
@@ -594,6 +596,7 @@ fn scenario_partial_want_server_ends_early_without_closing() {
             block_id,
             index: 0,
             payload: encode_part_frame(block_id, &encoded.parts[0]).payload,
+            form: PartForm::Proven,
         }),
     );
     let token = verify_token(&prefix).expect("a wanted part goes to proof");
@@ -699,6 +702,7 @@ fn empty_body_session_sends_block_done_and_closes_on_part_traffic() {
                 block_id,
                 index: 0,
                 payload: part_frame(&coding, 0),
+                form: PartForm::Proven,
             }),
             Bpv1CloseRow::Row13BadPartIndexOrProof,
         ),
@@ -943,6 +947,7 @@ fn scenario_early_record_refusals_emit_part_dropped() {
             block_id,
             index,
             payload: vec![0; frame_bytes],
+            form: PartForm::Proven,
         })
     };
     let dropped = |step: &PeerStep, index| {
@@ -983,6 +988,7 @@ fn w2_early_record_pauses_before_a_part_it_cannot_hold() {
             block_id,
             index,
             payload: vec![0; max_part - 8 * 32],
+            form: PartForm::Proven,
         })
     };
     let dropped = |step: &PeerStep| {
@@ -1079,6 +1085,7 @@ fn parked_child_keeps_the_data_stream_open_for_its_parent() {
             block_id: child,
             index: 0,
             payload: vec![0; config.early_peer_bytes_cap],
+            form: PartForm::Proven,
         }),
     );
     assert!(overflow.events.iter().any(|event| matches!(
@@ -1332,6 +1339,7 @@ fn bpv1_10_malformed_part_prefix_is_refused_before_proof_work() {
                 block_id,
                 index: 0,
                 payload: vec![0; frame_len],
+                form: PartForm::Proven,
             }),
         );
         assert_eq!(proof_jobs(&step), 0, "frame {frame_len}");
@@ -1501,6 +1509,7 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
                 block_id,
                 index,
                 payload,
+                form: PartForm::Proven,
             }),
         );
     }
@@ -1866,6 +1875,7 @@ pub(super) fn tiny_part_prefix(block_id: block::Hash, index: u32) -> PeerInput {
         block_id,
         index,
         payload: part_frame(&tiny(), index),
+        form: PartForm::Proven,
     })
 }
 
@@ -2758,6 +2768,7 @@ fn deliver(
             block_id,
             index: part.index(),
             payload: encode_part_frame(block_id, part).payload,
+            form: PartForm::Proven,
         }),
     );
     let auth = part_auth(&prefix);

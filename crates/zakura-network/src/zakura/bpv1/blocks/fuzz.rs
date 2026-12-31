@@ -376,6 +376,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 ok: a & 1 == 0,
                 peers: peers.to_vec(),
                 rng_seed: u64::from(b),
+                tree: None,
             },
             // This node proposes the block with every part it encoded.
             6 => BlockInput::BlockAdmittedLocal {

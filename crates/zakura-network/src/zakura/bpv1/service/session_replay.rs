@@ -1,7 +1,7 @@
 //! Run a single receiver with 79 BPv1 sessions and scripted remote suppliers.
 use super::super::{
     test_support::{admit_meta_seeded, make_envelope, node_id, regtest_nu7, start},
-    wire::{encode_have_frame, encode_part_frame, HaveForm, ZAKURA_CAP_BPV1},
+    wire::{encode_have_frame, encode_part_frame, HaveForm, PartForm, ZAKURA_CAP_BPV1},
 };
 use super::*;
 use crate::zakura::transport::framed_channel;
@@ -202,7 +202,7 @@ async fn cold17_session_replay() {
                 tokio::select! {
                     _=time::sleep_until(serve_at),if serves.peek().is_some()=>{
                         let (_,stripe,requested)=serves.next().unwrap();
-                        let want=Bpv1Message::Want{want_id:next_id,block_id:id,stripe,requested};
+                        let want=Bpv1Message::Want{want_id:next_id,block_id:id,stripe,requested, form: PartForm::Proven, };
                         next_id+=1;
                         if ct.send(encode_frame(&want).unwrap()).await.is_err(){break}
                     }
@@ -223,7 +223,7 @@ async fn cold17_session_replay() {
                                 p.bytes[4].fetch_add(bytes,Ordering::Relaxed);
                             }
                         }
-                        if tx.send(encode_frame(&Bpv1Message::WantEnd{want_id,sent:count,reason:WantEndReason::Served}).unwrap()).await.is_err(){break}
+                        if tx.send(encode_frame(&Bpv1Message::WantEnd{want_id,sent:count,reason:WantEndReason::Served, form: PartForm::Proven, }).unwrap()).await.is_err(){break}
                     }
                     received=control.recv()=>{
                         let Some(f)=received else{break};

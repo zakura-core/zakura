@@ -69,6 +69,8 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tree_use_tests;
+#[cfg(test)]
 mod unknown_parent_tests;
 
 pub use assemble::{assemble_block, AssembleError};

@@ -30,7 +30,7 @@ use super::{
     service::{control_input, data_input},
     test_support::{commit_work, make_envelope, node_id, LinkProfile, MachineMesh, TEST_TIP_HASH},
     unknown_parent::UnknownParentVerdict,
-    wire::{HaveFlags, HaveForm, HAVE_FLAG_BITMAP, PROPAGATION_DEPTH},
+    wire::{HaveFlags, HaveForm, PartForm, HAVE_FLAG_BITMAP, PROPAGATION_DEPTH},
 };
 use crate::zakura::{handshake::Frame, wire_codec::encode_frame};
 
@@ -59,6 +59,7 @@ fn want(want_id: u32) -> super::wire::Bpv1Message {
         block_id: block::Hash([0x52; 32]),
         stripe: 0,
         requested,
+        form: PartForm::Proven,
     }
 }
 
@@ -213,6 +214,7 @@ fn commitment(table: &mut BlockTable, now: Instant, step: &BlockStep, ok: bool) 
             ok,
             peers: Vec::new(),
             rng_seed: 0,
+            tree: None,
         },
     )
 }

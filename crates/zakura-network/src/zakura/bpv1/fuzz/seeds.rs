@@ -17,7 +17,8 @@ use crate::zakura::{
         commitment::CoinbaseBinding,
         profile::Profile,
         wire::{
-            Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason, HAVE_BITMAP_MAX_BYTES,
+            Bpv1Message, HaveFlags, HaveForm, PartForm, WantBitmap, WantEndReason,
+            HAVE_BITMAP_MAX_BYTES,
         },
     },
     wire_codec::encode_frame,
@@ -660,6 +661,7 @@ fn wire_seeds() -> Vec<Bpv1Seed> {
                 block_id,
                 stripe: 0,
                 requested,
+                form: PartForm::Proven,
             },
         ),
         (
@@ -698,6 +700,7 @@ fn wire_seeds() -> Vec<Bpv1Seed> {
                 want_id: 1,
                 sent: 1,
                 reason: WantEndReason::Served,
+                form: PartForm::Proven,
             },
         ),
         (7, "no-push", Bpv1Message::NoPush { block_id }),

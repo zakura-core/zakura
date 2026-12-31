@@ -37,7 +37,7 @@ pub(super) fn prepare(profile: Profile, txs: &[UnminedTx]) -> (EncodedBody, Comp
 
 fn rebuild(encoded: &EncodedBody, compact: &Compact, pool: &[UnminedTx]) -> Vec<VerifiedPart> {
     let matches = compact.lookup(&encoded.coding, name_pool(pool));
-    compact.rebuild(&encoded.coding, &encoded.part_root, matches)
+    compact.rebuild(&encoded.coding, &encoded.part_root, None, matches)
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn c01_c02_c05_c08_compact_wire_vector_and_binding() {
         decode_meta_envelope(block::Hash([0; 32]), decode_frame(&frame).unwrap()).unwrap();
     let network = regtest_nu7();
     let verify = |env: &MetaEnvelope| {
-        verify_envelope_commitment(&network, Height(1), network.genesis_hash().0, env)
+        verify_envelope_commitment(&network, Height(1), network.genesis_hash().0, env).is_some()
     };
     assert!(verify(&envelope));
     let coinbase = commitment::decode_coinbase(&envelope.binding.coinbase).unwrap();
@@ -447,7 +447,7 @@ fn compact_comparisons() {
             assert_eq!(root, encoded.part_root);
             let matches = hints.lookup(c, name_pool(&txs));
             let matched = Instant::now();
-            let parts = hints.rebuild(c, &encoded.part_root, matches);
+            let parts = hints.rebuild(c, &encoded.part_root, None, matches);
             let end = Instant::now();
             assert_eq!(parts.len(), 64);
             for (sample, elapsed) in samples.iter_mut().zip([
@@ -1110,6 +1110,7 @@ fn c09_c18_only_the_failed_compact_copy_closes() {
             ok: false,
             peers: vec![],
             rng_seed: 0,
+            tree: None,
         },
     );
     assert_eq!(

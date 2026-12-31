@@ -32,7 +32,9 @@ use crate::zakura::bpv1::{
     paths::Arrival,
     profile::Profile,
     tree::VerifiedPart,
-    wire::{encode_part_frame, Bpv1Message, HaveFlags, HaveForm, WantBitmap, WantEndReason},
+    wire::{
+        encode_part_frame, Bpv1Message, HaveFlags, HaveForm, PartForm, WantBitmap, WantEndReason,
+    },
 };
 
 /// Summary returned by [`replay_bpv1_peer_bytes`] (`tool-2`, `p2p-fuzz`).
@@ -282,6 +284,7 @@ fn decode(
                 block_id: block.id,
                 index,
                 payload,
+                form: PartForm::Proven,
             })
         }
         // A real part whose frame is cut short or runs long by `b & 7 + 1` bytes.
@@ -301,6 +304,7 @@ fn decode(
                 block_id: block.id,
                 index,
                 payload,
+                form: PartForm::Proven,
             })
         }
         // A proof worker verifies the token's part. A token past the
@@ -384,6 +388,7 @@ fn decode(
                 rtt: Duration::from_millis(20),
                 rate_bps: 1_000_000,
             },
+            tree: None,
         }),
         // Seeds for the parts `b` selects, relayed when `a` bit 6 is set and
         // held when bit 7 is; the parts `b` leaves out become direct copies
@@ -425,6 +430,7 @@ fn decode(
             block_id: block.id,
             stripe: block.stripe(a >> 4 & 0x83),
             requested: block.bitmap(b),
+            form: PartForm::Proven,
         }),
         12 => {
             let serve = pick_mut(&mut ledger.serves, b)?;
@@ -578,6 +584,7 @@ fn step(
                 block_id,
                 stripe,
                 eligible_slots,
+                ..
             } => {
                 let coding = blocks
                     .iter()
@@ -600,6 +607,7 @@ fn step(
                     block_id,
                     stripe,
                     requested,
+                    ..
                 } = *message
                 {
                     let coding = blocks

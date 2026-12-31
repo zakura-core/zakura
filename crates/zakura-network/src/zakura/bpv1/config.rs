@@ -354,6 +354,7 @@ impl ZakuraBpv1Config {
             hint_mode: super::split::HintMode::default(),
             two_suppliers: false,
             late_suppliers: false,
+            tree_use: super::tree::TreeUse::default(),
         }
     }
 }

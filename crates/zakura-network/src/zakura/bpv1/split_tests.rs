@@ -260,6 +260,7 @@ impl Session {
         self.step(PeerInput::HintsReady {
             block_id: id(),
             frames: self.frames.clone(),
+            start: None,
         })
     }
 
@@ -357,6 +358,72 @@ fn held_hints_follow_the_held_announcement() {
     let outputs = session.step(PeerInput::Tick);
     assert!(matches!(outputs[0], PeerOutput::SendHeaderMeta(_)));
     assert_eq!(sent(&outputs), [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn scheduled_hints_wait_for_their_own_start_and_no_longer() {
+    let mut session = Session::new(true);
+    session.admit();
+    let ms = Duration::from_millis;
+    let start = session.now + ms(20);
+    let ready = |session: &mut Session, frames: &[PieceFrame], start| {
+        let frames = frames.to_vec().into();
+        let block_id = id();
+        session.step(PeerInput::HintsReady {
+            block_id,
+            frames,
+            start: Some(start),
+        })
+    };
+    let frames = session.frames.clone();
+    assert!(sent(&ready(&mut session, &frames[1..], start)).is_empty());
+    assert_eq!(session.state.next_deadline(), Some(start));
+    // A later start of another piece does not delay the first ones, and a piece
+    // that the peer sent meanwhile stays here.
+    assert!(sent(&ready(&mut session, &frames[..1], start + ms(9))).is_empty());
+    session.step(session.hints(2));
+    session.now = start;
+    let outputs = session.step(PeerInput::Tick);
+    let expected: Vec<_> = (1..frames.len())
+        .filter(|&piece| piece != 2)
+        .chain([0])
+        .collect();
+    assert_eq!(sent(&outputs), expected);
+    assert_eq!(session.state.next_deadline(), None);
+    // No piece goes twice.
+    let now = session.now;
+    assert!(sent(&ready(&mut session, &frames, now)).is_empty());
+}
+
+#[test]
+fn a_relay_target_gets_the_announcement_with_its_first_piece() {
+    let mut session = Session::new(true);
+    session.admitted.have_held_until = Some(session.now + Duration::from_millis(500));
+    assert!(session.admit().is_empty());
+    let (block_id, frames) = (id(), session.frames.clone());
+    let outputs = session.step(PeerInput::HintsReady {
+        block_id,
+        start: Some(session.now),
+        frames: frames.clone(),
+    });
+    assert!(matches!(outputs[0], PeerOutput::SendHeaderMeta(_)));
+    assert_eq!(sent(&outputs), (0..frames.len()).collect::<Vec<_>>());
+    assert_eq!(outputs.len(), 1 + frames.len());
+}
+
+#[test]
+fn a_peer_that_finishes_during_the_hold_gets_no_hints() {
+    let mut session = Session::new(true);
+    session.admit();
+    let (block_id, start) = (id(), session.now + Duration::from_millis(20));
+    session.step(PeerInput::HintsReady {
+        block_id,
+        frames: session.frames.clone(),
+        start: Some(start),
+    });
+    session.step(PeerInput::RecvNoPush { block_id });
+    session.now = start;
+    assert!(sent(&session.step(PeerInput::Tick)).is_empty());
 }
 
 #[test]

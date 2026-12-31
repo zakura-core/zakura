@@ -6,7 +6,7 @@
 
 use zakura_chain::block;
 use zakura_quic::NodeId;
-use zakura_rt::time::Instant;
+use zakura_rt::{collections::HashMap, time::Instant};
 
 use super::{
     blocks::{
@@ -232,18 +232,40 @@ pub(crate) struct Broadcast {
     /// The block's `Have` initial group, whose sessions announce at once
     /// (decision-26).
     have_group: Vec<NodeId>,
+    /// When each session may send the metadata pieces of `input`. A session
+    /// without an entry follows the block's `Have` pacing.
+    hint_starts: HashMap<NodeId, Instant>,
 }
 
 impl Broadcast {
     /// The input `peer`'s session takes.
     pub(crate) fn input_for(&self, peer: &NodeId) -> PeerInput {
         let mut input = self.input.clone();
-        if let PeerInput::BlockAdmitted(admitted) = &mut input {
-            if self.have_group.contains(peer) {
+        match &mut input {
+            PeerInput::BlockAdmitted(admitted) if self.have_group.contains(peer) => {
                 admitted.have_held_until = None;
             }
+            PeerInput::HintsReady { start, .. } => *start = self.hint_starts.get(peer).copied(),
+            _ => {}
         }
         input
+    }
+
+    /// The block and the bytes of the metadata pieces that this carries.
+    pub(crate) fn hints(&self) -> Option<(block::Hash, usize)> {
+        let PeerInput::HintsReady {
+            block_id, frames, ..
+        } = &self.input
+        else {
+            return None;
+        };
+        let bytes = frames.iter().map(|frame| frame.wire().len()).sum();
+        Some((*block_id, bytes))
+    }
+
+    /// Gives each session its start for the metadata pieces.
+    pub(crate) fn schedule_hints(&mut self, starts: HashMap<NodeId, Instant>) {
+        self.hint_starts = starts;
     }
 
     /// Whether this publishes a newly admitted block.
@@ -263,12 +285,14 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
         BlockRoute::Broadcast(Broadcast {
             input,
             have_group: Vec::new(),
+            hint_starts: HashMap::default(),
         })
     };
     match output {
         BlockOutput::PublishAdmitted { mut admitted } => BlockRoute::Broadcast(Broadcast {
             input: PeerInput::BlockAdmitted(admitted_input(&admitted)),
             have_group: std::mem::take(&mut admitted.have_group),
+            hint_starts: HashMap::default(),
         }),
         BlockOutput::GrantPull {
             peer,
@@ -357,10 +381,12 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
         } => broadcast(PeerInput::HintsReady {
             block_id,
             frames: manifest.frames(block_id, &compact).into(),
+            start: None,
         }),
         BlockOutput::ForwardHints { block_id, frame } => broadcast(PeerInput::HintsReady {
             block_id,
             frames: [frame].into(),
+            start: None,
         }),
         BlockOutput::NotifyStripeDone { block_id, stripe } => {
             broadcast(PeerInput::LocalStripeDone { block_id, stripe })
@@ -422,6 +448,7 @@ pub(crate) fn replay_admitted(table: &BlockTable) -> Vec<PeerInput> {
             inputs.push(PeerInput::HintsReady {
                 block_id,
                 frames: frames.into(),
+                start: None,
             });
         }
         if !indices.is_empty() {

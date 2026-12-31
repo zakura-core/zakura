@@ -523,6 +523,9 @@ pub enum PeerInput {
         block_id: block::Hash,
         /// One encoded frame per piece, shared by every session.
         frames: Arc<[PieceFrame]>,
+        /// When the peer may get them. `None` follows the block's `Have`
+        /// pacing.
+        start: Option<Instant>,
     },
     /// Inbound `CompactHints` decoded on the data stream.
     RecvHints(RecvHints),
@@ -1115,6 +1118,9 @@ struct PeerBlockState {
     hints_received: BitSet,
     /// The pieces to send once the peer may hear of the block.
     held_hints: Vec<PieceFrame>,
+    /// When [`Self::held_hints`] go, whatever `have_held_until` says. `None`
+    /// follows `have_held_until`.
+    hints_start: Option<Instant>,
     /// The pieces this session queued. It sends each at most once, so
     /// `MAX_PIECES` bounds what one block queues to one peer.
     hints_sent: BitSet,
@@ -1158,15 +1164,24 @@ impl PeerBlockState {
             held_meta: None,
             hints_received: BitSet::with_bits(pieces),
             held_hints: Vec::new(),
+            hints_start: None,
             hints_sent: BitSet::with_bits(pieces),
         }
     }
 
     /// Sends the waiting metadata pieces that the peer has not sent, as soon
     /// as the peer may hear of the block. The proposer has them all.
-    fn send_held_hints(&mut self, block_id: block::Hash, remote: NodeId, step: &mut PeerStep) {
-        if self.have_held_until.is_some() {
-            return;
+    fn send_held_hints(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        remote: NodeId,
+        step: &mut PeerStep,
+    ) {
+        match self.hints_start {
+            Some(start) if now < start => return,
+            None if self.have_held_until.is_some() => return,
+            _ => {}
         }
         let frames = std::mem::take(&mut self.held_hints);
         if self.push_ended() || remote == self.proposer_node {
@@ -1175,6 +1190,8 @@ impl PeerBlockState {
         for frame in frames {
             let piece = frame.piece();
             if !self.hints_received.get(piece) && self.hints_sent.set(piece) {
+                // A scheduled start can precede the announcement's turn.
+                self.send_held_meta(step);
                 step.outputs.push(PeerOutput::SendHints { block_id, frame });
             }
         }
@@ -1752,6 +1769,9 @@ impl PeerState {
             if let Some(batch) = b.held_seeds.front() {
                 consider(batch.until);
             }
+            if let Some(start) = b.hints_start.filter(|_| !b.held_hints.is_empty()) {
+                consider(start);
+            }
         }
         for w in self.wants_out.values() {
             if !w.late_fired {
@@ -1788,11 +1808,22 @@ impl PeerState {
             PeerInput::RecvHeaderMeta { block_id, message } => {
                 self.handle_recv_header_meta(now, block_id, message, &mut step);
             }
-            PeerInput::HintsReady { block_id, frames } => {
+            PeerInput::HintsReady {
+                block_id,
+                frames,
+                start,
+            } => {
                 let remote = self.remote_node;
                 if let Some(block) = self.blocks.get_mut(&block_id) {
+                    // A later piece never delays the ones that wait.
+                    block.hints_start = match (block.hints_start, start) {
+                        (Some(held), Some(new)) if !block.held_hints.is_empty() => {
+                            Some(held.min(new))
+                        }
+                        _ => start,
+                    };
                     block.held_hints.extend(frames.iter().cloned());
-                    block.send_held_hints(block_id, remote, &mut step);
+                    block.send_held_hints(now, block_id, remote, &mut step);
                 }
             }
             PeerInput::RecvHints(hints) => self.handle_recv_hints(now, hints, &mut step),
@@ -2513,7 +2544,7 @@ impl PeerState {
 
         // bpv1-73: outside the initial group, the batch waits for the deadline.
         match block.have_held_until {
-            Some(until) if now >= until => self.release_held_haves(block_id, step),
+            Some(until) if now >= until => self.release_held_haves(now, block_id, step),
             None if block.pending_have.len() >= HAVE_FLUSH_COUNT => {
                 self.flush_block_have(block_id, step)
             }
@@ -2524,7 +2555,7 @@ impl PeerState {
     /// At the advertisement deadline, sends the held `HeaderMeta`, then the
     /// held indices that the skip rules still allow in one batch (decision-26,
     /// bpv1-73).
-    fn release_held_haves(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+    fn release_held_haves(&mut self, now: Instant, block_id: block::Hash, step: &mut PeerStep) {
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
@@ -2534,7 +2565,7 @@ impl PeerState {
         if !block.push_ended() {
             block.send_held_meta(step);
         }
-        block.send_held_hints(block_id, self.remote_node, step);
+        block.send_held_hints(now, block_id, self.remote_node, step);
         let held_count = block.pending_have.len();
         if held_count == 0 {
             return;
@@ -3676,7 +3707,12 @@ impl PeerState {
             .map(|(id, _)| *id)
             .collect();
         for id in deadlines {
-            self.release_held_haves(id, step);
+            self.release_held_haves(now, id, step);
+        }
+        for (id, block) in &mut self.blocks {
+            if block.hints_start.is_some_and(|start| now >= start) {
+                block.send_held_hints(now, *id, self.remote_node, step);
+            }
         }
         self.release_held_seeds(now, step);
 

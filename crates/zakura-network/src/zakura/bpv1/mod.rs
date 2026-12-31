@@ -20,6 +20,7 @@ pub mod codec;
 pub mod commitment;
 pub mod compact;
 pub mod config;
+mod hint_schedule;
 mod interest;
 pub mod memory;
 pub(in crate::zakura) mod overlap;

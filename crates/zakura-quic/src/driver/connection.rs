@@ -687,6 +687,7 @@ impl<S: UdpIo> ConnTask<S> {
             .sample(now(), load.delivered_bytes, load.udp_rx.bytes);
         load.rate_out = self.probe.rate_out();
         load.cwnd = stats.path.cwnd;
+        load.bytes_in_flight = self.probe.in_flight();
         load.accepted_send_bytes = self.counters.accepted_send_bytes;
         load.limits_applied = self.limits_applied;
         load.receive_credit_excess = self.receive_credit_excess();

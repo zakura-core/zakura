@@ -44,6 +44,7 @@ use super::{
     },
     compact::rebuild_time,
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
+    hint_schedule::{HintPeer, HintSchedule},
     interest::{Interest, InterestOp},
     memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
     overlap::{overlap, Overlap},
@@ -102,6 +103,13 @@ pub(super) fn holder_push_offset(local: &NodeId, peer: &NodeId, stripes: u32) ->
     let offset = peer_tiebreak(local_rotation_seed(local), peer);
     // The remainder of a `u32` stripe count fits u32.
     (offset % u64::from(stripes.max(1))) as u32
+}
+
+/// Whether a connection can send `bytes` more at once: no write waits, and the
+/// congestion window has room. The load lags by at most 50 ms.
+fn has_headroom(load: &ConnLoad, bytes: usize) -> bool {
+    // usize -> u64 widens on every supported target.
+    load.queued_send_bytes == 0 && load.cwnd.saturating_sub(load.bytes_in_flight) >= bytes as u64
 }
 
 /// Converts a `zakura-quic` [`ConnLoad`] snapshot into a routing [`PathEstimate`].
@@ -445,6 +453,9 @@ struct SharedNode {
     slices: SliceUse,
     /// Whether it keeps what its pool held of a block to serve slices.
     pool_slices: bool,
+    /// When this node sends each peer the pieces of a split announcement.
+    hint_schedule: HintSchedule,
+    have_pacing: HavePacing,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -892,6 +903,47 @@ impl SharedNode {
         }
     }
 
+    /// Picks when each session may send the metadata pieces of `broadcast`.
+    fn schedule_hints(&self, broadcast: &mut Broadcast) {
+        let Some((block_id, bytes)) = broadcast.hints() else {
+            return;
+        };
+        let loads: Vec<_> = {
+            let sessions = self.lock_sessions();
+            let readers = sessions.iter().filter(|(_, session)| session.split);
+            readers
+                .map(|(&peer, session)| (peer, session.load.as_ref().map(|load| *load.borrow())))
+                .collect()
+        };
+        let table = self.lock_table();
+        let Some(proposer) = table.proposer_of(&block_id) else {
+            return;
+        };
+        let peers = loads
+            .into_iter()
+            .filter(|(peer, _)| *peer != proposer)
+            .map(|(id, load)| HintPeer {
+                id,
+                rtt: load.and_then(|load| load.min_rtt),
+                ready: !table.paths().is_degraded(&id)
+                    && load.is_some_and(|load| has_headroom(&load, bytes)),
+            })
+            .collect();
+        drop(table);
+        let now = Instant::now();
+        let starts = if proposer == self.local_node {
+            self.hint_schedule.own(peers, now)
+        } else {
+            let later = now + self.have_pacing.delay;
+            self.hint_schedule.relayed(peers, now, later)
+        };
+        for (peer, start) in &starts {
+            tracing::debug!(target: "bpv1_stage", %block_id, local = ?self.local_node, ?peer,
+                hold_us = start.saturating_duration_since(now).as_micros(), "hints_scheduled");
+        }
+        broadcast.schedule_hints(starts);
+    }
+
     /// Closes `peer`'s connection for a protocol violation on `stream_kind`
     /// if `session_gen` still owns it (`bpv1-61`).
     fn protocol_close(&self, peer: &NodeId, session_gen: u64, stream_kind: u16, row: Bpv1CloseRow) {
@@ -1327,7 +1379,10 @@ impl SharedNode {
                     }
                 }
             }
-            BlockRoute::Broadcast(broadcast) => {
+            BlockRoute::Broadcast(mut broadcast) => {
+                if !self.hint_schedule.is_off() {
+                    self.schedule_hints(&mut broadcast);
+                }
                 self.broadcast(&broadcast);
                 if broadcast.admits() {
                     self.driver_tx.send(DriverMsg::WakeTick);
@@ -2608,6 +2663,8 @@ impl Bpv1Service {
             split_entries: overlap.split_entries,
             slices: overlap.slices,
             pool_slices: overlap.pool_slices,
+            hint_schedule: overlap.schedule,
+            have_pacing,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
             seed_pacing: std::sync::OnceLock::new(),
             lean_parts: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_LEAN_PARTS"),
@@ -6479,6 +6536,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn headroom_needs_an_empty_queue_and_an_open_window() {
+        let mut load = ConnLoad::with_path(Duration::from_millis(5), 1, 1);
+        load.cwnd = 2_000;
+        load.bytes_in_flight = 1_400;
+        assert!(has_headroom(&load, 600));
+        assert!(!has_headroom(&load, 601));
+        load.queued_send_bytes = 1;
+        assert!(!has_headroom(&load, 600));
     }
 
     #[test]

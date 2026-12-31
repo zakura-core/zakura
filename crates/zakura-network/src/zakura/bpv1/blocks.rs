@@ -3102,6 +3102,11 @@ impl BlockTable {
         meta.manifest.clone().zip(meta.compact.clone())
     }
 
+    /// The node that an admitted block's coinbase names as its proposer.
+    pub(super) fn proposer_of(&self, block_id: &block::Hash) -> Option<NodeId> {
+        Some(self.blocks.get(block_id)?.meta.proposer_node)
+    }
+
     /// The layout of an admitted block, to serve slices of its parts.
     pub(super) fn layout(
         &self,

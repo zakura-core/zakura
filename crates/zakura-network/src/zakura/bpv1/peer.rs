@@ -2823,6 +2823,37 @@ impl PeerState {
     }
 
     fn handle_pull_granted(&mut self, now: Instant, grant: PullGranted, step: &mut PeerStep) {
+        // A peer sends the slices of a part once, and then only the whole part.
+        // The rest of the grant still comes as slices.
+        let got = self.blocks.get(&grant.block_id);
+        let got = got.and_then(|block| block.slices_got.get(grant.stripe as usize));
+        if let (PartCheck::Slices(_), Some(got)) = (&grant.check, got) {
+            let [mut fresh, mut again] = [WantBitmap::EMPTY; 2];
+            for slot in grant.requested.iter() {
+                if got.contains(slot) {
+                    again.set(slot);
+                } else {
+                    fresh.set(slot);
+                }
+            }
+            if !again.is_empty() {
+                let check = PartCheck::Proof;
+                let whole = PullGranted {
+                    requested: again,
+                    check,
+                    ..grant.clone()
+                };
+                self.handle_pull_granted(now, whole, step);
+                if fresh.is_empty() {
+                    return;
+                }
+                let fresh = PullGranted {
+                    requested: fresh,
+                    ..grant
+                };
+                return self.handle_pull_granted(now, fresh, step);
+            }
+        }
         let PullGranted {
             block_id,
             stripe,
@@ -2882,13 +2913,9 @@ impl PeerState {
             return;
         }
         let part_bytes = u64::from(block.coding.part_bytes);
-        // An older peer sends proofs. A peer sends the slices of a part once,
-        // and then only the whole part.
+        // An older peer sends proofs.
         let check = match check {
             _ if !self.config.split => PartCheck::Proof,
-            PartCheck::Slices(_) if block.slices_got[stripe as usize].intersects(&requested) => {
-                PartCheck::Proof
-            }
             check => check,
         };
         let slices = match &check {

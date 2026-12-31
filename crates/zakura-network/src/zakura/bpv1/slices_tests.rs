@@ -348,6 +348,41 @@ fn a_session_asks_for_slices_once_and_then_for_the_part() {
         "{again:?}"
     );
 
+    // A slot that was not answered yet still comes as slices, beside a slot
+    // that was.
+    let local = case.local(|_| None);
+    let ask = SliceAsk::new(local.clone(), case.tree.clone(), BTreeMap::new());
+    let ask = Arc::new(ask);
+    let other = case.gaps(&local, 0).iter().find(|slot| *slot != 0).unwrap();
+    let mut state = peer(true, &case, now);
+    let Bpv1Message::WantSlices { want_id, .. } = grant(&mut state, &ask, 0, now) else {
+        panic!("a split session asks for slices");
+    };
+    let mut slots = WantBitmap::EMPTY;
+    slots.set(0);
+    let masks = ask.masks(0, &slots).unwrap();
+    let reply = case.serve(0, &slots, &masks, |_| true).remove(&0).unwrap();
+    receive(&mut state, want_id, 0, &reply, now);
+    let PeerInput::PullGranted(mut both) = pull(id(), 0, &[0, other], now) else {
+        unreachable!("pull builds a grant");
+    };
+    both.check = PartCheck::Slices(ask.clone());
+    let step = state.step(now, PeerInput::PullGranted(both));
+    let mut asked = Vec::new();
+    for output in &step.outputs {
+        let PeerOutput::SendControl(message) = output else {
+            continue;
+        };
+        match &**message {
+            Bpv1Message::Want { requested, .. } => asked.push((false, *requested)),
+            Bpv1Message::WantSlices { requested, .. } => asked.push((true, *requested)),
+            _ => {}
+        }
+    }
+    let mut fresh = WantBitmap::EMPTY;
+    fresh.set(other);
+    assert_eq!(asked, [(false, slots), (true, fresh)]);
+
     let mut older = peer(false, &case, now);
     let asked = grant(&mut older, &ask, 0, now);
     assert!(matches!(
@@ -669,6 +704,37 @@ fn an_empty_pool_is_asked_once_and_can_still_supply_the_part() {
     assert!(fail(&mut node, &second).is_empty());
 }
 
+/// A holder that was late is not asked again from its pool. That request would
+/// overlap the first, and the session would refuse it without end.
+#[test]
+fn a_late_holder_is_not_asked_from_its_pool() {
+    let case = Case::new();
+    let (mut node, gaps, first) = node_with_gaps(&case, true, &TxHolders::default(), &[]);
+    assert!(first.is_empty());
+    let announced = BlockInput::PeerAnnounced {
+        peer: node_id(3),
+        block_id: id(),
+        indices: gaps.iter().map(|(_, index)| *index).collect(),
+        peer_states: peers(),
+    };
+    let asked = pulls(&mut node, announced);
+    assert!(!asked.is_empty());
+    for (peer, stripe, slots, _) in asked {
+        let late = BlockInput::ReleaseClaims {
+            peer,
+            session_gen: 1,
+            block_id: id(),
+            stripe,
+            slots: slots.iter().collect(),
+            reason: ReleaseReason::Late,
+            peer_states: peers(),
+        };
+        let again = pulls(&mut node, late);
+        let overlaps = |pull: &Pull| pull.1 == stripe && pull.2.intersects(&slots);
+        assert!(!again.iter().any(overlaps), "{again:?}");
+    }
+}
+
 /// A block that falls back gives up its part tree and what its pool held.
 #[test]
 fn a_block_that_stops_collecting_drops_the_tree_and_the_pool_body() {
@@ -822,7 +888,7 @@ fn a_queued_reply_copies_nothing_until_it_is_written() {
         let mut parts = case.encoded.parts.iter();
         let part = parts.find(|part| part.index() == index).unwrap();
         let part = SliceSource::Part(part.clone());
-        let pool = SliceSource::Pool(local.clone());
+        let pool = SliceSource::Pool(Arc::downgrade(&local));
         for (source, expected) in [(part, &from_part), (pool, &from_pool)] {
             let reply = SliceReply::new(&layout, index, mask, source);
             let bytes = reply.as_ref().and_then(SliceReply::build);

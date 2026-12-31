@@ -2829,7 +2829,7 @@ impl Service for Bpv1Service {
                 session_gen,
                 ahead_bytes: 0,
                 can_pull: true,
-                split: true,
+                split,
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
@@ -3698,7 +3698,9 @@ impl Session {
             };
             let from = match parts.iter().find(|part| part.index() == index) {
                 Some(part) => Some(SliceSource::Part(part.clone())),
-                None => pool.clone().map(SliceSource::Pool),
+                None => pool
+                    .as_ref()
+                    .map(|pool| SliceSource::Pool(Arc::downgrade(pool))),
             };
             let reply = from.and_then(|from| SliceReply::new(&layout, index, mask, from));
             let Some(reply) = reply else {

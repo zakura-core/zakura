@@ -3294,9 +3294,12 @@ impl BlockTable {
     /// block's encoded bytes.
     pub fn retained_bound(config: &BlockConfig) -> u64 {
         let coding = config.profile.max_coding();
+        // The part tree, and the layout that serves slices of the parts.
         let tree = match config.tree_use {
             TreeUse::Check => 0,
-            TreeUse::Keep | TreeUse::Pull => PartTree::max_bytes(&coding),
+            TreeUse::Keep | TreeUse::Pull => {
+                PartTree::max_bytes(&coding).saturating_add(Layout::MAX_BYTES)
+            }
         };
         // Widening usize to u64 is lossless on supported targets.
         let per_block = (MetaEnvelope::MAX_ESTIMATED_BYTES as u64)
@@ -3594,7 +3597,7 @@ impl BlockTable {
                 let checked = block.hint_check.take().map(|(_, compact)| compact);
                 if let Some(tree) = tree {
                     block.meta.compact = checked;
-                    block.part_tree = Some(tree).filter(|_| tree_use != TreeUse::Check);
+                    block.part_tree = (tree_use != TreeUse::Check).then_some(tree);
                 }
                 self.finish_hints(now, block_id, &peer_states, step);
             }
@@ -5853,13 +5856,14 @@ impl BlockTable {
                 let unasked = |peer: &&NodeId| !st.asked_pool(slot, peer);
                 let likely = |peer: &NodeId| gap.is_some_and(|gap| gap.likely.contains(peer));
                 // Any pool may do if relay named none that is left.
-                let named = pools.iter().filter(unasked).any(likely);
+                let named = pools.iter().filter(open).filter(unasked).any(likely);
                 // A second pool is worth a round trip only if the first had
                 // some, or if relay named it.
                 let ask_pool = may_ask && (asks == 0 || gaps || named);
                 let from_pools = pools
                     .iter()
                     .filter(|_| ask_pool)
+                    .filter(open)
                     .filter(unasked)
                     .filter(|peer| !named || likely(peer));
                 for &peer in holders.chain(from_pools) {
@@ -5891,6 +5895,11 @@ impl BlockTable {
                     }) else {
                         continue;
                     };
+                    // The estimate used the mean. The gap itself must fit too.
+                    let fits = |room: &(_, u32, _, _)| room.1 >= shares(bytes, part_bytes);
+                    if !room.get(&peer).is_some_and(fits) {
+                        continue;
+                    }
                     let key = (rank.bucket, slot >= coding.k, rank, slot);
                     if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
                         best = Some((key, arrival, slot, peer, bytes));
@@ -6051,10 +6060,12 @@ impl BlockTable {
             None => PartCheck::Proof,
         };
         for (peer, grant) in grant_list {
-            let [mut parts, mut slices] = [WantBitmap::EMPTY; 2];
+            let [mut parts, mut proven, mut slices] = [WantBitmap::EMPTY; 3];
             for slot in grant.requested.iter() {
                 if st.sliced.contains_key(&slot) {
                     slices.set(slot);
+                } else if st.whole.contains(&slot) {
+                    proven.set(slot);
                 } else {
                     parts.set(slot);
                 }
@@ -6078,7 +6089,9 @@ impl BlockTable {
             }
             let ask = ask.map(|ask| (slices, PartCheck::Slices(Arc::new(ask))));
             let parts = (!parts.is_empty()).then(|| (parts, whole.clone()));
-            for (requested, check) in ask.into_iter().chain(parts) {
+            // A part whose slices failed comes with its proof.
+            let proven = (!proven.is_empty()).then_some((proven, PartCheck::Proof));
+            for (requested, check) in ask.into_iter().chain(parts).chain(proven) {
                 step.outputs.push(BlockOutput::GrantPull {
                     peer,
                     session_gen: grant.session_gen,
@@ -6877,7 +6890,9 @@ impl BlockTable {
             block.early_lacks.clear();
             block.rebuild_lacks = Some(body.missing_parts.clone());
             block.local_body = body.slices.clone();
-            block.slice_proposer = self.config.slice_proposer;
+            let proposer = block.meta.proposer_node;
+            block.slice_proposer = self.config.slice_proposer
+                && peer_states.iter().any(|ps| ps.peer == proposer && ps.split);
             block.pool_body = Some(body);
             self.submit_pool_body(block_id, step);
             if stripes.is_empty() && (cfg!(test) || std::env::var_os("WAVE_NO_PUSH").is_some()) {

@@ -11,14 +11,18 @@
 //! be the wrong one. A part that fails its check says nothing about the peer
 //! that filled it. The node then pulls that part whole.
 
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use zakura_chain::{serialization::ZcashSerialize, transaction::UnminedTx};
 
 use zakura_quic::NodeId;
 
 use super::{
-    compact::Compact,
+    compact::{Compact, MAX_AFTER_COINBASE},
     profile::Coding,
     tree::{encoding_id, verify_tree_part, PartTree, VerifiedPart},
     tx_holders::TxHolders,
@@ -66,6 +70,10 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// The most that [`Self::bytes`] returns: a start for the coinbase and each
+    /// transaction, and the end. Widening is lossless on supported targets.
+    pub(super) const MAX_BYTES: u64 = (MAX_AFTER_COINBASE as u64 + 2) * size_of::<u32>() as u64;
+
     /// The layout that `compact` commits to, if it fits `coding`.
     pub(super) fn new(coding: &Coding, compact: &Compact) -> Option<Self> {
         if !compact.valid_layout(coding) {
@@ -192,15 +200,16 @@ pub struct SliceReply {
 #[derive(Clone, Debug)]
 pub(super) enum SliceSource {
     Part(VerifiedPart),
-    /// Its bytes can be wrong. The receiver checks the part.
-    Pool(Arc<LocalBody>),
+    /// Its bytes can be wrong. The receiver checks the part. A peer that reads
+    /// slowly must not keep the body, so the reply is dropped with it.
+    Pool(Weak<LocalBody>),
 }
 
 impl PartialEq for SliceReply {
     fn eq(&self, other: &Self) -> bool {
         let same = match (&self.from, &other.from) {
             (SliceSource::Part(ours), SliceSource::Part(theirs)) => ours == theirs,
-            (SliceSource::Pool(ours), SliceSource::Pool(theirs)) => Arc::ptr_eq(ours, theirs),
+            (SliceSource::Pool(ours), SliceSource::Pool(theirs)) => ours.ptr_eq(theirs),
             _ => false,
         };
         same && self.index == other.index && self.mask == other.mask
@@ -220,6 +229,7 @@ impl SliceReply {
     ) -> Option<Self> {
         let mut mask = asked.to_vec();
         if let SliceSource::Pool(pool) = &from {
+            let pool = pool.upgrade()?;
             for (at, tx) in layout.span(&layout.part(index)?).enumerate() {
                 if pool.transactions.get(tx)?.is_none() {
                     mask[at / 8] &= !(1 << (at % 8));
@@ -250,6 +260,7 @@ impl SliceReply {
                 slice.map(|slice| out.extend_from_slice(slice)).is_some()
             }),
             SliceSource::Pool(pool) => {
+                let pool = pool.upgrade()?;
                 let part = self.layout.part(self.index)?;
                 let find = |tx, _, out: &mut Vec<u8>| pool.write(tx, &part, out);
                 self.layout.reply(self.index, &self.mask, find)

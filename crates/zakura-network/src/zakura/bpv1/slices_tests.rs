@@ -451,26 +451,46 @@ fn a_server_sends_slices_and_the_part_once_each() {
     assert_eq!(served, [1, 1, 0, 0]);
 }
 
-/// Slices that do not make their part bring the whole part from the same peer
-/// at once. Slices that only leave a gap bring a request for the rest.
-#[test]
-fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
-    let case = Case::new();
+/// The peer, the stripe, the slots and the check of a planned pull.
+type Pull = (NodeId, u32, WantBitmap, PartCheck);
+
+fn peers() -> Vec<PullPeerState> {
+    vec![PullPeerState {
+        peer: node_id(3),
+        session_gen: 1,
+        ahead_bytes: 0,
+        can_pull: true,
+        window_remaining: peer::PULL_WINDOW,
+    }]
+}
+
+/// The pulls that `node` plans on `input`.
+fn pulls(node: &mut Table, input: BlockInput) -> Vec<Pull> {
+    let step = node.table.step(node.now, input);
+    node.table.assert_invariants();
+    let pulls = step.outputs.into_iter().filter_map(|output| match output {
+        BlockOutput::GrantPull {
+            peer,
+            stripe,
+            requested,
+            check,
+            ..
+        } => Some((peer, stripe, requested, check)),
+        _ => None,
+    });
+    pulls.collect()
+}
+
+/// A node that lacks transactions 4 and 5 and rebuilt every other source part,
+/// the parts that it lacks, and what it pulls before a peer announces any.
+fn node_with_gaps(case: &Case, pool_slices: bool) -> (Table, Vec<(usize, u32)>, Vec<Pull>) {
     let coding = case.encoded.coding;
     let manifest = Manifest::prepare(&coding, &case.compact, 1_024).unwrap();
     let config = BlockConfig {
         slices: SliceUse::Always,
         tree_use: TreeUse::Keep,
+        pool_slices,
         ..BlockConfig::for_profile(Profile::W2)
-    };
-    let peers = || {
-        vec![PullPeerState {
-            peer: node_id(3),
-            session_gen: 1,
-            ahead_bytes: 0,
-            can_pull: true,
-            window_remaining: peer::PULL_WINDOW,
-        }]
     };
     let missing = |at| (4..6).contains(&at);
     let local = case.local(|at| (!missing(at)).then(|| case.txs[at].clone()));
@@ -486,46 +506,48 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
         _ => None,
     });
     let work_id = work_id.expect("whole hints start the lookup");
-    let mut step = |input| {
-        let step = node.table.step(node.now, input);
-        node.table.assert_invariants();
-        let grants = step.outputs.into_iter().filter_map(|output| match output {
-            BlockOutput::GrantPull {
-                peer,
-                stripe,
-                requested,
-                check,
-                ..
-            } => Some((peer, stripe, requested, check)),
-            _ => None,
-        });
-        grants.collect::<Vec<_>>()
+    let body = PoolBody {
+        transactions: Vec::new(),
+        missing_parts: gaps.iter().map(|(part, _)| *part).collect(),
+        _lease: None,
+        in_use: None,
+        slices: Some(local),
     };
-    step(BlockInput::PoolBodyFound {
+    let found = BlockInput::PoolBodyFound {
         work_id,
-        body: PoolBody {
-            transactions: Vec::new(),
-            missing_parts: gaps.iter().map(|(part, _)| *part).collect(),
-            _lease: None,
-            in_use: None,
-            slices: Some(local),
-        },
+        body,
         peer_states: vec![],
-    });
+    };
+    pulls(&mut node, found);
     let kept = |index: &u32| rest.iter().any(|(_, other)| other == index);
     let parts = case.encoded.parts.iter();
     let parts = parts.filter(|part| kept(&part.index())).cloned().collect();
-    step(BlockInput::CompactDone {
+    let done = BlockInput::CompactDone {
         work_id,
         parts,
         peer_states: peers(),
-    });
-    let grants = step(BlockInput::PeerAnnounced {
-        peer: node_id(3),
-        block_id: id(),
-        indices: gaps.iter().map(|(_, index)| *index).collect(),
-        peer_states: peers(),
-    });
+    };
+    let first = pulls(&mut node, done);
+    (node, gaps, first)
+}
+
+/// Slices that do not make their part bring the whole part from the same peer
+/// at once. Slices that only leave a gap bring a request for the rest.
+#[test]
+fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
+    let case = Case::new();
+    let coding = case.encoded.coding;
+    let (mut node, gaps, first) = node_with_gaps(&case, false);
+    assert!(first.is_empty(), "no peer has announced a part");
+    let grants = pulls(
+        &mut node,
+        BlockInput::PeerAnnounced {
+            peer: node_id(3),
+            block_id: id(),
+            indices: gaps.iter().map(|(_, index)| *index).collect(),
+            peer_states: peers(),
+        },
+    );
     let asks: Vec<_> = grants
         .iter()
         .filter_map(|(_, stripe, requested, check)| match check {
@@ -559,14 +581,17 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
     });
     let (gap, slots, fragment) = both.expect("one part holds both transactions");
     let mut unjoined = |index, fragment| {
-        step(BlockInput::PartUnjoined {
-            peer: node_id(3),
-            session_gen: 1,
-            block_id: id(),
-            index,
-            fragment,
-            peer_states: peers(),
-        })
+        pulls(
+            &mut node,
+            BlockInput::PartUnjoined {
+                peer: node_id(3),
+                session_gen: 1,
+                block_id: id(),
+                index,
+                fragment,
+                peer_states: peers(),
+            },
+        )
     };
     let again = unjoined(gap, Some(fragment));
     let [(peer, _, requested, PartCheck::Slices(next))] = again.as_slice() else {
@@ -577,6 +602,49 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
 
     let again = unjoined(index, None);
     assert_eq!(again, [(node_id(3), stripe, one, PartCheck::Proof)]);
+}
+
+/// A peer that has no part is asked once for what its pool holds. An empty
+/// answer leaves it a supplier of the part, and a failure as one is final.
+#[test]
+fn an_empty_pool_is_asked_once_and_can_still_supply_the_part() {
+    let case = Case::new();
+    let (mut node, gaps, first) = node_with_gaps(&case, true);
+    let asked = |pulls: &[Pull]| -> u16 {
+        let slices = |(.., check): &&Pull| matches!(check, PartCheck::Slices(_));
+        assert!(pulls.iter().all(|pull| slices(&pull)));
+        pulls.iter().map(|(.., slots, _)| slots.count()).sum()
+    };
+    // Other gaps wait for the peer's room, or are not needed to reach `k`.
+    let from_pool = asked(&first);
+    assert!(from_pool > 0);
+
+    let fail = |node: &mut Table, claims: &[Pull]| -> Vec<Pull> {
+        let release = |(peer, stripe, slots, _): &Pull| BlockInput::ReleaseClaims {
+            peer: *peer,
+            session_gen: 1,
+            block_id: id(),
+            stripe: *stripe,
+            slots: slots.iter().collect(),
+            reason: ReleaseReason::Failed,
+            peer_states: peers(),
+        };
+        claims
+            .iter()
+            .flat_map(|claim| pulls(node, release(claim)))
+            .collect()
+    };
+    assert!(fail(&mut node, &first).is_empty());
+
+    let announced = BlockInput::PeerAnnounced {
+        peer: node_id(3),
+        block_id: id(),
+        indices: gaps.iter().map(|(_, index)| *index).collect(),
+        peer_states: peers(),
+    };
+    let second = pulls(&mut node, announced);
+    assert_eq!(asked(&second), from_pool);
+    assert!(fail(&mut node, &second).is_empty());
 }
 
 /// A block that falls back gives up its part tree and what its pool held.

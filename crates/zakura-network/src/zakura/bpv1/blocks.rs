@@ -2058,6 +2058,8 @@ struct StripeState {
     whole: HashSet<u32>,
     /// The peers that were asked for slices of each slot from their pools.
     pool_asked: HashMap<u32, Vec<NodeId>>,
+    /// The slots whose current claim is on such a pool.
+    pool_claims: HashSet<u32>,
     /// Slots a peer sends unasked and has not delivered yet, with the sender:
     /// the proposer's flagged seeds (decision-19) or a holder's flagged
     /// pushes (decision-24). The first peer keeps the slot, and only a live
@@ -2141,6 +2143,7 @@ impl StripeState {
             sliced: HashMap::new(),
             whole: HashSet::new(),
             pool_asked: HashMap::new(),
+            pool_claims: HashSet::new(),
             incoming: HashMap::new(),
             rescued: HashMap::new(),
             raced_parity: false,
@@ -5270,6 +5273,7 @@ impl BlockTable {
                     });
                 }
                 st.claims.remove(&slot);
+                let from_pool = st.pool_claims.remove(&slot);
                 match reason {
                     ReleaseReason::Refused => {
                         st.recheck_sources = true;
@@ -5278,7 +5282,7 @@ impl BlockTable {
                     ReleaseReason::Retired => {}
                     // Its pool lacks the transactions. It can still get the
                     // part and serve it.
-                    ReleaseReason::Failed if st.asked_pool(slot, &peer) => {}
+                    ReleaseReason::Failed if from_pool => {}
                     ReleaseReason::Late | ReleaseReason::Failed => {
                         st.tried[slot as usize].insert(peer);
                     }
@@ -5881,11 +5885,16 @@ impl BlockTable {
             };
             // A supplier that neither announced the part nor finished the block
             // answers from its pool.
-            let from_pool = pools.contains(&peer)
-                && !st.announcers[slot as usize].contains(&peer)
-                && !done_peers.contains(&peer);
-            if from_pool {
+            let announcers = &st.announcers[slot as usize];
+            let mut holders = announcers
+                .iter()
+                .chain(done_peers.iter())
+                .chain(rescue.done_sources(slot, coding.k, announcers));
+            if holders.any(|holder| *holder == peer) {
+                st.pool_claims.remove(&slot);
+            } else {
                 st.pool_asked.entry(slot).or_default().push(peer);
+                st.pool_claims.insert(slot);
             }
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {

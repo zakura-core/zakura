@@ -57,6 +57,8 @@ pub mod fuzz;
 mod integration_tests;
 #[cfg(test)]
 mod interest_tests;
+#[cfg(test)]
+mod miner_mesh;
 #[cfg(all(test, not(zakura_sim)))]
 mod overlap_replay;
 #[cfg(test)]

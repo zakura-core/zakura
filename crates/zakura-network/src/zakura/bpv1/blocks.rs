@@ -6970,6 +6970,7 @@ impl BlockTable {
         block.phase = BlockPhase::Fallback;
         block.pool_body = None;
         block.drop_slices();
+        block.part_tree = None;
         block.piece_hits = Vec::new();
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         // The verifier still holds the assembled block's lease until that

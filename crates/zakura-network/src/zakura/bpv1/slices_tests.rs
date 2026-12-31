@@ -6,7 +6,7 @@ use zakura_chain::{block::Height, transaction::UnminedTx};
 use zakura_rt::time::Instant;
 
 use super::{
-    blocks::PullPeerState,
+    blocks::{PullPeerState, RECONSTRUCTION_DEADLINE},
     close::Bpv1CloseRow,
     codec::EncodedBody,
     compact::{Compact, PoolBody},
@@ -577,4 +577,48 @@ fn a_failed_join_is_pulled_whole_and_a_gap_is_asked_again() {
 
     let again = unjoined(index, None);
     assert_eq!(again, [(node_id(3), stripe, one, PartCheck::Proof)]);
+}
+
+/// A block that falls back gives up its part tree and what its pool held.
+#[test]
+fn a_block_that_stops_collecting_drops_the_tree_and_the_pool_body() {
+    let case = Case::new();
+    let coding = case.encoded.coding;
+    let manifest = Manifest::prepare(&coding, &case.compact, 1_024).unwrap();
+    let config = BlockConfig {
+        slices: SliceUse::Always,
+        tree_use: TreeUse::Keep,
+        ..BlockConfig::for_profile(Profile::W2)
+    };
+    let mut node = Table::with_config(config, manifest, &case.encoded, &case.compact);
+    let outputs: Vec<_> = (0..2).flat_map(|at| node.store(at)).collect();
+    let work_id = outputs.iter().find_map(|output| match output {
+        BlockOutput::StartCompact { work_id, .. } => Some(*work_id),
+        _ => None,
+    });
+    let local = case.local(|at| (at != 5).then(|| case.txs[at].clone()));
+    let body = PoolBody {
+        transactions: Vec::new(),
+        missing_parts: vec![0],
+        _lease: None,
+        in_use: None,
+        slices: Some(local.clone()),
+    };
+    node.table.step(
+        node.now,
+        BlockInput::PoolBodyFound {
+            work_id: work_id.unwrap(),
+            body,
+            peer_states: vec![],
+        },
+    );
+    assert!(Arc::strong_count(&local) > 1);
+    let before = node.table.retained_bytes();
+    let late = node.now + RECONSTRUCTION_DEADLINE;
+    let peer_states = vec![];
+    node.table.step(late, BlockInput::Tick { peer_states });
+    assert_eq!(node.table.block_phase(&id()), Some(BlockPhase::Fallback));
+    assert_eq!(Arc::strong_count(&local), 1);
+    let after = node.table.retained_bytes();
+    assert!(after + PartTree::max_bytes(&coding) <= before);
 }

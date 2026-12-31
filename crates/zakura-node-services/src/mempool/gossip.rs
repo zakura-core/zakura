@@ -10,14 +10,23 @@ pub enum Gossip {
 
     /// The full contents of an unmined transaction.
     Tx(UnminedTx),
+
+    /// One local submission with a missing transparent parent. Its admission
+    /// ends in the pool before the RPC reports a timeout.
+    RpcMissingParent(UnminedTx),
 }
 
 impl Gossip {
+    /// Bound only this admission. Peer submissions keep their usual deadline.
+    pub fn rpc_timeout(&self) -> Option<std::time::Duration> {
+        matches!(self, Self::RpcMissingParent(_)).then_some(std::time::Duration::from_secs(7))
+    }
+
     /// Return the [`UnminedTxId`] of a gossiped transaction.
     pub fn id(&self) -> UnminedTxId {
         match self {
             Gossip::Id(txid) => *txid,
-            Gossip::Tx(tx) => tx.id(),
+            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => tx.id(),
         }
     }
 
@@ -25,7 +34,7 @@ impl Gossip {
     pub fn tx(&self) -> Option<UnminedTx> {
         match self {
             Gossip::Id(_) => None,
-            Gossip::Tx(tx) => Some(tx.clone()),
+            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => Some(tx.clone()),
         }
     }
 }

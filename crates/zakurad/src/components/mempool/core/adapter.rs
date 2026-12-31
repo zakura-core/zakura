@@ -642,9 +642,14 @@ async fn bring_in(
     deadline: tokio::time::Instant,
 ) -> Result<(), BoxError> {
     let tx_id = item.id();
+    // Let the core decide the race with acceptance. Keep the outer wait
+    // long enough to receive its verdict after cancelling the admission.
+    let admission_deadline = item.rpc_timeout().map_or(deadline, |limit| {
+        deadline.min(tokio::time::Instant::now() + limit)
+    });
     // The body, and the legacy peer whose bytes it is, if any.
     let (tx, sender) = match item {
-        Gossip::Tx(tx) => {
+        Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => {
             let sender = match &from {
                 Some(QueueSource::LegacySocket(addr)) => Some(PeerSocketAddr::from(*addr)),
                 Some(QueueSource::Zakura(_)) | None => None,
@@ -731,7 +736,7 @@ async fn bring_in(
         Some(QueueSource::Zakura(_)) => None,
         _ => sender.and_then(|addr| shared.supplier(addr)),
     };
-    let reservation = reservation.give_up_at(deadline);
+    let reservation = reservation.give_up_at(admission_deadline);
     let Ok(verdict) = shared
         .handle
         .submit(reservation, tx, deadline + VERDICT_GRACE)
@@ -742,6 +747,11 @@ async fn bring_in(
     // The charge goes to the peer that served the body, here, in the
     // component that owns peer state.
     charge(&shared, &verdict, supplier, tx_id);
+    if admission_deadline < deadline
+        && matches!(verdict, Verdict::LocalFault(LocalFault::VerifyTimeout))
+    {
+        return Err("verification cancelled after waiting for a missing transparent parent".into());
+    }
     second_stage(tx_id, verdict)
 }
 

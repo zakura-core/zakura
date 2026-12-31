@@ -1,6 +1,6 @@
 //! Transaction Queue.
 //!
-//! All transactions that are sent from RPC methods should be added to this queue for retries.
+//! RPC submissions with missing or unchecked parents enter this queue only after admission.
 //! Transactions can fail to be inserted to the mempool immediately by different reasons,
 //! like having not mined utxos.
 //!

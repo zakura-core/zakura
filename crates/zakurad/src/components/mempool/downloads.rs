@@ -78,6 +78,32 @@ use super::{
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// The caller and its original time budget follow the transaction across tip changes.
+#[derive(Debug, Default)]
+pub struct Admission {
+    pub(super) responder: Option<oneshot::Sender<Result<(), BoxError>>>,
+    rpc_deadline: Option<tokio::time::Instant>,
+}
+
+const MISSING_PARENT_TIMEOUT: &str =
+    "verification cancelled after waiting for a missing transparent parent";
+
+impl Admission {
+    /// A completed task can wait for the pool to poll it past the deadline.
+    pub(super) fn cancel_if_expired(&mut self) -> bool {
+        if self
+            .rpc_deadline
+            .is_some_and(|end| tokio::time::Instant::now() >= end)
+        {
+            if let Some(sender) = self.responder.take() {
+                let _ = sender.send(Err(MISSING_PARENT_TIMEOUT.into()));
+            }
+            return true;
+        }
+        false
+    }
+}
+
 /// The result a download and verify task sends to [`Downloads`].
 type TaskResult = Result<
     Result<
@@ -85,7 +111,7 @@ type TaskResult = Result<
             VerifiedUnminedTx,
             Vec<transparent::OutPoint>,
             Option<Height>,
-            Option<oneshot::Sender<Result<(), BoxError>>>,
+            Admission,
         ),
         Box<(TransactionDownloadVerifyError, UnminedTxId)>,
     >,
@@ -378,7 +404,7 @@ where
                 VerifiedUnminedTx,
                 Vec<transparent::OutPoint>,
                 Option<Height>,
-                Option<oneshot::Sender<Result<(), BoxError>>>,
+                Admission,
             ),
             Box<(UnminedTxId, TransactionDownloadVerifyError)>,
         >,
@@ -411,10 +437,10 @@ where
                 "each result belongs to an in-flight task, because cancel_all replaces the channel",
             );
             let (result, completed_txid) = match result {
-                Ok(Ok((tx, spent_mempool_outpoints, tip_height, rsp_tx))) => {
+                Ok(Ok((tx, spent_mempool_outpoints, tip_height, admission))) => {
                     let hash = tx.transaction.id();
                     (
-                        Ok(Ok((tx, spent_mempool_outpoints, tip_height, rsp_tx))),
+                        Ok(Ok((tx, spent_mempool_outpoints, tip_height, admission))),
                         Some(hash),
                     )
                 }
@@ -518,7 +544,27 @@ where
         source: Option<QueueSource>,
         rsp_tx: Option<oneshot::Sender<Result<(), BoxError>>>,
     ) -> Result<(), MempoolError> {
-        self.queue(gossiped_tx, source, rsp_tx, false)
+        let admission = Admission {
+            responder: rsp_tx,
+            rpc_deadline: gossiped_tx
+                .rpc_timeout()
+                .map(|wait| tokio::time::Instant::now() + wait),
+        };
+        self.queue(gossiped_tx, source, admission, false)
+    }
+
+    /// Recheck against the new height without restarting the RPC clock.
+    pub(super) fn retry_after_tip_growth(
+        &mut self,
+        tx: UnminedTx,
+        admission: Admission,
+    ) -> Result<(), MempoolError> {
+        let request = if admission.rpc_deadline.is_some() {
+            Gossip::RpcMissingParent(tx)
+        } else {
+            Gossip::Tx(tx)
+        };
+        self.queue(request, None, admission, false)
     }
 
     /// Queue a transaction that was pending before a chain tip reset for
@@ -531,11 +577,11 @@ where
         gossiped_tx: Gossip,
         source: Option<QueueSource>,
     ) -> Result<(), MempoolError> {
-        self.queue(gossiped_tx, source, None, true)
+        self.queue(gossiped_tx, source, Admission::default(), true)
     }
 
     #[instrument(
-        skip(self, gossiped_tx, source, rsp_tx),
+        skip(self, gossiped_tx, source, admission),
         fields(txid = %gossiped_tx.id(), source = tracing::field::Empty)
     )]
     #[allow(clippy::unwrap_in_result)]
@@ -543,7 +589,7 @@ where
         &mut self,
         gossiped_tx: Gossip,
         source: Option<QueueSource>,
-        mut rsp_tx: Option<oneshot::Sender<Result<(), BoxError>>>,
+        mut admission: Admission,
         retried_after_tip_reset: bool,
     ) -> Result<(), MempoolError> {
         let txid = gossiped_tx.id();
@@ -604,10 +650,11 @@ where
         let max_transaction_bytes = self.max_transaction_bytes;
         let peer_cooldowns = self.peer_cooldowns.clone();
 
+        let rpc_deadline = admission.rpc_deadline;
         let gossiped_tx_req = gossiped_tx.clone();
 
         let fut = async move {
-            if let Gossip::Tx(tx) = &gossiped_tx {
+            if let Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) = &gossiped_tx {
                 Self::check_transaction_size(tx, max_transaction_bytes)?;
             }
 
@@ -636,7 +683,7 @@ where
                     Self::check_transaction_size(&tx, max_transaction_bytes)?;
                     (tx, advertiser_addr)
                 }
-                Gossip::Tx(tx) => {
+                Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => {
                     metrics::counter!(
                         "mempool.pushed.transactions.total",
                         "version" => format!("{}",tx.transaction().version()),
@@ -712,7 +759,12 @@ where
         let results_tx = self.results_tx.clone();
         let verification_finished = self.verification_finished.clone();
         let task = tokio::spawn(async move {
-            let fut = tokio::time::timeout(RATE_LIMIT_DELAY, fut);
+            // The verifier and timeout share a single result path. Drop the
+            // losing future before acknowledging cancellation to the client.
+            let fut = tokio::time::timeout_at(
+                rpc_deadline.unwrap_or_else(|| tokio::time::Instant::now() + RATE_LIMIT_DELAY),
+                fut,
+            );
 
             // Prefer the cancel handle if both are ready.
             let result = tokio::select! {
@@ -720,7 +772,7 @@ where
                 _ = &mut cancel_rx => {
                     trace!("task cancelled prior to completion");
                     metrics::counter!("mempool.cancelled.verify.tasks.total").increment(1);
-                    if let Some(rsp_tx) = rsp_tx.take() {
+                    if let Some(rsp_tx) = admission.responder.take() {
                         let _ = rsp_tx.send(Err("verification cancelled".into()));
                     }
 
@@ -729,17 +781,22 @@ where
                 verification = fut => {
                     verification
                         .inspect_err(|_elapsed| {
-                            if let Some(rsp_tx) = rsp_tx.take() {
-                                let _ = rsp_tx.send(Err("timeout waiting for verification result".into()));
+                            if let Some(rsp_tx) = admission.responder.take() {
+                                let message = if rpc_deadline.is_some() {
+                                    MISSING_PARENT_TIMEOUT
+                                } else {
+                                    "timeout waiting for verification result"
+                                };
+                                let _ = rsp_tx.send(Err(message.into()));
                             }
                         })
                         .map_err(|elapsed| (txid, elapsed))
                         .map(|inner_result| {
                             match inner_result {
-                                Ok((transaction, spent_mempool_outpoints, tip_height)) => Ok((transaction, spent_mempool_outpoints, tip_height, rsp_tx)),
+                                Ok((transaction, spent_mempool_outpoints, tip_height)) => Ok((transaction, spent_mempool_outpoints, tip_height, admission)),
                                 Err(boxed_err) => {
                                     let (tx_verifier_error, tx_id) = *boxed_err;
-                                    if let Some(rsp_tx) = rsp_tx.take() {
+                                    if let Some(rsp_tx) = admission.responder.take() {
                                         let error_msg = format!(
                                             "failed to validate tx: {tx_id}, error: {tx_verifier_error}"
                                         );
@@ -849,6 +906,12 @@ where
         self.cancel_handles
             .iter()
             .map(|(_tx_id, (_handle, tx, source))| (tx, source))
+    }
+
+    /// Reset drops the old responder, so never restart a cancellable RPC without its caller.
+    pub(super) fn reset_requests(&self) -> impl Iterator<Item = (&Gossip, &Option<QueueSource>)> {
+        self.transaction_requests()
+            .filter(|(tx, _)| tx.rpc_timeout().is_none())
     }
 
     /// Reject transactions that exceed the configured serialized size limit.
@@ -1288,12 +1351,10 @@ mod tests {
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The mempool only drains verified transactions when it is polled, so
-    /// the signal must not fire until the result can be drained.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn verification_finished_signal_follows_drainable_result() {
-        let verification_finished = Arc::new(Notify::new());
-        let mut downloads = Downloads::new(
+    fn verifying_downloads(
+        verification_finished: Arc<Notify>,
+    ) -> Downloads<PendingNetwork, PendingVerifier, PendingState> {
+        Downloads::new(
             BoxCloneService::new(service_fn(|_request| async move {
                 panic!("pushed transactions must not be downloaded");
             })),
@@ -1321,8 +1382,85 @@ mod tests {
             false,
             u64::MAX,
             PeerCooldowns::default(),
-            verification_finished.clone(),
+            verification_finished,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_parent_tip_retry_keeps_deadline_and_cannot_survive_reset() {
+        let mut first = verifying_downloads(Arc::new(Notify::new()));
+        let (sender, receiver) = oneshot::channel();
+        let start = tokio::time::Instant::now();
+        first
+            .download_if_needed_and_verify(
+                Gossip::RpcMissingParent(empty_v5_transaction(1)),
+                None,
+                Some(sender),
+            )
+            .expect("queued");
+        let (tx, _, _, admission) = first
+            .next()
+            .await
+            .expect("result")
+            .expect("in time")
+            .expect("verified");
+
+        // The result is stale. Only two seconds remain for the new height.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut retry = pending_downloads();
+        retry
+            .retry_after_tip_growth(tx.transaction, admission)
+            .expect("retry queued");
+        assert_eq!(retry.transaction_requests().count(), 1);
+        assert_eq!(retry.reset_requests().count(), 0);
+        assert!(retry.next().await.expect("retry result").is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(7));
+        assert_eq!(
+            receiver
+                .await
+                .expect("caller gets a response")
+                .expect_err("cancelled")
+                .to_string(),
+            MISSING_PARENT_TIMEOUT
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_parent_result_cannot_be_admitted_after_deadline() {
+        let mut first = verifying_downloads(Arc::new(Notify::new()));
+        let (sender, receiver) = oneshot::channel();
+        first
+            .download_if_needed_and_verify(
+                Gossip::RpcMissingParent(empty_v5_transaction(1)),
+                None,
+                Some(sender),
+            )
+            .expect("queued");
+        let (_, _, _, mut admission) = first
+            .next()
+            .await
+            .expect("result")
+            .expect("in time")
+            .expect("verified");
+        assert!(!admission.cancel_if_expired());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(admission.cancel_if_expired());
+        assert_eq!(
+            receiver
+                .await
+                .expect("caller gets a response")
+                .expect_err("cancelled")
+                .to_string(),
+            MISSING_PARENT_TIMEOUT
+        );
+    }
+
+    /// The mempool only drains verified transactions when it is polled, so
+    /// the signal must not fire until the result can be drained.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verification_finished_signal_follows_drainable_result() {
+        let verification_finished = Arc::new(Notify::new());
+        let mut downloads = verifying_downloads(verification_finished.clone());
 
         downloads
             .download_if_needed_and_verify(Gossip::Tx(empty_v5_transaction(1)), None, None)
@@ -1345,36 +1483,7 @@ mod tests {
         const BATCH: usize = 500;
 
         let verification_finished = Arc::new(Notify::new());
-        let mut downloads = Downloads::new(
-            BoxCloneService::new(service_fn(|_request| async move {
-                panic!("pushed transactions must not be downloaded");
-            })),
-            BoxCloneService::new(service_fn(|request| async move {
-                let tx::Request::Mempool { transaction, .. } = request else {
-                    panic!("unexpected transaction verifier request: {request:?}");
-                };
-                let miner_fee = transaction.conventional_fee();
-                let transaction =
-                    VerifiedUnminedTx::new(transaction, miner_fee, 0, 0, Arc::new(Vec::new()))
-                        .expect("test transaction pays its conventional fee");
-
-                Ok::<_, BoxError>(tx::Response::Mempool {
-                    transaction,
-                    spent_mempool_outpoints: Vec::new(),
-                })
-            })),
-            BoxCloneService::new(service_fn(|request| async move {
-                match request {
-                    zs::ReadRequest::Transaction(_) => Ok(zs::ReadResponse::Transaction(None)),
-                    zs::ReadRequest::Tip => Ok(zs::ReadResponse::Tip(None)),
-                    request => Err(format!("unexpected state request: {request:?}").into()),
-                }
-            })),
-            false,
-            u64::MAX,
-            PeerCooldowns::default(),
-            verification_finished.clone(),
-        );
+        let mut downloads = verifying_downloads(verification_finished.clone());
 
         for index in 0..BATCH {
             let index = u32::try_from(index).expect("the batch size fits in u32");

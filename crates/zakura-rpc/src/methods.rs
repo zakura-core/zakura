@@ -150,7 +150,7 @@ use types::{
     validate_address::ValidateAddressResponse,
     z_validate_address::ZValidateAddressResponse,
 };
-use unspendable_input::{spent_input, wait_for_unspendable_input};
+use unspendable_input::{check_inputs, Inputs, SPENT_LOOKUP_TIMEOUT};
 
 /// Calls a Tower service and maps readiness or call errors to
 /// [`server::error::LegacyCode::Misc`].
@@ -2752,28 +2752,42 @@ where
 
         let transaction_hash = raw_transaction.hash();
 
-        // A transaction with a spent input takes no mempool or retry queue slot (up to
-        // `MAX_SPENT_LOOKUPS` inputs).
-        match spent_input(&self.read_state, &raw_transaction).await {
-            Ok(None) => {}
-            Ok(Some(reason)) => {
-                return Err(format!("transaction not accepted: {reason}"))
+        // Bound all lookups, including a parent moving from the pool to the chain.
+        let inputs = match tokio::time::timeout(
+            SPENT_LOOKUP_TIMEOUT,
+            check_inputs(&mempool, &self.read_state, &raw_transaction),
+        )
+        .await
+        {
+            Ok(Ok(inputs)) => inputs,
+            Ok(Err(error)) => {
+                tracing::debug!(?error, "could not look up a sent transaction's inputs");
+                Inputs::Inconclusive
+            }
+            Err(_) => {
+                tracing::debug!("spent input check timed out");
+                Inputs::Inconclusive
+            }
+        };
+
+        // An inconclusive lookup can hide a missing parent. Keep the normal
+        // verification time, but only retry the payment after acceptance.
+        let tx = UnminedTx::from(raw_transaction);
+        let (transaction_parameter, deferred_retry) = match inputs {
+            Inputs::Spent => {
+                return Err("transaction not accepted: a transparent input is already spent in the best chain, or its output never existed")
                     .map_error(server::error::LegacyCode::Verify);
             }
-            // The mempool looks the inputs up again.
-            Err(error) => {
-                tracing::debug!(?error, "could not look up a sent transaction's inputs")
+            Inputs::MissingParent => (mempool::Gossip::RpcMissingParent(tx.clone()), Some(tx)),
+            Inputs::Inconclusive => (mempool::Gossip::Tx(tx.clone()), Some(tx)),
+            Inputs::Normal => {
+                let _ = queue_sender.send(tx.clone());
+                (mempool::Gossip::Tx(tx), None)
             }
-        }
-
-        // send transaction to the rpc queue, ignore any error.
-        let unmined_transaction = UnminedTx::from(raw_transaction.clone());
-        let _ = queue_sender.send(unmined_transaction.clone());
-
-        let transaction_parameter = mempool::Gossip::Tx(raw_transaction.into());
+        };
         let request = mempool::Request::Queue(vec![transaction_parameter]);
 
-        let response = call_service(mempool.clone(), request).await?;
+        let response = call_service(mempool, request).await?;
 
         let mut queue_results = match response {
             mempool::Response::Queued(results) => results,
@@ -2786,24 +2800,17 @@ where
             "mempool service returned more results than expected"
         );
 
-        let verification = queue_results
+        let queue_result = queue_results
             .pop()
             .expect("there should be exactly one item in Vec")
             .inspect_err(|err| tracing::debug!("sent transaction to mempool: {:?}", &err))
+            .map_misc_error()?
+            .await
             .map_misc_error()?;
 
-        // The mempool waits for a missing parent much longer than RPC callers do, so the caller
-        // can get an answer while the mempool still holds the transaction.
-        let queue_result = tokio::select! {
-            biased;
-            result = verification => result.map_misc_error()?,
-            reason = wait_for_unspendable_input(
-                mempool,
-                self.read_state.clone(),
-                unmined_transaction,
-            ) => Err(format!("transaction not accepted: {reason}").into()),
-        };
-
+        if let (Ok(()), Some(tx)) = (&queue_result, deferred_retry) {
+            let _ = queue_sender.send(tx);
+        }
         tracing::debug!("sent transaction to mempool: {:?}", &queue_result);
 
         queue_result

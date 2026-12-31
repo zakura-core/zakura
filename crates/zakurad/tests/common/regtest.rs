@@ -856,6 +856,44 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     assert!(refusal.to_string().contains(&wrong_branch), "{refusal}");
     client.mine_proposed_block(&net).await?;
     client.send_raw_transaction(&funding).await?;
+
+    // The unmined funding transaction creates legacy change at 0 and a PQ
+    // output at 1. Neither input kind can refer to an output at 2.
+    let nonexistent = OutPoint {
+        hash: funding.hash(),
+        index: 2,
+    };
+    let legacy = Input::PrevOut {
+        outpoint: nonexistent,
+        unlock_script: Script::new(&[0x01, 0x51]),
+        sequence: u32::MAX,
+    };
+    let pq = PqInput {
+        outpoint: nonexistent,
+        sequence: u32::MAX,
+        unlock_script: Script::new(&[]),
+    };
+    for (inputs, pq_inputs) in [(vec![legacy], vec![]), (vec![], vec![pq])] {
+        let invalid = v7(
+            inputs,
+            vec![Output::new((pq_value - fee).try_into()?, miner.script())],
+            pq_inputs,
+            vec![],
+            fee,
+        )?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(4),
+            client.send_raw_transaction(&invalid),
+        )
+        .await?
+        .expect_err("the pooled parent has no third output")
+        .to_string();
+        assert!(
+            error.starts_with("-25:") && error.contains("output never existed"),
+            "{error}"
+        );
+    }
+
     let block = client.mine_proposed_block(&net).await?;
     assert!(block
         .transactions
@@ -985,8 +1023,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         "getaddresstxids returns the receive and the spend in chain order"
     );
 
-    // The mempool waits a minute for a missing input. An RPC caller learns at once that an input
-    // is spent, and after a short wait that it is unknown.
+    // A spent input can be rejected before the transaction enters either queue.
     let legacy_spend = |outpoint: OutPoint, value: i64| {
         v7(
             vec![Input::PrevOut {
@@ -1016,13 +1053,35 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     )?;
     let (parent_input, parent_value) = op_true_coinbase_output(&matured[1], &miner)?;
     let parent = legacy_spend(parent_input, i64::from(parent_value))?;
-    let child = legacy_spend(
+    let recipient = Address::from_script_hash(NetworkKind::Regtest, [42; 20]);
+    let amount = 1_000_000i64;
+    let pay = |outpoint: OutPoint, value: i64| {
+        v7(
+            vec![Input::PrevOut {
+                outpoint,
+                unlock_script: Script::new(&[0x01, 0x51]),
+                sequence: u32::MAX,
+            }],
+            vec![
+                Output::new(amount.try_into()?, recipient.script()),
+                Output::new((value - amount - fee).try_into()?, miner.script()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            fee,
+        )
+    };
+    let child = pay(
         OutPoint {
             hash: parent.hash(),
             index: 0,
         },
         i64::from(parent_value) - fee,
     )?;
+    let (other, other_value) = op_true_coinbase_output(&matured[2], &miner)?;
+    let retry = pay(other, i64::from(other_value))?;
+    let before = address_call("getaddressbalance", vec![recipient.to_string()]).await?;
+    assert_eq!(before["balance"], 0);
     let at_once = Duration::from_secs(4);
     let spent = "a transparent input is already spent in the best chain";
     for (transaction, reason, limit) in [
@@ -1030,11 +1089,6 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         (pq_double_spend, spent, at_once),
         // A mined transaction spent its own inputs, so the mempool answers.
         (spend.clone(), "committed to the best chain", at_once),
-        (
-            child.clone(),
-            "could not find transparent input UTXO",
-            Duration::from_secs(20),
-        ),
     ] {
         let sent = std::time::Instant::now();
         let rejection = client
@@ -1048,21 +1102,39 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         assert!(elapsed < limit, "took {elapsed:?}: {rejection}");
     }
 
-    // The mempool still holds the child, and accepts it once its parent arrives.
+    // A wallet might pay again from a different coin after an explicit rejection.
+    // Once the parent arrives, only the replacement should pay the recipient.
+    let sent = std::time::Instant::now();
+    let rejection =
+        tokio::time::timeout(Duration::from_secs(20), client.send_raw_transaction(&child))
+            .await?
+            .expect_err("the missing parent should cause cancellation")
+            .to_string();
+    assert!(
+        rejection.starts_with("-25: verification cancelled"),
+        "{rejection}"
+    );
+    assert!(sent.elapsed() >= Duration::from_secs(7));
+    client.send_raw_transaction(&retry).await?;
     client.send_raw_transaction(&parent).await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let pooled: Vec<String> = client
-                .json_result_from_call("getrawmempool", "[]")
-                .await
-                .map_err(|e| eyre!(e))?;
-            if pooled.contains(&child.hash().to_string()) {
-                return Ok::<_, eyre::Report>(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await??;
+
+    let block = client.mine_proposed_block(&net).await?;
+    let mined = |tx: &Transaction| {
+        block
+            .transactions
+            .iter()
+            .any(|item| item.hash() == tx.hash())
+    };
+    assert!(mined(&parent));
+    assert!(mined(&retry));
+    assert!(!mined(&child));
+    let remaining: Vec<String> = client
+        .json_result_from_call("getrawmempool", "[]")
+        .await
+        .map_err(|e| eyre!(e))?;
+    assert!(!remaining.contains(&child.hash().to_string()));
+    let after = address_call("getaddressbalance", vec![recipient.to_string()]).await?;
+    assert_eq!(after["received"], amount);
 
     node.kill(false)?;
     node.wait_with_output()?

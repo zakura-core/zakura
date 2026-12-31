@@ -32,6 +32,8 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `Gossip::rpc_timeout` | `crates/zakura-node-services/src/mempool/gossip.rs` | 5s RPC wait → 7s admission deadline | [#3202](https://github.com/zakura-core/zakura/pull/3202) | Replace `UNKNOWN_PARENT_WAIT` with a deadline enforced by the pool so a local submission cannot enter after its cancellation. |
+| `SPENT_LOOKUP_TIMEOUT` | `crates/zakura-rpc/src/methods/unspendable_input.rs` | new → 250ms | [#3202](https://github.com/zakura-core/zakura/pull/3202) | Bound the entire preliminary input check before falling back to ordinary submission. |
 | `UNKNOWN_PARENT_WAIT` | `crates/zakura-rpc/src/methods/unspendable_input.rs` | new → `5s` | [#3201](https://github.com/zakura-core/zakura/pull/3201) | How long `sendrawtransaction` waits for an unknown parent before it answers. Leaves time to verify a parent sent just before its child, and fits a 10-second client timeout. |
 | `MAX_SPENT_LOOKUPS` | `crates/zakura-rpc/src/methods/unspendable_input.rs` | new → 1,000 inputs | [#3201](https://github.com/zakura-core/zakura/pull/3201) | Bound the state reads that `sendrawtransaction` makes before the mempool's own limits apply. |
 | `WINDOW` | `crates/zakura-state/src/service/finalized_state/recovery_tree_replay/archive.rs` | new → 4,096 headers | [#3139](https://github.com/zakura-core/zakura/pull/3139) | Bound each header scan and release the database iterator before waiting for transaction data. |

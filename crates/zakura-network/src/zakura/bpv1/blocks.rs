@@ -3117,6 +3117,11 @@ impl BlockTable {
         Some(self.blocks.get(block_id)?.meta.proposer_node)
     }
 
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn envelope(&self, block_id: &block::Hash) -> Option<MetaEnvelope> {
+        Some(*self.blocks.get(block_id)?.meta.clone())
+    }
+
     /// The layout of an admitted block, to serve slices of its parts. The block
     /// keeps it for the next request.
     pub(super) fn layout(&self, block_id: &block::Hash) -> Option<Arc<Layout>> {

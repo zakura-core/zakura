@@ -2004,6 +2004,15 @@ impl Bpv1Handle {
         lock(self.node.stages.as_ref()?).repair(block_id)
     }
 
+    /// The announcement of a block in the table, with its hints.
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn block_envelope(
+        &self,
+        block_id: &block::Hash,
+    ) -> Option<super::blocks::MetaEnvelope> {
+        self.node.lock_table().envelope(block_id)
+    }
+
     /// The layout of a block in the table.
     #[cfg(all(test, not(zakura_sim)))]
     pub(super) fn block_layout(

@@ -170,12 +170,85 @@ impl Trial {
     }
 }
 
-mod tests {
-    use super::super::super::test_support::{node_id, regtest_nu7};
+pub(in super::super) mod tests {
+    use super::super::super::split::{HintMode, Manifest};
+    use super::super::super::split_tests::{body, Table};
+    use super::super::super::test_support::{make_envelope, node_id, regtest_nu7};
+    use super::super::super::{BlockConfig, Profile};
     use super::super::tests::proposal;
     use super::*;
 
     const RTT: Duration = Duration::from_millis(70);
+
+    /// What a gateway sends for `env` when the receiver acknowledged its
+    /// candidate, evicted it, and the sender does not know that yet.
+    pub(in super::super::super) fn after_a_stale_acknowledgement(
+        parent: block::Hash,
+        height: Height,
+        env: &MetaEnvelope,
+    ) -> MetaEnvelope {
+        let network = regtest_nu7();
+        let fields = CommitmentFields {
+            chain_id: network.genesis_hash().0,
+            compact: env.compact.clone(),
+            manifest: env.manifest.clone(),
+            profile_id: W2_PROFILE_ID,
+            coding: env.coding,
+            part_root: env.part_root,
+            proposer_node: env.proposer_node,
+        };
+        let key = Key::new(parent, &fields);
+        let gateway = node_id(8);
+        let mut trial = Trial {
+            enabled: true,
+            ..Default::default()
+        };
+        trial.subscribe(gateway);
+        let now = Duration::ZERO;
+        let ack = trial.offer(
+            gateway,
+            &network,
+            parent,
+            key,
+            fields,
+            now,
+            BYTES_PER_SECOND,
+        );
+        trial.acknowledge(gateway, ack.expect("the candidate is valid"));
+        trial.evict(gateway);
+        let sent = trial.solve(gateway, &network, height, key, env, RTT);
+        assert_eq!((trial.stats.stale_acks, trial.stats.full), (1, 1));
+        sent.expect("a miss sends the whole announcement")
+    }
+
+    /// The announcement that follows a stale acknowledgement brings the block
+    /// even if its hint pieces come last to first.
+    #[test]
+    fn a_stale_acknowledgement_and_reordered_hints_still_start_the_block() {
+        let (encoded, compact) = body();
+        let mut env = make_envelope(
+            block::Hash([7; 32]),
+            encoded.coding,
+            encoded.part_root,
+            node_id(1),
+        );
+        env.manifest = Manifest::prepare(&encoded.coding, &compact, 10);
+        env.compact = Some(compact.clone());
+        let mut sent = after_a_stale_acknowledgement(block::Hash([1; 32]), Height(1), &env);
+        assert_eq!(sent, *env);
+        sent.compact = None;
+        let config = BlockConfig {
+            hint_mode: HintMode::Forward,
+            ..BlockConfig::for_profile(Profile::W2)
+        };
+        let mut case = Table::with_envelope(config, sent, &compact);
+        let pieces = case.pieces();
+        for at in (0..pieces).rev() {
+            assert_eq!(case.hints(), None);
+            case.store(at);
+        }
+        assert_eq!(case.hints(), Some(compact));
+    }
 
     #[test]
     fn off_hit_and_forced_eviction() {

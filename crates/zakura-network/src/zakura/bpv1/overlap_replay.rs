@@ -34,6 +34,7 @@ use super::{
     bpv1_service_id,
     fuzz::chain::{block_of, committed_coinbase, v6_tx},
     hint_schedule::{HintOrder, HintSchedule},
+    miner_mesh::trial::tests::after_a_stale_acknowledgement,
     overlap::{overlap, Overlap},
     ports::PortFuture,
     repair_bytes::RepairBytes,
@@ -618,6 +619,94 @@ async fn a_stalled_relay_does_not_stop_delivery() {
         nodes.iter().skip(1).all(done)
     })
     .await;
+    shutdown.cancel();
+    for node in &nodes {
+        node.node.shutdown().await;
+    }
+    stalled.shutdown_background();
+}
+
+/// Every switch at once, with receivers that pull slices beside one that pulls
+/// proven parts, while two more receivers stall. A stale Miner Mesh
+/// acknowledgement leaves the announcement as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_switches_together_deliver_past_stalled_relays() {
+    let height = Height(20);
+    let proposes = Overlap {
+        split_entries: 8,
+        schedule: HintSchedule {
+            order: HintOrder::RelaysFirst,
+            spread: Duration::from_millis(50),
+            relay_fanout: Some(1),
+        },
+        traced: 256,
+        ..Overlap::default()
+    };
+    let slices = Overlap {
+        hint_mode: HintMode::Forward,
+        two_suppliers: true,
+        late_suppliers: true,
+        tree_use: TreeUse::Pull,
+        slices: SliceUse::Always,
+        slice_proposer: true,
+        pool_slices: true,
+        ..proposes
+    };
+    let shutdown = CancellationToken::new();
+    let stalled = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut nodes = vec![
+        node(190, height, &shutdown, &proposes).await,
+        node(191, height, &shutdown, &slices).await,
+        node(192, height, &shutdown, &proposes).await,
+    ];
+    let live = nodes.len();
+    for (seed, overlap) in [(193, slices), (194, proposes)] {
+        let shutdown = shutdown.clone();
+        let node = stalled.spawn(async move { node(seed, height, &shutdown, &overlap).await });
+        nodes.push(node.await.unwrap());
+    }
+    connect_all(&nodes).await;
+    for (round, percent) in [(1, 90), (2, 80), (3, 50), (4, 100), (5, 0)] {
+        let txs = transactions(height, round, 100);
+        let solved = block(&nodes[0].handle, height, &txs);
+        assert_eq!(format(&solved), 3);
+        let id = solved.hash();
+        for (at, receiver) in nodes[1..].iter().enumerate() {
+            fill(receiver, &txs, held(txs.len(), percent, false, at));
+        }
+        // The runtime's only worker waits here, so nothing on it runs.
+        let (resume, wait) = std::sync::mpsc::channel::<()>();
+        let (stopped, stops) = tokio::sync::oneshot::channel();
+        stalled.spawn(async move {
+            stopped.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        stops.await.unwrap();
+
+        assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
+        let done = |node: &Node| node.verifier.0.lock().unwrap().contains_key(&id);
+        wait_until("the live receivers assemble the block", || {
+            nodes[1..live].iter().all(done)
+        })
+        .await;
+        assert!(!nodes[live..].iter().any(done));
+        let sent = nodes[0].handle.block_envelope(&id).unwrap();
+        let parent = solved.header.previous_block_hash;
+        assert_eq!(after_a_stale_acknowledgement(parent, height, &sent), sent);
+        for receiver in &nodes[1..live] {
+            assert_eq!(receiver.handle.block_envelope(&id).unwrap(), sent);
+        }
+        resume.send(()).unwrap();
+        wait_until("the stalled receivers catch up", || {
+            nodes[live..].iter().all(done)
+        })
+        .await;
+    }
+    assert!(nodes.iter().all(|node| node.handle.live_sessions() == 4));
     shutdown.cancel();
     for node in &nodes {
         node.node.shutdown().await;

@@ -571,18 +571,37 @@ impl Table {
         encoded: &EncodedBody,
         compact: &Compact,
     ) -> Self {
-        let now = Instant::now();
-        let frames = manifest.frames(id(), compact);
         let mut envelope = make_envelope(id(), encoded.coding, encoded.part_root, node_id(1));
         envelope.manifest = Some(manifest);
+        Self::with_envelope(config, *envelope, compact)
+    }
+
+    /// Admits a split announcement, which came without its hints.
+    pub(super) fn with_envelope(
+        config: BlockConfig,
+        envelope: MetaEnvelope,
+        compact: &Compact,
+    ) -> Self {
+        let now = Instant::now();
+        let manifest = envelope.manifest.as_ref().expect("a split announcement");
+        let frames = manifest.frames(id(), compact);
         let mut table = BlockTable::new(config);
-        let step = admit_meta(&mut table, now, envelope, 1, &[]);
+        let step = admit_meta(&mut table, now, Box::new(envelope), 1, &[]);
         assert!(step
             .outputs
             .iter()
             .any(|output| matches!(output, BlockOutput::PublishAdmitted { .. })));
         assert!(!starts_lookup(&step.outputs));
         Self { table, now, frames }
+    }
+
+    pub(super) fn pieces(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The block's hints, once all of them came.
+    pub(super) fn hints(&self) -> Option<Compact> {
+        Some(self.table.split_hints(&id())?.1)
     }
 
     pub(super) fn store(&mut self, at: usize) -> Vec<BlockOutput> {

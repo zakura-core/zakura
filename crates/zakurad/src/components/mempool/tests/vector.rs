@@ -2872,6 +2872,205 @@ async fn mempool_reverifies_after_tip_change() -> Result<(), Report> {
     Ok(())
 }
 
+/// Answers the next verification request as a valid transaction.
+async fn verify_next_transaction(tx_verifier: &mut MockTxVerifier) {
+    tx_verifier
+        .expect_request_that(|_| true)
+        .map(|responder| {
+            let transaction = responder
+                .request()
+                .clone()
+                .mempool_transaction()
+                .expect("the mempool only sends mempool requests");
+
+            // Set a dummy fee and sigops.
+            responder.respond(transaction::Response::from(
+                VerifiedUnminedTx::new(
+                    transaction,
+                    Amount::try_from(1_000_000).expect("the fee is a valid amount"),
+                    0,
+                    0,
+                    std::sync::Arc::new(vec![]),
+                )
+                .expect("the fee covers the transaction"),
+            ));
+        })
+        .await;
+}
+
+/// A local submission that waits for a missing transparent parent has one
+/// deadline, and its caller is told that the attempt was cancelled once it
+/// passes. So the deadline must not start again when the chain grows during
+/// verification, and a result that is ready in time but collected after the
+/// deadline must not enter the mempool.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_parent_submission_keeps_its_deadline_when_the_tip_grows() -> Result<(), Report> {
+    use zakura_node_services::mempool::Gossip;
+
+    let network = nu_activation_test_network();
+    let blocks = generate_test_chain(&network, NU5_ACTIVATION_TEST_HEIGHT as usize + 2);
+    // The block after the NU5 reset boundary is a plain `TipAction::Grow`.
+    let grow_block = blocks[NU5_ACTIVATION_TEST_HEIGHT as usize].clone();
+    // This block is never committed, so its coinbase is not in the best chain.
+    // All verification is mocked, so the transaction contents don't matter.
+    let tx = blocks
+        .last()
+        .expect("generated chain is non-empty")
+        .transactions[0]
+        .clone();
+
+    let (
+        mut mempool,
+        _peer_set,
+        mut state_service,
+        mut chain_tip_change,
+        mut tx_verifier,
+        mut recent_syncs,
+        _mempool_transaction_receiver,
+    ) = setup(&network, u64::MAX, false).await;
+
+    for block in &blocks[..NU5_ACTIVATION_TEST_HEIGHT as usize] {
+        commit_block_and_wait_for_tip_change(
+            &mut state_service,
+            &mut chain_tip_change,
+            block.clone(),
+        )
+        .await;
+    }
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    let submission = Gossip::RpcMissingParent(tx.into());
+    let wait = submission
+        .rpc_timeout()
+        .expect("a submission with a missing parent has its own deadline");
+    let submitted = time::Instant::now();
+    let response = mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::Queue(vec![submission]))
+        .await
+        .unwrap();
+    let Response::Queued(mut queued) = response else {
+        unreachable!("a queue request gets a queue response");
+    };
+    let answer = queued
+        .pop()
+        .expect("one result per submission")
+        .expect("the submission is queued");
+
+    verify_next_transaction(&mut tx_verifier).await;
+
+    // Half the wait passes, then the chain grows before the mempool collects
+    // the result. The result is for the old height, so it is verified again.
+    time::sleep(wait / 2).await;
+    commit_block_and_wait_for_tip_change(&mut state_service, &mut chain_tip_change, grow_block)
+        .await;
+    mempool.dummy_call().await;
+    assert_eq!(mempool.tx_downloads().in_flight(), 1);
+    assert_eq!(mempool.storage().transaction_count(), 0);
+
+    verify_next_transaction(&mut tx_verifier).await;
+
+    // The second result is ready well inside the original deadline, and well
+    // inside a deadline restarted when the chain grew. It is collected just
+    // after the original one.
+    time::sleep_until(submitted + wait + Duration::from_millis(200)).await;
+    mempool.dummy_call().await;
+    assert_eq!(mempool.tx_downloads().in_flight(), 0);
+    assert_eq!(mempool.storage().transaction_count(), 0);
+    let error = timeout(Duration::from_secs(10), answer)
+        .await?
+        .expect("the caller is answered")
+        .expect_err("the deadline passed before the result was collected");
+    assert_eq!(
+        error.to_string(),
+        "verification cancelled after waiting for a missing transparent parent"
+    );
+
+    Ok(())
+}
+
+/// A chain reset verifies pending transactions again without their callers.
+/// The caller of a local submission that waits for a missing transparent
+/// parent is told that the attempt was cancelled, so the reset must drop
+/// that submission. Any other pending submission is verified again.
+#[tokio::test(flavor = "multi_thread")]
+async fn chain_reset_drops_a_pending_missing_parent_submission() -> Result<(), Report> {
+    use zakura_node_services::mempool::Gossip;
+
+    let network = nu_activation_test_network();
+    let blocks = generate_test_chain(&network, NU5_ACTIVATION_TEST_HEIGHT as usize + 2);
+    // Committing this block is a network upgrade reset (`TipAction::Reset`).
+    let reset_block = blocks[NU5_ACTIVATION_TEST_HEIGHT as usize - 1].clone();
+    // The last two blocks are never committed, so their coinbases are not in
+    // the best chain. All verification is mocked.
+    let ordinary = blocks[NU5_ACTIVATION_TEST_HEIGHT as usize].transactions[0].clone();
+    let missing_parent = blocks[NU5_ACTIVATION_TEST_HEIGHT as usize + 1].transactions[0].clone();
+
+    // The verifier never answers, so both submissions are pending at the reset.
+    let (
+        mut mempool,
+        _peer_set,
+        mut state_service,
+        mut chain_tip_change,
+        _tx_verifier,
+        mut recent_syncs,
+        _mempool_transaction_receiver,
+    ) = setup(&network, u64::MAX, false).await;
+
+    for block in &blocks[..NU5_ACTIVATION_TEST_HEIGHT as usize - 1] {
+        commit_block_and_wait_for_tip_change(
+            &mut state_service,
+            &mut chain_tip_change,
+            block.clone(),
+        )
+        .await;
+    }
+    mempool.enable(&mut recent_syncs).await;
+    assert!(mempool.is_enabled());
+
+    let response = mempool
+        .ready()
+        .await
+        .unwrap()
+        .call(Request::Queue(vec![
+            Gossip::Tx(ordinary.clone().into()),
+            Gossip::RpcMissingParent(missing_parent.into()),
+        ]))
+        .await
+        .unwrap();
+    let Response::Queued(mut queued) = response else {
+        unreachable!("a queue request gets a queue response");
+    };
+    assert_eq!(queued.len(), 2);
+    let answer = queued
+        .pop()
+        .expect("one result per submission")
+        .expect("the submission with a missing parent is queued");
+    assert_eq!(mempool.tx_downloads().in_flight(), 2);
+
+    commit_block_and_wait_for_tip_change(&mut state_service, &mut chain_tip_change, reset_block)
+        .await;
+    mempool.dummy_call().await;
+
+    let pending: Vec<_> = mempool
+        .tx_downloads()
+        .transaction_requests()
+        .map(|(request, _)| request.id())
+        .collect();
+    assert_eq!(pending, vec![ordinary.unmined_id()]);
+    assert_eq!(mempool.storage().transaction_count(), 0);
+    let error = timeout(Duration::from_secs(10), answer)
+        .await?
+        .expect("the caller is answered")
+        .expect_err("the reset ended the attempt");
+    assert_eq!(error.to_string(), "verification cancelled");
+
+    Ok(())
+}
+
 /// Checks that the mempool service responds to AwaitOutput requests after verifying transactions
 /// that create those outputs, or immediately if the outputs had been created by transaction that
 /// are already in the mempool.

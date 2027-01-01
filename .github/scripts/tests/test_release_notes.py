@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_notes  # noqa: E402
 from release_notes import (  # noqa: E402
     Item,
+    MainnetBlock,
     ModelSettings,
     NotesError,
     OpenAIDrafter,
@@ -27,7 +28,8 @@ from release_notes import (  # noqa: E402
     SupportWindow,
 )
 
-PUBLISHED_AT = datetime(2026, 11, 10, 19, 36, 4, tzinfo=timezone.utc)
+BLOCK_TIME = datetime(2026, 11, 10, 19, 36, 4, tzinfo=timezone.utc)
+RECENT_BLOCK = MainnetBlock(3_559_602, BLOCK_TIME)
 
 CHANGELOG = """# CHANGELOG
 
@@ -207,30 +209,43 @@ class ChangelogTests(unittest.TestCase):
 
 
 class SupportWindowTests(unittest.TestCase):
-    def window(self, **kwargs) -> SupportWindow:
+    def window(self, block=RECENT_BLOCK, **kwargs) -> SupportWindow:
         files = sources(**kwargs)
-        return release_notes.support_window(files.get, PUBLISHED_AT)
+        return release_notes.support_window(files.get, block)
 
     def test_capped_window_matches_the_v1_8_6_notes(self):
         window = self.window()
         self.assertEqual(window.height, 3_643_309)
-        self.assertEqual(window.reached_at, PUBLISHED_AT + timedelta(seconds=(3_643_309 - 3_559_602) * 25))
+        self.assertEqual(window.halt_at, BLOCK_TIME + timedelta(seconds=(3_643_310 - 3_559_602) * 25))
         self.assertEqual(
             window.sentence(),
-            "Supported on Mainnet until block 3,643,309, around December 5, 2026. "
-            "Upgrade warnings start about three days earlier.",
+            "Block 3,643,309 is the last supported Mainnet block. "
+            "The first unsupported block is expected around December 5, 2026 (UTC), "
+            "depending on block production. Upgrade warnings begin about three days before end of support.",
         )
 
-    def test_uncapped_window_is_45_days_after_publication(self):
+    def test_recent_block_dates_the_halt_independently_of_the_release_height(self):
         window = self.window(release_height="3_600_000", cap="")
         self.assertEqual(window.height, 3_600_000 + 45 * 3456)
-        self.assertEqual(window.reached_at, PUBLISHED_AT + timedelta(days=45))
+        self.assertEqual(window.halt_at, BLOCK_TIME + timedelta(seconds=(window.height + 1 - RECENT_BLOCK.height) * 25))
 
     def test_window_follows_the_nu7_spacing_change(self):
         # 999 blocks at 75 seconds reach NU7 activation; the rest of the 45 days run at 25 seconds.
-        window = self.window(release_height="3_542_405", cap="")
+        anchor = MainnetBlock(3_542_405, BLOCK_TIME)
+        window = self.window(anchor, release_height="3_542_405", cap="")
         self.assertEqual(window.height, 3_543_404 + (45 * 86400 - 999 * 75) // 25)
-        self.assertEqual(window.reached_at, PUBLISHED_AT + timedelta(days=45))
+        self.assertEqual(window.halt_at, BLOCK_TIME + timedelta(days=45, seconds=25))
+
+    def test_tip_at_last_supported_height_projects_one_more_block(self):
+        window = self.window(MainnetBlock(3_643_309, BLOCK_TIME))
+        self.assertEqual(window.halt_at, BLOCK_TIME + timedelta(seconds=25))
+
+    def test_missing_block_and_past_support_both_omit_the_date(self):
+        for block in (None, MainnetBlock(3_643_310, BLOCK_TIME)):
+            with self.subTest(block=block):
+                window = self.window(block)
+                self.assertIsNone(window.halt_at)
+                self.assertIn("Block 3,643,309 is the last supported Mainnet block.", window.sentence())
 
     def test_new_target_spacings_fail_instead_of_skewing_the_date(self):
         upgrades = NETWORK_UPGRADE.replace(
@@ -248,9 +263,33 @@ class SupportWindowTests(unittest.TestCase):
     def test_the_current_tree_still_parses(self):
         # Fails the PR that changes these Rust sources, not the next release.
         read = release_notes.source_reader(ref=None, source_dir=release_notes.REPOSITORY_ROOT)
-        window = release_notes.support_window(read, datetime.now(timezone.utc))
+        window = release_notes.support_window(read)
         self.assertGreater(window.height, 0)
         self.assertGreater(window.warning_days, 0)
+
+
+class MainnetBlockTests(unittest.TestCase):
+    def parse(self, *, network="mainnet", height=RECENT_BLOCK.height, time=BLOCK_TIME):
+        payload = json.dumps({
+            "meta": {"network": network},
+            "data": [{"height": str(height), "timestamp": str(int(time.timestamp()))}],
+        })
+        return release_notes.parse_mainnet_block(payload.encode(), BLOCK_TIME)
+
+    def test_explorer_height_and_header_time_come_from_the_same_block(self):
+        self.assertEqual(self.parse(), RECENT_BLOCK)
+
+    def test_rejects_stale_and_future_blocks(self):
+        for offset in (timedelta(hours=-2), timedelta(hours=3)):
+            with self.subTest(offset=offset), self.assertRaisesRegex(NotesError, "freshness"):
+                self.parse(time=BLOCK_TIME + offset)
+
+    def test_rejects_wrong_network_bad_height_and_malformed_json(self):
+        for fields in ({"network": "testnet"}, {"height": 0}, {"height": 1.5}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(NotesError, "invalid block"):
+                self.parse(**fields)
+        with self.assertRaisesRegex(NotesError, "invalid block"):
+            release_notes.parse_mainnet_block(b"<html>", BLOCK_TIME)
 
 
 class SummaryTests(unittest.TestCase):
@@ -265,7 +304,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(release_notes.render(release(), window, summary), f"""\
 **Bounded peer state and a new `network.example` setting. We recommend upgrading.**
 
-Supported on Mainnet until block 3,643,309, around December 5, 2026. Upgrade warnings start about three days earlier.
+Block 3,643,309 is the last supported Mainnet block. The first unsupported block is expected around December 5, 2026 (UTC), depending on block production. Upgrade warnings begin about three days before end of support.
 
 ### Before you upgrade
 
@@ -312,18 +351,18 @@ Also in [CHANGELOG.md](https://github.com/zakura-core/zakura/blob/v1.2.0/CHANGEL
             library_users={"text": "`Old` is gone.", "prs": [12]},
         ))
         self.assertEqual(errors, [])
-        notes = release_notes.render(release(), SupportWindow(1, PUBLISHED_AT, 3), summary)
-        self.assertIn("three days earlier.\n\nNo config changes are needed.\n\n### Highlights", notes)
+        notes = release_notes.render(release(), SupportWindow(1, BLOCK_TIME, 3), summary)
+        self.assertIn("before end of support.\n\nNo config changes are needed.\n\n### Highlights", notes)
         self.assertIn("### Library users\n\n`Old` is gone ([#12](", notes)
         self.assertNotIn("### Before you upgrade", notes)
 
     def test_release_candidates_say_so_once(self):
         candidate = release_notes.parse_release("v1.2.0-rc1", CHANGELOG)
         summary = Summary("A fix.", "", (), (Item("A fix.", (10,)),), None)
-        notes = release_notes.render(candidate, SupportWindow(1, PUBLISHED_AT, 3), summary)
+        notes = release_notes.render(candidate, SupportWindow(1, BLOCK_TIME, 3), summary)
         self.assertTrue(notes.startswith("**Release candidate for 1.2.0. A fix.**"))
         summary = Summary("Release candidate with a fix.", "", (), (Item("A fix.", (10,)),), None)
-        notes = release_notes.render(candidate, SupportWindow(1, PUBLISHED_AT, 3), summary)
+        notes = release_notes.render(candidate, SupportWindow(1, BLOCK_TIME, 3), summary)
         self.assertTrue(notes.startswith("**Release candidate with a fix.**"))
 
     def test_rejects_uncited_links_and_inline_references(self):
@@ -609,13 +648,15 @@ class CommandLineTests(unittest.TestCase):
         for path, text in sources().items():
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text)
+        self.fetch_block = self.enterContext(patch.object(
+            release_notes, "recent_mainnet_block", return_value=RECENT_BLOCK,
+        ))
 
     def tearDown(self):
         self.directory.cleanup()
 
     def run_main(self, *arguments: str) -> int:
-        return release_notes.main(["generate", "--tag", "v1.2.0", "--source-dir", str(self.root),
-                                   "--published-at", "2026-11-10T19:36:04Z", *arguments])
+        return release_notes.main(["generate", "--tag", "v1.2.0", "--source-dir", str(self.root), *arguments])
 
     def test_skeleton_renders_the_fixed_parts(self):
         output, summary = self.root / "out" / "notes.md", self.root / "summary.md"
@@ -623,11 +664,22 @@ class CommandLineTests(unittest.TestCase):
                                        "--summary", str(summary)), 0)
         notes = output.read_text()
         self.assertTrue(notes.startswith("**TODO: summarize the release in one sentence.**"))
-        self.assertIn("until block 3,643,309, around December 5, 2026.", notes)
+        self.assertIn("first unsupported block is expected around December 5, 2026 (UTC)", notes)
         self.assertIn("CHANGELOG.md#120---2026-11-10", notes)
         report = summary.read_text()
         self.assertIn("## Drafted release notes for v1.2.0", report)
         self.assertIn("````markdown\n**TODO", report)
+
+    def test_block_lookup_failure_keeps_the_height_and_drafts_the_notes(self):
+        self.fetch_block.side_effect = NotesError("the Mainnet block service could not be reached")
+        output, summary = self.root / "notes.md", self.root / "summary.md"
+        with patch("sys.stderr"):
+            self.assertEqual(self.run_main("--skeleton", "--output", str(output),
+                                           "--summary", str(summary)), 0)
+        notes = output.read_text()
+        self.assertIn("Block 3,643,309 is the last supported Mainnet block.", notes)
+        self.assertNotIn("first unsupported block is expected", notes)
+        self.assertIn("EOS date omitted", summary.read_text())
 
     def test_drafting_needs_an_api_key(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), \

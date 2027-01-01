@@ -30,6 +30,7 @@ PROMPT = REPOSITORY_ROOT / ".github" / "release-notes" / "prompt.md"
 CONFIG = REPOSITORY_ROOT / ".github" / "release-notes" / "config.toml"
 DEFAULT_REPOSITORY = "zakura-core/zakura"
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+MAINNET_BLOCKS_URL = "https://api.zecblock.com/v1/blocks?limit=1"
 
 CHANGELOG = "CHANGELOG.md"
 END_OF_SUPPORT = "crates/zakurad/src/components/sync/end_of_support.rs"
@@ -194,23 +195,63 @@ def heading_anchor(heading: str) -> str:
 
 
 @dataclass(frozen=True)
-class SupportWindow:
-    """The last Mainnet height a release runs at, and roughly when it is reached."""
+class MainnetBlock:
+    """A block height and its header timestamp from the Mainnet chain."""
 
     height: int
-    reached_at: datetime
+    timestamp: datetime
+
+
+@dataclass(frozen=True)
+class SupportWindow:
+    """The last supported Mainnet height and the projected time of the next block."""
+
+    height: int
+    halt_at: datetime | None
     warning_days: int
 
     def sentence(self) -> str:
         """Return the fixed support-window sentence of the notes."""
         days = NUMBER_WORDS.get(self.warning_days, str(self.warning_days))
         unit = "day" if self.warning_days == 1 else "days"
-        reached = self.reached_at
-        return (
-            f"Supported on Mainnet until block {self.height:,}, around "
-            f"{reached:%B} {reached.day}, {reached.year}. "
-            f"Upgrade warnings start about {days} {unit} earlier."
-        )
+        text = f"Block {self.height:,} is the last supported Mainnet block."
+        if self.halt_at is not None:
+            halt = self.halt_at
+            text += (
+                f" The first unsupported block is expected around "
+                f"{halt:%B} {halt.day}, {halt.year} (UTC), depending on block production."
+            )
+        return f"{text} Upgrade warnings begin about {days} {unit} before end of support."
+
+
+def parse_mainnet_block(payload: bytes, now: datetime) -> MainnetBlock:
+    """Read the explorer's latest block and reject stale or implausible timestamps."""
+    try:
+        result = json.loads(payload)
+        if result["meta"]["network"] != "mainnet":
+            raise ValueError("unexpected network")
+        block = result["data"][0]
+        height = int(str(block["height"]))
+        seconds = int(str(block["timestamp"]))
+        if not (0 < height <= 0xFFFFFFFF and 0 < seconds <= 0xFFFFFFFF):
+            raise ValueError("invalid block height or timestamp")
+        timestamp = datetime.fromtimestamp(seconds, timezone.utc)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError):
+        raise NotesError("the Mainnet block service returned an invalid block") from None
+    # Allow miner timestamp skew while rejecting a stale explorer or cache.
+    if not now - timedelta(hours=1) <= timestamp <= now + timedelta(hours=2):
+        raise NotesError("the Mainnet block timestamp is outside the freshness window")
+    return MainnetBlock(height, timestamp)
+
+
+def recent_mainnet_block() -> MainnetBlock:
+    """Fetch one recent Mainnet block without using release or model credentials."""
+    try:
+        with urllib.request.urlopen(MAINNET_BLOCKS_URL, timeout=5) as response:
+            payload = response.read(16_384)
+    except OSError:
+        raise NotesError("the Mainnet block service could not be reached") from None
+    return parse_mainnet_block(payload, datetime.now(timezone.utc))
 
 
 def rust_integer(source: str, name: str, path: str, *, required: bool = True) -> int | None:
@@ -283,12 +324,10 @@ def seconds_between(start: int, end: int, schedule: tuple[tuple[int, int], ...])
     return total
 
 
-def support_window(read: Callable[[str], str | None], published_at: datetime) -> SupportWindow:
-    """Compute the release's end-of-support height the way `zakurad` does, and date it.
-
-    The date assumes the chain is at `ESTIMATED_RELEASE_HEIGHT` when the release
-    is published, and target spacing after that.
-    """
+def support_window(
+    read: Callable[[str], str | None], recent_block: MainnetBlock | None = None,
+) -> SupportWindow:
+    """Compute the node's support height, then project when its tip will pass it."""
     eos = read(END_OF_SUPPORT)
     upgrades = read(NETWORK_UPGRADE)
     heights = read(ACTIVATION_HEIGHTS)
@@ -312,8 +351,11 @@ def support_window(read: Callable[[str], str | None], published_at: datetime) ->
 
     if release_height >= height:
         raise NotesError(f"ESTIMATED_RELEASE_HEIGHT is already at end-of-support height {height}")
-    reached_at = published_at + timedelta(seconds=seconds_between(release_height, height, schedule))
-    return SupportWindow(height, reached_at.astimezone(timezone.utc), warning_days)
+    halt_at = None
+    if recent_block is not None and recent_block.height <= height:
+        seconds = seconds_between(recent_block.height, height + 1, schedule)
+        halt_at = recent_block.timestamp.astimezone(timezone.utc) + timedelta(seconds=seconds)
+    return SupportWindow(height, halt_at, warning_days)
 
 
 def string_schema(maximum: int) -> dict:
@@ -768,8 +810,15 @@ def generate(args: argparse.Namespace) -> int:
     if changelog is None:
         raise NotesError(f"cannot read {CHANGELOG} at {args.ref or args.tag}")
     release = parse_release(args.tag, changelog, args.repository, load_unreleased(CONFIG.read_text()))
-    support = support_window(read, args.published_at)
     details = []
+    recent_block = None
+    try:
+        recent_block = recent_mainnet_block()
+    except NotesError as error:
+        warning = f"EOS date omitted because {error}."
+        print(f"::warning title=Release notes::{warning}", file=sys.stderr)
+        details.append(warning)
+    support = support_window(read, recent_block)
     if args.skeleton:
         summary, warnings = SKELETON, []
         details.append("Skeleton only: no model was called.")
@@ -798,17 +847,6 @@ def generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def timestamp(value: str) -> datetime:
-    """Parse an ISO 8601 timestamp that includes a time zone, such as GitHub's `published_at`."""
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{value!r} is not an ISO 8601 timestamp") from None
-    if parsed.tzinfo is None:
-        raise argparse.ArgumentTypeError(f"{value!r} has no time zone")
-    return parsed
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     """Parse the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -821,8 +859,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     # The changelog links PRs in the canonical repository, whichever repository runs this.
     draft.add_argument("--repository", default=DEFAULT_REPOSITORY,
                        help="repository whose PR links the changelog uses")
-    draft.add_argument("--published-at", type=timestamp, default=datetime.now(timezone.utc),
-                       help="when the release was published, as ISO 8601 (default: now)")
     draft.add_argument("--output", type=Path, help="write the notes here instead of stdout")
     draft.add_argument("--summary", type=Path, help="append the notes to this job summary file")
     draft.add_argument("--skeleton", action="store_true",

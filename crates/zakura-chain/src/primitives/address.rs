@@ -123,7 +123,10 @@ impl zcash_address::TryFromAddress for Address {
                     // The node cannot build an output to a PQ receiver, and such an output
                     // is invalid before PQ activation.
                 }
-                unified::Receiver::Unknown { .. } => {
+                // Reject unknown and feature-gated receivers (such as
+                // `PQHybridIronwood` when `zcash_address/hybrid-kem` is unified
+                // in a downstream workspace).
+                _ => {
                     return Err(BoxError::from("Unsupported receiver in a Unified Address.").into());
                 }
             }

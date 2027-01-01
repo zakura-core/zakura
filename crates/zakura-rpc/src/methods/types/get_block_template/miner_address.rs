@@ -140,7 +140,10 @@ impl TryFromAddress for MinerAddress {
                             }
                         });
                 }
-                unified::Receiver::Unknown { .. } => {}
+                // Skip unknown and feature-gated receivers (such as
+                // `PQHybridIronwood` when `zcash_address/hybrid-kem` is unified)
+                // that coinbase outputs cannot pay.
+                _ => {}
             }
         }
 

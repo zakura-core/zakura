@@ -3,11 +3,12 @@
 
 # If you want to include a file in the Docker image, add it to .dockerignore.
 #
-# We use 4 (TODO: 5) stages:
+# We use 5 (TODO: 6) stages:
 # - deps: installs build dependencies and sets default values
 # - tests: prepares a test image
 # - release: builds release binaries
 # - runtime: prepares the release image
+# - runtime-distroless: prepares the alternative release image without a shell
 # - TODO: Add a `monitoring` stage
 #
 # We first set default values for build arguments used across the stages.
@@ -226,6 +227,40 @@ COPY --link --chown=${UID}:${GID} ./docker/entrypoint.sh /usr/local/bin/entrypoi
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD ["zakurad"]
+
+# Alternative runtime image without a shell, a package manager or an entrypoint
+# script. It carries the same `zakurad` binary as `runtime`.
+#
+# The image never runs as root, so it can't change the ownership of mounted
+# volumes: they must be writable by UID/GID 10001. Configure it with ZAKURA_*
+# environment variables or `--config`; CONFIG_FILE_PATH and the legacy ZEBRA_*
+# variables are features of entrypoint.sh.
+#
+# The Debian release of the base must match the one of the `deps` stage.
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime-distroless
+
+ARG FEATURES
+ENV FEATURES=${FEATURES}
+
+ARG UID
+ARG GID
+ARG HOME
+ENV HOME=${HOME}
+
+# The same defaults as entrypoint.sh.
+ENV ZAKURA_STATE__CACHE_DIR=${HOME}/.cache/zakura
+ENV ZAKURA_RPC__COOKIE_DIR=${HOME}/.cache/zakura
+
+COPY --link --from=release /usr/local/bin/zakurad /usr/local/bin/
+
+# WORKDIR creates missing directories as the current user. Creating the cache
+# directory here gives a new named volume the right owner.
+USER ${UID}:${GID}
+WORKDIR ${HOME}/.cache/zakura
+WORKDIR ${HOME}
+
+ENTRYPOINT [ "/usr/local/bin/zakurad" ]
+CMD [ "start" ]
 
 # zcashd-compat runtime image, expects an externally prepared build context named
 # `zcashd_compat` with a Linux executable at /bin/zcashd.

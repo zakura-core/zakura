@@ -52,9 +52,9 @@ impl DateTime32 {
     ///
     /// If the number of seconds since the UNIX epoch is greater than `u32::MAX`.
     pub fn now() -> DateTime32 {
-        chrono::Utc::now()
-            .try_into()
-            .expect("unexpected out of range chrono::DateTime")
+        u32::try_from(jiff::Timestamp::now().as_second())
+            .expect("unexpected out of range jiff::Timestamp")
+            .into()
     }
 
     /// Returns the duration elapsed between `earlier` and this time,
@@ -379,5 +379,23 @@ impl ZcashDeserialize for DateTime32 {
         Ok(DateTime32 {
             timestamp: reader.read_u32::<LittleEndian>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DateTime32;
+
+    /// `now` reads the wall clock in whole seconds, as `chrono::Utc::now().timestamp()` did.
+    #[test]
+    fn now_matches_chrono_whole_seconds() {
+        let before = chrono::Utc::now().timestamp();
+        let now = i64::from(DateTime32::now().timestamp());
+        let after = chrono::Utc::now().timestamp();
+
+        assert!(
+            before <= now && now <= after,
+            "{before} <= {now} <= {after}"
+        );
     }
 }

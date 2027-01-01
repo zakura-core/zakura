@@ -818,6 +818,21 @@ where
         }
     }
 
+    /// Drops the ready services at `ip` whose connections have already failed.
+    fn drop_failed_ready_services_with_ip(&mut self, ip: IpAddr, cx: &mut Context<'_>) {
+        let ip = canonical_ip(ip);
+        let keys: Vec<D::Key> = self
+            .ready_services
+            .keys()
+            .filter(|addr| canonical_ip(addr.ip()) == ip)
+            .copied()
+            .collect();
+
+        for key in keys {
+            self.drop_ready_service_if_failed(&key, cx);
+        }
+    }
+
     /// Processes the entire list of newly inserted or removed services.
     ///
     /// Puts inserted services in the unready list.
@@ -881,9 +896,16 @@ where
                     //
                     // drop the new peer if there are already `max_conns_per_ip` peers with
                     // the same IP address in the peer set.
+                    //
+                    // Closed connections don't count: a peer that reconnects from a new source
+                    // port before the next health sweep must not be rejected because of them.
                     if self.num_peers_with_ip(key.ip()) >= self.max_conns_per_ip {
-                        std::mem::drop(svc);
-                        continue;
+                        self.drop_failed_ready_services_with_ip(key.ip(), cx);
+
+                        if self.num_peers_with_ip(key.ip()) >= self.max_conns_per_ip {
+                            std::mem::drop(svc);
+                            continue;
+                        }
                     }
 
                     self.push_unready(key, svc);

@@ -73,7 +73,8 @@ an alternative image for AMD64 and ARM64, with no shell and no entrypoint script
 docker build --file docker/Dockerfile --target runtime-distroless --tag zakura:distroless .
 ```
 
-It always runs as UID/GID 10001, so mounted volumes must be writable by that user.
+Releases publish it as `zakuracore/zakura:distroless-<version>`. It always runs as
+UID/GID 10001, so mounted volumes must be writable by that user.
 Configure it with `ZAKURA_*` environment variables or `--config`.
 
 ### Manual Install

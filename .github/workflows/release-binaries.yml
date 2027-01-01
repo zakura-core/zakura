@@ -667,6 +667,19 @@ jobs:
             .
           docker image inspect "$IMAGE_TAG" >/dev/null
 
+          # Reuses the release stage that the build above compiled.
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --target runtime-distroless \
+            --file ./docker/Dockerfile \
+            --build-arg "FEATURES=${FEATURES}" \
+            --build-arg "SHORT_SHA=${short_sha}" \
+            --build-arg "IMAGE_VERSION=${image_version}" \
+            --tag "${IMAGE_TAG}-distroless" \
+            --load \
+            .
+          docker image inspect "${IMAGE_TAG}-distroless" >/dev/null
+
       - name: Build and push runtime image
         if: >-
           ${{ !inputs.dry_run
@@ -688,6 +701,18 @@ jobs:
             --build-arg "SHORT_SHA=${short_sha}" \
             --build-arg "IMAGE_VERSION=${image_version}" \
             --tag "zakuracore/zakura:${image_version}-${DOCKER_TAG_SUFFIX}" \
+            --push \
+            .
+
+          # Reuses the release stage that the build above compiled.
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --target runtime-distroless \
+            --file ./docker/Dockerfile \
+            --build-arg "FEATURES=${FEATURES}" \
+            --build-arg "SHORT_SHA=${short_sha}" \
+            --build-arg "IMAGE_VERSION=${image_version}" \
+            --tag "zakuracore/zakura:distroless-${image_version}-${DOCKER_TAG_SUFFIX}" \
             --push \
             .
 
@@ -728,12 +753,19 @@ jobs:
             "zakuracore/zakura:${image_version}-amd64" \
             "zakuracore/zakura:${image_version}-arm64"
 
-          docker buildx imagetools inspect "zakuracore/zakura:${image_version}" \
-            --format '{{json .Manifest}}' \
-            | jq -e '
-                [ .manifests[].platform | "\(.os)/\(.architecture)" ] as $platforms
-                | ($platforms | index("linux/amd64")) != null and ($platforms | index("linux/arm64")) != null
-              ' >/dev/null
+          docker buildx imagetools create \
+            -t "zakuracore/zakura:distroless-${image_version}" \
+            "zakuracore/zakura:distroless-${image_version}-amd64" \
+            "zakuracore/zakura:distroless-${image_version}-arm64"
+
+          for tag in "${image_version}" "distroless-${image_version}"; do
+            docker buildx imagetools inspect "zakuracore/zakura:${tag}" \
+              --format '{{json .Manifest}}' \
+              | jq -e '
+                  [ .manifests[].platform | "\(.os)/\(.architecture)" ] as $platforms
+                  | ($platforms | index("linux/amd64")) != null and ($platforms | index("linux/arm64")) != null
+                ' >/dev/null
+          done
 
   build-zcashd-compat:
     name: Build Release Docker zcashd Compat (${{ matrix.name }})

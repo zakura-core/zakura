@@ -47,7 +47,7 @@ jobs:
           components: llvm-tools-preview
           # Avoid reserving about 1.2 GB for this infrequent workflow.
           cache: false
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c #v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b #v2.91.7
         with:
           tool: cargo-llvm-cov,nextest
       - uses: ./.github/actions/setup-zakura-build
@@ -66,7 +66,7 @@ jobs:
           PROPTEST_MAX_SHRINK_ITERS: 0
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 #v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 #v7.2.0
         with:
           files: lcov.info
 

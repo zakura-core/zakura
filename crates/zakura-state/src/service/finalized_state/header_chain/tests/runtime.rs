@@ -2326,7 +2326,7 @@ async fn retained_path_leases_are_exact_bounded_session_scoped_and_expiring() {
                 ),
             )
             .expect("a disjoint locator is a normal outcome"),
-        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 1 }
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 0 }
     );
     let RetainedPathLeaseOutcome::Acquired(target_intersection) = reader
         .acquire_retained_path(
@@ -2900,6 +2900,195 @@ fn retained_path_lookup_chooses_the_nearest_locator_and_skips_other_branches() {
         assert_eq!(page.target.hash, target.hash);
         assert!(page.complete);
     }
+}
+
+/// Acquires the path from `locators` to `target` for a fresh peer, then releases any lease, so
+/// calls don't compete for capacity.
+fn acquire_and_release(
+    runtime: &HeaderChainRuntime,
+    peer: u8,
+    target: block::Hash,
+    locators: &[block::Hash],
+) -> RetainedPathLeaseOutcome {
+    let reader = runtime.reader();
+    let source = SourceId::from_digest([peer; 32]);
+    let scope = HeaderWorkAuthority::for_target(&runtime.publisher().snapshot(), target);
+    let outcome = reader
+        .acquire_retained_path(source, 7, target, locators, scope)
+        .unwrap();
+    if let RetainedPathLeaseOutcome::Acquired(lease) = &outcome {
+        assert!(reader
+            .release_retained_path(source, 7, lease.lease_id, scope)
+            .unwrap());
+    }
+    outcome
+}
+
+/// The common ancestor of an acquired lease and the parents its walk read.
+fn ancestor_and_walked(outcome: RetainedPathLeaseOutcome) -> (block::Hash, u32) {
+    let RetainedPathLeaseOutcome::Acquired(lease) = outcome else {
+        panic!("expected a lease, got {outcome:?}");
+    };
+    (lease.common_ancestor.hash, lease.walked)
+}
+
+/// Writes a sibling of `node` to the durable retained graph: a header at the same height on a
+/// side branch, which the engine never selects.
+fn put_retained_sibling(runtime: &HeaderChainRuntime, db: &DiskDb, node: block::Hash) -> Frontier {
+    let mut sibling = runtime.store.header_node(node).unwrap().unwrap();
+    let mut header = *sibling.header;
+    header.nonce.0[0] = 0xff;
+    sibling.header = Arc::new(header);
+    sibling.hash = sibling.header.hash();
+    let mut batch = DiskWriteBatch::new();
+    runtime
+        .store
+        .put_value(
+            &mut batch,
+            HEADER_NODE_BY_HASH,
+            sibling.hash.0,
+            &HeaderNodeDisk::from_domain(&sibling),
+        )
+        .unwrap();
+    db.write(batch).unwrap();
+    Frontier::new(sibling.height, sibling.hash)
+}
+
+#[test]
+fn retained_path_answers_locators_it_holds_none_of_without_a_walk() {
+    // The finalized root is path[2], so a walk from path[63] to the root reads 61 parents.
+    let (runtime, _db, _, path) = reconciled_store_with_finalized_prefix(64);
+    let target = path.last().unwrap();
+    let unknown: Vec<_> = (0..zakura_header_chain::MAX_HEADER_LOCATOR_HASHES)
+        .map(|index| block::Hash([0xe0 + u8::try_from(index).unwrap(); 32]))
+        .collect();
+    assert_eq!(
+        acquire_and_release(&runtime, 1, target.hash, &unknown),
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 0 }
+    );
+    // A retained header above the target is not on its ancestry either.
+    assert_eq!(
+        acquire_and_release(&runtime, 2, path[40].hash, &[path[50].hash, target.hash]),
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 0 }
+    );
+}
+
+#[test]
+fn retained_path_walk_stops_at_the_nearest_held_locator() {
+    let (runtime, _db, genesis, path) = reconciled_store_with_finalized_prefix(64);
+    let target = path.last().unwrap();
+    for (peer, locators, ancestor, walked) in [
+        (
+            1,
+            vec![path[60].hash, path[30].hash, genesis.hash],
+            &path[60],
+            3,
+        ),
+        (
+            2,
+            vec![genesis.hash, path[30].hash, path[60].hash],
+            &path[60],
+            3,
+        ),
+        (3, vec![path[30].hash, genesis.hash], &path[30], 33),
+        (4, vec![path[2].hash], &path[2], 61),
+        (5, vec![target.hash, path[60].hash], target, 0),
+    ] {
+        assert_eq!(
+            ancestor_and_walked(acquire_and_release(&runtime, peer, target.hash, &locators)),
+            (ancestor.hash, walked),
+            "{locators:?}"
+        );
+    }
+}
+
+#[test]
+fn retained_path_walk_confirms_a_side_branch_locator_is_not_an_ancestor() {
+    let (runtime, db, genesis, path) = reconciled_store_with_finalized_prefix(64);
+    let target = path.last().unwrap();
+    let fork = put_retained_sibling(&runtime, &db, path[40].hash);
+    // The walk reads down to the fork's height to rule it out, not down to the root.
+    assert_eq!(
+        acquire_and_release(&runtime, 1, target.hash, &[fork.hash]),
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 23 }
+    );
+    for (peer, locators, ancestor, walked) in [
+        (2, vec![fork.hash, path[50].hash], &path[50], 13),
+        (3, vec![fork.hash, path[30].hash], &path[30], 33),
+        (4, vec![fork.hash, genesis.hash], &genesis, 61),
+    ] {
+        assert_eq!(
+            ancestor_and_walked(acquire_and_release(&runtime, peer, target.hash, &locators)),
+            (ancestor.hash, walked),
+            "{locators:?}"
+        );
+    }
+}
+
+#[test]
+fn retained_path_resolves_locators_below_the_retained_window_as_before() {
+    let (runtime, db, genesis, path) = reconciled_store_with_finalized_prefix(64);
+    let target = path.last().unwrap();
+    // Finalized locators need the whole walk to the root, which then picks the highest.
+    assert_eq!(
+        ancestor_and_walked(acquire_and_release(
+            &runtime,
+            1,
+            target.hash,
+            &[genesis.hash, path[0].hash]
+        )),
+        (path[0].hash, 61)
+    );
+    // A retained gap still ends a walk toward a finalized locator where it lies.
+    let mut batch = DiskWriteBatch::new();
+    runtime
+        .store
+        .delete_raw(&mut batch, HEADER_NODE_BY_HASH, path[30].hash.0)
+        .unwrap();
+    db.write(batch).unwrap();
+    assert_eq!(
+        acquire_and_release(&runtime, 2, target.hash, &[genesis.hash]),
+        RetainedPathLeaseOutcome::HistoryPruned { walked: 32 }
+    );
+}
+
+#[test]
+fn retained_walk_keeps_the_reserve_bound_when_it_stops_early() {
+    let (runtime, db, genesis, path) = reconciled_store_with_finalized_prefix(64);
+    let target = path.last().unwrap();
+    let fork = put_retained_sibling(&runtime, &db, path[40].hash);
+    let finalized = runtime.publisher().snapshot().frontiers.finalized;
+    let read = runtime.store.audit_snapshot().unwrap();
+    let walk = |locator: block::Hash, max_depth| {
+        read.retained_ancestry_to_nearest_locator(
+            read.retained_path_node(target.hash).unwrap().unwrap(),
+            finalized,
+            &HashSet::from([locator]),
+            Some(max_depth),
+        )
+        .unwrap()
+    };
+    // The root is 61 headers below the target. A full walk passes a 60-header reserve
+    // before it reaches the root, whether or not a locator waits there.
+    for locator in [block::Hash([0xee; 32]), fork.hash, genesis.hash] {
+        assert_eq!(
+            walk(locator, 60),
+            serving_snapshot::RetainedAncestry::BeyondReserve
+        );
+    }
+    assert_eq!(
+        walk(block::Hash([0xee; 32]), 61),
+        serving_snapshot::RetainedAncestry::NoLocator { walked: 0 }
+    );
+    assert_eq!(
+        walk(fork.hash, 61),
+        serving_snapshot::RetainedAncestry::NoLocator { walked: 23 }
+    );
+    let serving_snapshot::RetainedAncestry::Path(full) = walk(genesis.hash, 61) else {
+        panic!("a finalized locator walks to the root");
+    };
+    assert_eq!(full.last(), Some(&finalized));
+    assert_eq!(serving_snapshot::walked(&full), 61);
 }
 
 #[test]
@@ -3687,14 +3876,12 @@ async fn retained_path_requests_have_identical_rules_across_finality() {
         };
         assert!(page.headers.is_empty());
         assert!(page.complete);
-        // Storage walks only retained ancestry: down to the finalized root from
-        // a target above it, and none from a finalized target.
-        let walked = if finalized_count == 1 { 2 } else { 0 };
+        // A locator above the target lies on no ancestry, so storage walks none.
         assert_eq!(
             reader
                 .acquire_retained_path(owner, 1, target.hash, &[path[4].hash], scope)
                 .unwrap(),
-            RetainedPathLeaseOutcome::NoLocatorIntersection { walked }
+            RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 0 }
         );
     }
 }

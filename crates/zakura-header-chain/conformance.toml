@@ -869,7 +869,7 @@ id = "LC-WIRE-10"
 name = "Non-punitive retry outcomes"
 status = "implemented"
 owner = "zakura_network::zakura::header_sync::HeaderSyncReactor::handle_outcome"
-tests = ["PW-04::explicit_outcomes_are_nonpunitive_and_reschedule_after_status_refresh", "PW-04::outcomes_before_the_first_page_name_their_cause", "PW-07::initial_refresh_and_coalesced_change_deadlines_are_bounded"]
+tests = ["PW-04::explicit_outcomes_are_nonpunitive_and_reschedule_after_status_refresh", "PW-04::a_refusal_of_the_finalized_anchor_refutes_the_target_for_the_session", "PW-04::a_refusal_without_the_finalized_anchor_refutes_nothing", "PW-04::a_new_session_starts_without_refuted_targets", "PW-04::outcomes_before_the_first_page_name_their_cause", "PW-07::initial_refresh_and_coalesced_change_deadlines_are_bounded"]
 networks = ["mainnet", "testnet", "custom"]
 
 [[rule]]
@@ -885,7 +885,7 @@ id = "LC-WIRE-12"
 name = "Unknown-fork discovery"
 status = "implemented"
 owner = "zakura_network::zakura::header_sync::AdvertisedHeaderTarget::is_discovery_eligible"
-tests = ["PW-05::unknown_targets_above_finality_remain_eligible_regardless_of_work_claims", "PW-05::discovery_skips_targets_at_or_below_finality_but_keeps_shorter_forks", "PW-05::corrupted_advisory_fields_never_change_local_authority"]
+tests = ["PW-05::unknown_targets_above_finality_remain_eligible_regardless_of_work_claims", "PW-05::discovery_skips_targets_at_or_below_finality_but_keeps_shorter_forks", "PW-05::corrupted_advisory_fields_never_change_local_authority", "PW-04::a_refusal_of_the_finalized_anchor_refutes_the_target_for_the_session"]
 networks = ["mainnet", "testnet", "custom"]
 
 [[rule]]

@@ -292,18 +292,58 @@ enum DriverLane {
 }
 
 impl DriverLane {
-    /// The lane of `input` (Plan 15 Fix 4.3). Inputs that finish verified
-    /// work go first: a stripe job's result gates the block's assembly, and
-    /// a verified part's insert can complete a stripe or start this node's
-    /// holder push. Relay flags share this lane so an insert cannot
-    /// advertise a seed before the driver knows it must relay it.
+    /// The lane of `input` (Plan 15 Fix 4.3). An input that finishes work
+    /// this node started for a block's progress goes first, so queued peer
+    /// announcements never delay it. Peer bookkeeping and periodic inputs
+    /// keep arrival order.
+    ///
+    /// The match names every input, so a new input must choose its lane. Every
+    /// urgent input must stay bounded, so peers cannot fill the urgent lane.
     fn of(input: &BlockInput) -> Self {
         match input {
-            BlockInput::CompactDone { parts, .. } if !parts.is_empty() => Self::Urgent,
-            BlockInput::InsertPart { .. }
+            // The result of a job the table started, at most one per job.
+            // Admission gates every relay hop: parts verify only against an
+            // admitted `part_root` (bpv1-1). A compact result installs parts
+            // or frees its job's scratch. A stripe result gates assembly. An
+            // assembly and a verdict send `BlockDone` and free the block's
+            // slot.
+            BlockInput::HeaderAdmitted { .. }
+            | BlockInput::UnknownParentChecked { .. }
+            | BlockInput::CommitmentChecked { .. }
+            | BlockInput::CompactDone { .. }
             | BlockInput::StripeJobDone { .. }
-            | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
-            _ => Self::Normal,
+            | BlockInput::BlockAssembled { .. }
+            | BlockInput::VerifierVerdict { .. } => Self::Urgent,
+            // A verified part's insert can complete a stripe or start this
+            // node's holder push. The part buffer budget bounds the charged
+            // parts in flight. Relay flags share this lane so an insert
+            // cannot advertise a seed before the driver knows it must relay
+            // it. Only an admitted block's proposer may flag relay, once per
+            // part and on at most `n − k` parts of a stripe (bpv1-69).
+            BlockInput::InsertPart { .. } | BlockInput::PushFlagged { relay: true, .. } => {
+                Self::Urgent
+            }
+            // Peer bookkeeping and session churn. A failed proof closes its
+            // sender, so a released part charge is churn too.
+            BlockInput::PushFlagged { relay: false, .. }
+            | BlockInput::PeerAnnounced { .. }
+            | BlockInput::PeerBlockDone { .. }
+            | BlockInput::PlanPulls { .. }
+            | BlockInput::ReleaseClaims { .. }
+            | BlockInput::ReleasePartCharge { .. }
+            | BlockInput::RateSample { .. }
+            | BlockInput::MetaSessionEnded { .. }
+            | BlockInput::SessionEnded { .. } => Self::Normal,
+            // Inputs applied without a queue: timers, frontier moves,
+            // metadata a session received, and this node's own blocks.
+            BlockInput::Tick { .. }
+            | BlockInput::PathsObservedBatch { .. }
+            | BlockInput::TipHeight { .. }
+            | BlockInput::ParentAdmitted { .. }
+            | BlockInput::FallbackDone { .. }
+            | BlockInput::MetaReceived { .. }
+            | BlockInput::BlockAdmittedLocal { .. }
+            | BlockInput::ProposedCommitFailed { .. } => Self::Normal,
         }
     }
 
@@ -409,6 +449,8 @@ struct SharedNode {
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
+    /// The metrics that the path tick sets.
+    table_metrics: TableMetrics,
 }
 
 impl fmt::Debug for SharedNode {
@@ -417,6 +459,61 @@ impl fmt::Debug for SharedNode {
             .field("local_node", &self.local_node)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
+    }
+}
+
+/// The metrics of the driver's path tick, which shows the table's sizes.
+///
+/// Only the tick sets them, so steps on other tasks cannot show their sizes
+/// out of order, and no step reads the sizes or touches a metric. The gauges
+/// lag the table by at most one [`PATH_POLL_INTERVAL`] plus one driver batch.
+struct TableMetrics {
+    pending_meta: metrics::Gauge,
+    part_buffer: metrics::Gauge,
+    path_entries: metrics::Gauge,
+    unmeasured_peers: metrics::Gauge,
+    path_tick_seconds: metrics::Histogram,
+}
+
+impl TableMetrics {
+    /// Resolves the metrics from the global recorder, which the node
+    /// installs before it starts BPv1.
+    fn new() -> Self {
+        Self {
+            pending_meta: metrics::gauge!("zakura.p2p.bpv1.pending_meta.count"),
+            part_buffer: metrics::gauge!("zakura.p2p.bpv1.part_buffer.bytes"),
+            path_entries: metrics::gauge!("zakura.p2p.bpv1.path.entries"),
+            unmeasured_peers: metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers"),
+            path_tick_seconds: metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds"),
+        }
+    }
+
+    /// Shows `sizes`.
+    fn show(&self, sizes: TableSizes) {
+        // Counts and byte totals stay far below 2^53, so f64 holds them exactly.
+        self.pending_meta.set(sizes.pending_meta as f64);
+        self.part_buffer.set(sizes.part_buffer as f64);
+        self.path_entries.set(sizes.path_entries as f64);
+        self.unmeasured_peers.set(sizes.unmeasured_peers as f64);
+    }
+}
+
+/// The table sizes that [`TableMetrics`] shows, read under one table lock.
+struct TableSizes {
+    pending_meta: usize,
+    part_buffer: u64,
+    path_entries: usize,
+    unmeasured_peers: usize,
+}
+
+impl TableSizes {
+    fn of(table: &BlockTable) -> Self {
+        Self {
+            pending_meta: table.pending_meta_len(),
+            part_buffer: table.part_buffer_bytes(),
+            path_entries: table.paths().len(),
+            unmeasured_peers: table.paths().unmeasured_pull_peers(),
+        }
     }
 }
 
@@ -748,17 +845,8 @@ impl SharedNode {
     }
 
     fn apply_leased_input(self: &Arc<Self>, input: BlockInput, lease: Option<PoolLease>) {
-        let step = self.change_table(|table| {
-            let step = step_block_table(table, &*self.fallback, Instant::now(), input);
-            metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
-                .set(table.pending_meta_len() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-                .set(table.paths().unmeasured_pull_peers() as f64);
-            metrics::gauge!("zakura.p2p.bpv1.part_buffer.bytes")
-                .set(table.part_buffer_bytes() as f64);
-            step
-        });
+        let step = self
+            .change_table(|table| step_block_table(table, &*self.fallback, Instant::now(), input));
         // The table now funds installed parts. Free the worker slot before
         // dispatch can start replacement work.
         drop(lease);
@@ -1919,6 +2007,7 @@ impl Bpv1Service {
             restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
+            table_metrics: TableMetrics::new(),
         });
 
         let driver_node = Arc::clone(&node);
@@ -2360,7 +2449,7 @@ fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant
 }
 
 /// Feeds every live peer's path estimate to the table in one batch, which
-/// recomputes the path medians once.
+/// recomputes the path medians once. Then shows the table's sizes.
 ///
 /// The tick reads the estimates under `sessions` alone and steps the table
 /// after releasing it. A session leaves `sessions` before it queues its
@@ -2379,20 +2468,19 @@ fn run_path_tick(node: &Arc<SharedNode>) {
         })
         .collect();
     // New round trips change the grace.
-    let step = node.change_table(|table| {
+    let (step, sizes) = node.change_table(|table| {
         let step = step_block_table(
             table,
             &*node.fallback,
             Instant::now(),
             BlockInput::PathsObservedBatch { estimates },
         );
-        metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
-        metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-            .set(table.paths().unmeasured_pull_peers() as f64);
-        step
+        (step, TableSizes::of(table))
     });
+    node.table_metrics.show(sizes);
     node.dispatch_block_step(step);
-    metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds")
+    node.table_metrics
+        .path_tick_seconds
         .record(started.elapsed().as_secs_f64());
 }
 
@@ -2720,10 +2808,14 @@ impl Session {
                 // `(coding, part_root)` from the block table's admitted descriptor.
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
-                let charge = node
-                    .change_table(|table| charge_part(table, Instant::now(), peer, token, bytes));
-                let key = match charge {
-                    Ok(key) => key,
+                // One lock per part: the charge also reads the peer's
+                // bandwidth-delay product for the pipelined pull.
+                let charge = node.change_table(|table| {
+                    charge_part(table, Instant::now(), peer, token, bytes)
+                        .map(|key| (key, table.paths().pull_bdp(&peer)))
+                });
+                let (key, bdp) = match charge {
+                    Ok(charged) => charged,
                     // A refusal only clears the attempt and records the drop.
                     Err(refused) => {
                         let now = Instant::now();
@@ -2737,7 +2829,7 @@ impl Session {
                     &self.state,
                     token,
                     &key.coding,
-                    || node.lock_table().paths().pull_bdp(&peer),
+                    || bdp,
                     Vec::new,
                 ) {
                     node.drive(plan);
@@ -4107,6 +4199,82 @@ mod tests {
         );
     }
 
+    /// The result of each job the table starts takes the urgent lane, so a
+    /// block's admission, compact result, assembly and verdict never wait
+    /// behind queued `Have`s. Peer bookkeeping keeps the normal lane, even
+    /// when it plans or releases a block's pulls.
+    #[test]
+    fn job_results_take_the_urgent_lane_and_peer_bookkeeping_the_normal() {
+        use super::super::blocks::{HeaderAdmissionResult, ReleaseReason, WorkId};
+        let work_id = WorkId(1);
+        let block_id = block::Hash([9; 32]);
+        let peer = super::super::test_support::node_id(1);
+        let urgent = [
+            BlockInput::HeaderAdmitted {
+                work_id,
+                result: HeaderAdmissionResult::Admitted {
+                    height: 5,
+                    parent_hash: block::Hash([8; 32]),
+                },
+            },
+            BlockInput::UnknownParentChecked {
+                work_id,
+                verdict: UnknownParentVerdict::Park,
+            },
+            BlockInput::CommitmentChecked {
+                work_id,
+                ok: true,
+                peers: vec![peer],
+                rng_seed: 0,
+            },
+            // An empty result still frees its job's scratch.
+            BlockInput::CompactDone {
+                work_id,
+                parts: Vec::new(),
+                peer_states: Vec::new(),
+            },
+            BlockInput::BlockAssembled { work_id, block_id },
+            BlockInput::VerifierVerdict {
+                work_id,
+                block_id,
+                verdict: VerifierVerdict::Valid,
+            },
+        ];
+        for input in &urgent {
+            assert_eq!(DriverLane::of(input), DriverLane::Urgent, "{input:?}");
+        }
+        let normal = [
+            BlockInput::ReleasePartCharge {
+                block_id,
+                index: 0,
+                from_peer: peer,
+                session_gen: 1,
+                peer_states: Vec::new(),
+            },
+            BlockInput::ReleaseClaims {
+                peer,
+                session_gen: 1,
+                block_id,
+                stripe: 0,
+                slots: vec![0],
+                reason: ReleaseReason::Refused,
+                peer_states: Vec::new(),
+            },
+            BlockInput::PeerBlockDone {
+                peer,
+                block_id,
+                peer_states: Vec::new(),
+            },
+            BlockInput::MetaSessionEnded {
+                peer,
+                session_gen: 1,
+            },
+        ];
+        for input in &normal {
+            assert_eq!(DriverLane::of(input), DriverLane::Normal, "{input:?}");
+        }
+    }
+
     #[test]
     fn mixed_batch_bounds_urgent_work_and_keeps_the_dequeued_message() {
         let (normal_tx, normal) = mpsc::unbounded_channel();
@@ -4214,6 +4382,109 @@ mod tests {
             0,
             "the entry ages out before the second batch"
         );
+        shutdown.cancel();
+    }
+
+    /// Keeps the value of `pending_meta.count` and drops every other metric.
+    #[derive(Default)]
+    struct PendingMetaRecorder(Arc<std::sync::atomic::AtomicU64>);
+
+    impl metrics::Recorder for PendingMetaRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            if key.name() == "zakura.p2p.bpv1.pending_meta.count" {
+                metrics::Gauge::from_arc(Arc::clone(&self.0))
+            } else {
+                metrics::Gauge::noop()
+            }
+        }
+
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// The path tick shows the sizes that every earlier step left, whichever
+    /// task ran it. A step itself sets no gauge.
+    #[tokio::test(start_paused = true)]
+    async fn the_path_tick_shows_the_sizes_other_tasks_left() {
+        use super::super::{
+            blocks_tests::missing_parent,
+            test_support::{make_envelope, node_id, propagation_pool, startup},
+        };
+        let recorder = PendingMetaRecorder::default();
+        let shown = || f64::from_bits(recorder.0.load(Ordering::Relaxed));
+        let shutdown = CancellationToken::new();
+        let (_service, handle) = metrics::with_local_recorder(&recorder, || {
+            Bpv1Service::start(
+                startup(
+                    Profile::TINY,
+                    zakura_chain::parameters::Network::new_regtest(Default::default()),
+                    node_id(1),
+                    Bpv1Ports::default(),
+                    &shutdown,
+                ),
+                propagation_pool(&ZakuraBpv1Config::default(), Profile::TINY),
+            )
+        });
+        let node = &handle.node;
+        node.change_table(|table| {
+            let now = Instant::now();
+            let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+            let received = table.step(
+                now,
+                BlockInput::MetaReceived {
+                    envelope: make_envelope(
+                        block::Hash([0x62; 32]),
+                        coding,
+                        [0xAA; 32],
+                        node_id(2),
+                    ),
+                    from_peer: node_id(2),
+                    session_gen: 1,
+                },
+            );
+            missing_parent(table, now, &received, block::Hash([0x61; 32]));
+            assert_eq!(table.pending_meta_len(), 1);
+        });
+        assert_eq!(shown(), 0.0);
+        run_path_tick(node);
+        assert_eq!(shown(), 1.0);
         shutdown.cancel();
     }
 
@@ -4802,7 +5073,8 @@ mod compact_tests {
                 memory.available_for(Consumer::Propagation),
             )
             .unwrap();
-        let (mut refused, _) = start();
+        // A refusal frees the job's scratch, so it takes the urgent lane too.
+        let (_, mut refused) = start();
         let DriverMsg::BlockInput(input, None) = refused.try_recv().unwrap().msg else {
             panic!("refusal must complete without a lease")
         };

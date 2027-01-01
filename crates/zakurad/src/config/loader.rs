@@ -137,11 +137,64 @@ pub(super) fn load(
                 "ZEBRA_* config environment variables are deprecated; use ZAKURA_* instead"
             );
         }
+        remove_shadowed_renamed_settings(&mut values, &overrides);
         for (key, value) in overrides {
             insert_override(&mut values, &key, value)?;
         }
     }
     Ok(ZakuradConfig::deserialize(ConfigValue(values))?)
+}
+
+/// Settings that still load under a previous name, as `(section, previous, current)`.
+///
+/// Both names fill one field, through `#[serde(alias)]` or, for `advert_delay`, a fallback
+/// field. Sources are merged by key name before deserialization, so a source that sets either
+/// name must remove the other name from lower-precedence sources.
+const RENAMED_SETTINGS: [(&str, &str, &str); 7] = [
+    ("network", "enable_p2p_v2", "v2_p2p"),
+    ("network", "new_peer_interval", "crawl_new_peer_interval"),
+    ("network", "advert_window_min", "advert_window_full_block"),
+    ("network", "advert_window_max", "advert_window_small_block"),
+    ("network", "advert_delay_max", "advert_delay"),
+    (
+        "sync",
+        "max_concurrent_block_requests",
+        "download_concurrency_limit",
+    ),
+    (
+        "sync",
+        "lookahead_limit",
+        "checkpoint_verify_concurrency_limit",
+    ),
+];
+
+/// Removes the other name of each renamed setting that `overrides` sets from `values`, which
+/// holds the merged lower-precedence sources.
+///
+/// When `overrides` sets both names of a setting, both stay, and deserialization handles them
+/// as it handles both names in one file.
+fn remove_shadowed_renamed_settings(values: &mut Value, overrides: &BTreeMap<String, Value>) {
+    let Value::Table(sections) = values else {
+        return;
+    };
+    for key in overrides.keys() {
+        let Some((section, name)) = key.split_once('.') else {
+            continue;
+        };
+        let Some(Value::Table(settings)) = sections.get_mut(section) else {
+            continue;
+        };
+        for (renamed_section, previous, current) in RENAMED_SETTINGS {
+            if section != renamed_section {
+                continue;
+            }
+            if name == current {
+                settings.remove(previous);
+            } else if name == previous {
+                settings.remove(current);
+            }
+        }
+    }
 }
 
 /// Insert a legacy source path, including dotted keys and array indexes.

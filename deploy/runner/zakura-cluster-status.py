@@ -597,8 +597,6 @@ WANTED_METRICS = frozenset((
     "zcash_net_out_bytes_total",
     "zcash_net_peer_handshake_failures_total",
     "zakura_p2p_conn_active",
-    "zakura_p2p_connected_peers",
-    "zakura_p2p_healthy_peers",
     "zakura_p2p_reactor_active_connections",
     "zakura_p2p_handshake_upgrade_error",
     "pool_num_ready",
@@ -4803,8 +4801,6 @@ function renderNodeSync(data) {
 const PEER_ROWS = [
   ['Legacy peer set', 'zcash_net_peers'],
   ['Native connections', 'zakura_p2p_conn_active'],
-  ['Native connected peers', 'zakura_p2p_connected_peers'],
-  ['Native healthy peers', 'zakura_p2p_healthy_peers'],
   ['Reactor connections', 'zakura_p2p_reactor_active_connections'],
   ['Pool ready', 'pool_num_ready'],
   ['Pool unready', 'pool_num_unready'],

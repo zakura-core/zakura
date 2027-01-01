@@ -241,8 +241,9 @@ pub enum Bpv1PublishSkip {
     NoCommitment,
     /// The header, transaction count, or body did not serialize.
     Serialize,
-    /// No prepared encoding holds the body, and this node issued no recent
-    /// template with the block's commitment, so it cannot be this node's.
+    /// This node issued no recent template with the block's commitment, so
+    /// another node built the template. Pools that submit each block to
+    /// several nodes see this on every node but the one that built it.
     NotPrepared,
     /// Encoding the body again on demand failed.
     EncodeFailed,
@@ -250,8 +251,8 @@ pub enum Bpv1PublishSkip {
     CoinbaseDecode,
     /// The header did not parse.
     HeaderDecode,
-    /// No prepared commitment matches both the coinbase's `C` and the
-    /// header's block commitments.
+    /// This node issued the coinbase's `C`, but the block's body or the
+    /// header's block commitments do not match it.
     CommitmentMismatch,
 }
 
@@ -612,6 +613,15 @@ impl ProposerState {
                 let Ok((version, found_commit)) = versioned_commitment(&coinbase_tx) else {
                     return skip(step, Bpv1PublishSkip::NoCommitment);
                 };
+                // `C` names its proposer, so another node's template for the same
+                // body holds a commitment this node never issued.
+                if !entry
+                    .commitments
+                    .iter()
+                    .any(|c| c.commitment_hash == found_commit)
+                {
+                    return skip(step, Bpv1PublishSkip::NotPrepared);
+                }
                 let mut hdr_slice = header_bytes.as_slice();
                 let Ok(header) = Header::zcash_deserialize(&mut hdr_slice) else {
                     return skip(step, Bpv1PublishSkip::HeaderDecode);

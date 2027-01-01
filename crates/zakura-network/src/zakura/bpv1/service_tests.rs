@@ -563,6 +563,19 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
         Err(Bpv1PublishSkip::NotPrepared)
     );
 
+    // That holds when this node prepared the same body for its own template.
+    let (_, own_payload) = issue(&handle_a, 0x73);
+    let (tx, payload) = issue(&handle_b, 0x73);
+    assert_ne!(
+        own_payload, payload,
+        "each node commits to its own identity"
+    );
+    assert_eq!(
+        publish(&solve(tx.clone(), &payload), None),
+        Err(Bpv1PublishSkip::NotPrepared)
+    );
+    assert_eq!(publish(&solve(tx, &own_payload), None), Ok(()));
+
     // A coinbase with no commitment goes to existing relay.
     let pool_cb = build_v6_coinbase(height, &[0x51], 1_000_000, vec![], &[]);
     let pool_block = block_of(

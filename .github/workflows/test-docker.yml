@@ -21,6 +21,7 @@ on:
       - crates/zakurad/tests/common/configs/**
       - .github/workflows/release-binaries.yml
       - .github/workflows/test-docker.yml
+      - .github/workflows/scripts/test-distroless-image.sh
 
   schedule:
     # Catch Docker and runner-image drift without rebuilding on every Rust merge.
@@ -47,6 +48,7 @@ on:
       - crates/zakurad/tests/common/configs/**
       - .github/workflows/release-binaries.yml
       - .github/workflows/test-docker.yml
+      - .github/workflows/scripts/test-distroless-image.sh
 
 # A new push to a pull request cancels the run for its previous commit. Other
 # events use their run ID, so pushes to `main` never cancel each other.
@@ -254,6 +256,24 @@ jobs:
           test "$(docker exec "$container" stat --format '%u:%g' /tmp/zakura-cache)" = "10001:10001"
           test "$(docker exec "$container" stat --format '%u:%g' /tmp/zakura-cookie)" = "10001:10001"
           docker exec "$container" test -f /tmp/zakura-cookie/.cookie
+
+      - name: Build distroless runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc #v7.4.0
+        with:
+          target: runtime-distroless
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: zakurad-distroless-test:${{ github.sha }}
+          build-args: |
+            FEATURES=${{ vars.RUST_PROD_FEATURES || 'default-release-binaries' }}
+            SHORT_SHA=${{ steps.image.outputs.short_sha }}
+
+      - name: Test distroless runtime image
+        env:
+          IMAGE: zakurad-distroless-test:${{ github.sha }}
+          RUNTIME_IMAGE: zakurad-runtime-test:${{ github.sha }}
+        run: .github/workflows/scripts/test-distroless-image.sh
 
   test-docker-config-success:
     name: Test Docker Config Success

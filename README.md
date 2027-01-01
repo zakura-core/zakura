@@ -66,6 +66,16 @@ yours, and `-v` persists the chain state across restarts (use port `18233` for
 Testnet). For more information, see the image's
 [Docker Hub page](https://hub.docker.com/r/zakuracore/zakura).
 
+The `runtime-distroless` target of [`docker/Dockerfile`](docker/Dockerfile) builds
+an alternative image for AMD64 and ARM64, with no shell and no entrypoint script:
+
+```sh
+docker build --file docker/Dockerfile --target runtime-distroless --tag zakura:distroless .
+```
+
+It always runs as UID/GID 10001, so mounted volumes must be writable by that user.
+Configure it with `ZAKURA_*` environment variables or `--config`.
+
 ### Manual Install
 
 Building Zakura requires [Rust](https://www.rust-lang.org/tools/install) and a

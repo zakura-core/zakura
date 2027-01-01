@@ -1136,6 +1136,46 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let after = address_call("getaddressbalance", vec![recipient.to_string()]).await?;
     assert_eq!(after["received"], amount);
 
+    // A parent that arrives inside the wait lets its child in. The node holds
+    // the child's answer until then, so the wallet hears of the acceptance.
+    let (late_input, late_value) = op_true_coinbase_output(&matured[3], &miner)?;
+    let late_parent = legacy_spend(late_input, i64::from(late_value))?;
+    let waiting_child = pay(
+        OutPoint {
+            hash: late_parent.hash(),
+            index: 0,
+        },
+        i64::from(late_value) - fee,
+    )?;
+    let parent_delay = Duration::from_secs(2);
+    let sent = std::time::Instant::now();
+    let (accepted, parent_sent) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            client.send_raw_transaction(&waiting_child),
+        ),
+        async {
+            tokio::time::sleep(parent_delay).await;
+            client.send_raw_transaction(&late_parent).await
+        },
+    );
+    parent_sent?;
+    accepted??;
+    assert!(
+        sent.elapsed() >= parent_delay,
+        "the child can't be accepted before its parent is sent"
+    );
+
+    let block = client.mine_proposed_block(&net).await?;
+    for transaction in [&late_parent, &waiting_child] {
+        assert!(block
+            .transactions
+            .iter()
+            .any(|item| item.hash() == transaction.hash()));
+    }
+    let after = address_call("getaddressbalance", vec![recipient.to_string()]).await?;
+    assert_eq!(after["received"], 2 * amount);
+
     node.kill(false)?;
     node.wait_with_output()?
         .assert_failure()?

@@ -1131,6 +1131,73 @@ mod tests {
         assert!(core.shared.per_peer.lock().expect("no panics").is_empty());
     }
 
+    /// A local submission whose transparent parent is missing has the core
+    /// end its admission after its own shorter wait, and its caller hears
+    /// that the attempt was cancelled. Any other local submission keeps
+    /// today's whole-task deadline and today's answer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_missing_parent_submission_ends_at_its_own_deadline() {
+        use zakura_node_services::mempool::port::{pool_port, PoolCommand, ReservationId};
+
+        let body = Network::Mainnet
+            .unmined_transactions_in_blocks(1..=1)
+            .next()
+            .expect("a vector transaction")
+            .transaction;
+        let missing_parent = Gossip::RpcMissingParent(body.clone());
+        let parent_wait = missing_parent
+            .rpc_timeout()
+            .expect("a submission with a missing parent has its own deadline");
+        assert!(parent_wait < RATE_LIMIT_DELAY);
+
+        for (item, wait, answer) in [
+            (
+                missing_parent,
+                parent_wait,
+                "verification cancelled after waiting for a missing transparent parent",
+            ),
+            (
+                Gossip::Tx(body),
+                RATE_LIMIT_DELAY,
+                "timeout waiting for verification result",
+            ),
+        ] {
+            let (handle, mut inbox) = pool_port();
+            let core = adapter_on(handle);
+            let started = tokio::time::Instant::now();
+            let queued = tokio::spawn(queue(core.shared.clone(), item, None));
+            let Some(PoolCommand::Reserve { tx_id, reply, .. }) = inbox.next().await else {
+                panic!("the submission reserves first");
+            };
+            let _ = reply.send(Ok(inbox.grant(ReservationId(1), tx_id, Default::default())));
+            let receiver = queued
+                .await
+                .expect("the task does not panic")
+                .expect("the submission passes the first stage");
+            let Some(PoolCommand::Submit {
+                reservation, reply, ..
+            }) = inbox.next().await
+            else {
+                panic!("the body is submitted");
+            };
+            let give_up = reservation
+                .give_up()
+                .expect("the adapter gives every submission a deadline");
+            assert_eq!(give_up, started + wait);
+            let _accepted = reservation.accept();
+
+            // The core ends an admission that is still undecided then.
+            tokio::time::sleep_until(give_up).await;
+            let _ = reply.send(Verdict::LocalFault(LocalFault::VerifyTimeout));
+            let error = receiver
+                .await
+                .expect("the submission is answered")
+                .expect_err("an admission the core ended is not accepted");
+            assert_eq!(error.to_string(), answer);
+            assert_eq!(started.elapsed(), wait);
+        }
+    }
+
     /// A peer that starts cooling down while its pushed body waits for its
     /// reservation does not get that body verified: the body never reaches
     /// the core, and its slot is freed through `fetch_failed`, as today's

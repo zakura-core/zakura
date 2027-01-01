@@ -209,11 +209,14 @@ if ! git diff --quiet HEAD -- Cargo.lock; then
 fi
 lock_backup="$(mktemp)"
 cp Cargo.lock "$lock_backup"
+publish_log=""
+# shellcheck disable=SC2329 # Called by the EXIT trap.
 restore_lock() {
   if ! cmp -s Cargo.lock "$lock_backup"; then
     cp "$lock_backup" Cargo.lock
   fi
   rm -f "$lock_backup"
+  if [ -n "$publish_log" ]; then rm -f "$publish_log"; fi
 }
 trap restore_lock EXIT
 
@@ -244,7 +247,66 @@ echo "Publishing to crates.io: ${publish_set[*]}"
 # packages minutes earlier in a token-free job, and repeating those builds here
 # would outlast the 30-minute Trusted Publishing token. Cargo orders the
 # multi-package publish and waits for each crate to reach the index itself.
-cargo publish --workspace --no-verify --locked "${exclude_args[@]}"
+publish_log="$(mktemp)"
 
-echo
-echo "Published: ${publish_set[*]}"
+retryable_publish_error() {
+  # Cargo also prints transient warnings before permanent failures. Match
+  # only the final error and its causes, never an earlier warning.
+  sed -n '/^error:/,$p' "$publish_log" | grep -E \
+    -e 'timeout while waiting for published dependencies to be available' \
+    -e 'failed to get (successful HTTP response from .*|a 200 OK response,) got (429|500|502|503|504)([^0-9]|$)' \
+    -e '^  \[(28|56)\] (Timeout was reached|Failure when receiving data from the peer)' >/dev/null
+}
+
+# Keep the original plan for verification. Only shrink the remaining set,
+# even if a later index response is older than one we already saw.
+refresh_pending() {
+  local package name version
+  local -a pending=()
+  waiting=false
+  for package in "${publish_set[@]}"; do
+    name="${package%@*}"
+    version="${package#*@}"
+    crates_index_forget "$name"
+    if crates_index_has_version "$name" "$version"; then
+      exclude_args+=(--exclude "$name")
+      continue
+    elif [ "$?" -ne 1 ]; then
+      exit 2
+    fi
+    pending+=("$package")
+    # An accepted upload can take longer to appear than our first delay.
+    if grep -Fq "Uploaded $name v$version to registry" "$publish_log"; then
+      echo "Waiting for $package to appear on crates.io." >&2
+      waiting=true
+    fi
+  done
+  publish_set=("${pending[@]}")
+}
+
+for delay in 0 30 60 120; do
+  if (( delay > 0 )); then
+    echo "Rechecking crates.io in ${delay}s before retrying publication." >&2
+    sleep "$delay"
+    refresh_pending
+    if [ "${#publish_set[@]}" -eq 0 ]; then
+      echo "All planned versions are now on crates.io."
+      exit 0
+    fi
+    if "$waiting"; then
+      continue
+    fi
+    echo "Resuming publication: ${publish_set[*]}"
+  fi
+
+  if cargo publish --color never --workspace --no-verify --locked "${exclude_args[@]}" 2>&1 | tee "$publish_log"; then
+    echo "Published: ${publish_set[*]}"
+    exit 0
+  else
+    result=$?
+  fi
+  retryable_publish_error || exit "$result"
+done
+
+echo "Crates.io publication did not finish after three retries." >&2
+exit "$result"

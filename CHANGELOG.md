@@ -11,6 +11,140 @@ independently.
 
 ## [Unreleased]
 
+## [1.11.1] - 2027-01-01
+
+### Added
+
+- Added `state.recovery_trees` to build Orchard and Ironwood recovery trees as
+  blocks commit. The option defaults to off. Existing databases upgrade to
+  35.1.0 without a resync. During catch-up, the node adds up to 100 older
+  blocks per tree for each new block. Pruned nodes retain blocks the trees
+  still need, so disk use can grow temporarily. Running `zakurad prune-state`
+  separately skips this safeguard. The Orchard tree ends at recovery activation
+  and requires a configured activation height or a built-in starting tree
+  ([#3112](https://github.com/zakura-core/zakura/pull/3112)).
+- Added `height`, `blocks_behind` and `ready` metrics under
+  `state.finalized.orchard_recovery_tree.*` and
+  `state.finalized.ironwood_recovery_tree.*`
+  ([#3112](https://github.com/zakura-core/zakura/pull/3112)).
+- Added `state.recompute_recovery_trees` for archive nodes to check built-in
+  recovery data against stored blocks in the background. Nodes log the result
+  and reject mismatches. This release ships no built-in values. The option
+  defaults to off and prevents pruned nodes from starting if enabled
+  ([#3113](https://github.com/zakura-core/zakura/pull/3113)).
+- Added `z_getrecoverytreestate` to query recovery data at the end of a block.
+  Wallets can use the Ironwood tree from before a note to build its path.
+  The Orchard tree stops at the block before recovery activates. Both trees
+  require `state.recovery_trees`. Sapling returns only the final root and
+  note count when available. State queries distinguish invalid spends from
+  missing roots and changes to the chain
+  ([#3132](https://github.com/zakura-core/zakura/pull/3132),
+  [#3133](https://github.com/zakura-core/zakura/pull/3133)).
+- Added `recovery_activation_height` for Regtest and private Testnets with
+  their own network magic. Keep this height fixed on an existing chain.
+  Mainnet and public Testnet reject it. Private Testnets must also configure
+  NU9 and set `allow_unshielded_coinbase_spends = true`. Nodes with both
+  upgrades scheduled need recovery trees and, without a pinned Sapling root,
+  archive storage
+  ([#3114](https://github.com/zakura-core/zakura/pull/3114),
+  [#3157](https://github.com/zakura-core/zakura/pull/3157),
+  [#3175](https://github.com/zakura-core/zakura/pull/3175)).
+- Enabled Sapling withdrawals, Orchard key switches and Bonsai payments when
+  recovery is active under NU9. Recovery closes ordinary Orchard transfers.
+  Once both upgrades activate, ordinary Sapling and Ironwood transfers also
+  close and miners need a transparent receiver. After NU9, those pools remain
+  closed and the three recovery operations are no longer admitted.
+  Nodes catch up recovery trees at startup and check withdrawal proofs on
+  transaction workers
+  ([#3164](https://github.com/zakura-core/zakura/pull/3164),
+  [#3175](https://github.com/zakura-core/zakura/pull/3175)).
+- Enabled Bonsai payments to spend and create transparent and post-quantum
+  coins, including vault deposits. The relay fee includes the ZIP 317 charge
+  for coins in addition to the proofs
+  ([#3174](https://github.com/zakura-core/zakura/pull/3174)).
+- Added support for spending Ironwood notes received at one-time addresses
+  in NU9 payments and key switches
+  ([#3198](https://github.com/zakura-core/zakura/pull/3198)).
+
+### Changed
+
+- Extended Mainnet support through block **3,773,636**. Upgrade before the
+  next block, expected around January 11, 2027 at 19:00 UTC, to keep your
+  node running
+  ([#3203](https://github.com/zakura-core/zakura/pull/3203)).
+- Updated NU9 to Common 8.0.0-alpha.12 and Hinoki 0.7.1. Upgrade nodes and
+  wallets together. Rebuild and sign pending transactions with new proofs for
+  Ironwood payments, key switches and Sapling withdrawals. Withdrawals still
+  require proof of key derivation
+  ([#3151](https://github.com/zakura-core/zakura/pull/3151),
+  [#3167](https://github.com/zakura-core/zakura/pull/3167),
+  [#3189](https://github.com/zakura-core/zakura/pull/3189),
+  [#3206](https://github.com/zakura-core/zakura/pull/3206)).
+- Replaced standalone Ironwood action payloads with **1,690 bytes per JoinSplit
+  output** for NU9 payments and key switches. Rebuild Regtest state containing
+  earlier prototype transactions. Verbose transaction RPC responses no longer
+  include `ironwood.actions[].opaquePayload`. Standard NU8 transactions are
+  unchanged
+  ([#3120](https://github.com/zakura-core/zakura/pull/3120),
+  [#3150](https://github.com/zakura-core/zakura/pull/3150),
+  [#3195](https://github.com/zakura-core/zakura/pull/3195),
+  [#3197](https://github.com/zakura-core/zakura/pull/3197)).
+- Changed the V7 Orchard key switch bundle identifier to `(3, 1)`. Sapling
+  withdrawals now cost 140 ZIP 317 actions, a conventional fee of 56,000
+  zatoshis
+  ([#3166](https://github.com/zakura-core/zakura/pull/3166)).
+- Counted Ironwood JoinSplits, Orchard key switch proofs and Sapling withdrawals
+  toward the shared limit of 330 shielded units from NU9 activation. Each
+  costs the larger of its input and output counts. Mainnet and public Testnet
+  have no NU9 activation height
+  ([#3196](https://github.com/zakura-core/zakura/pull/3196)).
+- Moved V7 verification of Sapling withdrawals, key switches and payments to
+  `checked_pq_shielded` and `PqShieldedOperation`. Rust callers can enable
+  `pq-shielded-verification` for chain verification and
+  `pq-shielded-proof-test` for the optional node proof test
+  ([#3138](https://github.com/zakura-core/zakura/pull/3138),
+  [#3163](https://github.com/zakura-core/zakura/pull/3163),
+  [#3171](https://github.com/zakura-core/zakura/pull/3171)).
+- Renamed the methods for ordinary transactions to
+  `has_standard_sapling_bundle`, `has_standard_orchard_bundle` and
+  `has_standard_ironwood_bundle`. Use `uses_shielded_pool` to include
+  recovery operations
+  ([#3159](https://github.com/zakura-core/zakura/pull/3159)).
+- Moved verification key preparation to startup on networks with NU9 and
+  recovery scheduled. Startup errors identify the key that failed
+  ([#3160](https://github.com/zakura-core/zakura/pull/3160)).
+- Sped up `zakurad build-recovery-trees` (available with `debug-commands`)
+  and `state.recompute_recovery_trees` by reading archive blocks in batches
+  and decoding on up to eight threads. When rebuilding all three trees, the
+  offline builder skips large proofs and signatures while still checking
+  transactions against finalized block headers
+  ([#3127](https://github.com/zakura-core/zakura/pull/3127),
+  [#3139](https://github.com/zakura-core/zakura/pull/3139)).
+
+### Fixed
+
+- Fixed long waits in `sendrawtransaction`. The node immediately rejects a
+  transparent input spent on the best chain or an output its mempool parent
+  never created. For a missing parent, the node allows seven seconds for
+  mempool admission, then cancels the attempt before returning a timeout
+  and leaves it out of the RPC retry queue. The node rechecks for parents
+  mined during lookup. If that check fails, times out or exceeds the input
+  limit, retries wait for mempool acceptance
+  ([#3201](https://github.com/zakura-core/zakura/pull/3201),
+  [#3202](https://github.com/zakura-core/zakura/pull/3202)).
+- Fixed temporary directories left behind when checking or updating the
+  database format of ephemeral state
+  ([#3121](https://github.com/zakura-core/zakura/pull/3121)).
+- Fixed concurrent Ironwood proof checks on Regtest blocking on the same
+  verification key. Failed initialization can be retried
+  ([#3154](https://github.com/zakura-core/zakura/pull/3154)).
+- Rejected duplicate and already spent Sapling notes before replaying
+  Sapling history to check a withdrawal
+  ([#3175](https://github.com/zakura-core/zakura/pull/3175)).
+- Fixed relay memory accounting for signed NU9 payments, key switches and
+  Sapling withdrawals. Decoding also retains less unused buffer space
+  ([#3184](https://github.com/zakura-core/zakura/pull/3184)).
+
 ## [1.11.0] - 2026-12-23
 
 ### Added

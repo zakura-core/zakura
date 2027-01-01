@@ -75,7 +75,9 @@ fn authority_view(generation: u8) -> CommittedHeaderChainView {
             oldest_retained_height: frontier.height,
             alarms: Default::default(),
         },
-        BodyWorkEpoch::new(1),
+        // Each generation is its own epoch, so the machine model's authority
+        // change retires the pending query. Same-epoch rebasing has its own tests.
+        BodyWorkEpoch::new(1 + u64::from(generation)),
     )
 }
 
@@ -257,7 +259,7 @@ fn rejected_replacement_then_old_reply_completes_old_query() {
     let _ = refill(&mut state, false, work(Some(1), 0, 10), false, now);
 
     let reply = state
-        .complete_needed_query(a.query_id, a.scope, anchor(0))
+        .complete_needed_query(a.query_id, a.scope, anchor(0), &[])
         .0;
 
     assert_eq!(reply, NeededReply::Accept(a));
@@ -277,7 +279,7 @@ fn unrelated_stale_reply_keeps_replacement_query() {
     assert_ne!(a.query_id, b.query_id);
 
     let reply = state
-        .complete_needed_query(a.query_id, a.scope, anchor(0))
+        .complete_needed_query(a.query_id, a.scope, anchor(0), &[])
         .0;
     assert_eq!(reply, NeededReply::Stale);
     assert!(!state
@@ -289,16 +291,17 @@ fn unrelated_stale_reply_keeps_replacement_query() {
 }
 
 #[test]
-fn matching_reply_under_stale_authority_retires_query() {
+fn matching_reply_under_another_epoch_retires_query() {
     let now = Instant::now();
     let mut state = authorized_state(0, 100);
     let a = expect_accepted(refill(&mut state, false, work(Some(1), 0, 10), true, now));
 
-    // A production authority change also retires the pending query, so only a
-    // direct write reaches this defensive arm.
+    // Authority 1 starts a new body-work epoch. A production epoch change also
+    // retires the pending query, so only a direct write reaches this arm. A
+    // same-epoch change rebases the reply instead (see `tests/committed.rs`).
     state.committed_view = Some(authority_view(1));
     let reply = state
-        .complete_needed_query(a.query_id, a.scope, anchor(0))
+        .complete_needed_query(a.query_id, a.scope, anchor(0), &[])
         .0;
 
     assert_eq!(reply, NeededReply::StaleAuthority);
@@ -342,7 +345,7 @@ fn anchor_change_during_query_takes_frontier_path() {
         let a = expect_accepted(refill(&mut state, false, work(Some(6), 0, 10), true, now));
 
         let reply = state
-            .complete_needed_query(a.query_id, a.scope, body_anchor)
+            .complete_needed_query(a.query_id, a.scope, body_anchor, &[])
             .0;
 
         assert_eq!(reply, expected);
@@ -603,7 +606,7 @@ fn hint_refresh_walks_its_interval_in_query_batches() {
         (block::Height(1), NEEDED_BLOCK_REFILL_LIMIT, Some(7))
     );
     let NeededReply::Accept(first) = state
-        .complete_needed_query(first.query_id, first.scope, anchor(0))
+        .complete_needed_query(first.query_id, first.scope, anchor(0), &[])
         .0
     else {
         panic!("the reply matches the pending query and its anchor");
@@ -613,7 +616,7 @@ fn hint_refresh_walks_its_interval_in_query_batches() {
     let second = expect_accepted(refill(&mut state, false, work(None, 0, 0), true, now));
     assert_eq!((second.from, second.limit), (block::Height(4_001), 1_000));
     let _ = state
-        .complete_needed_query(second.query_id, second.scope, anchor(0))
+        .complete_needed_query(second.query_id, second.scope, anchor(0), &[])
         .0;
     assert!(!state.queries.advance_hint_refresh(&second));
     assert_eq!(state.queries.hint_refresh(), None);
@@ -1107,6 +1110,7 @@ impl Driver {
                         height: block::Height(anchor),
                         hash: anchor_hash,
                     },
+                    &[],
                 );
                 self.actions.push(transition);
                 self.summary.replies += 1;

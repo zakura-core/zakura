@@ -13,9 +13,11 @@
 use std::{
     cell::Cell,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     rc::Rc,
+    thread,
     time::Duration,
 };
 
@@ -1042,6 +1044,18 @@ const LOST_UPDATE: [u8; 27] = [
     0x7e, 0xe2, 0xc5, 0x71, 0x8b, 0x3c, 0xc5, 0xc0, 0x7b, 0x6b, 0xff,
 ];
 
+/// Runs `command` until it starts. A child that another test's thread forks
+/// while a test has an executable open for writing holds it open until that
+/// child execs, and running the executable meanwhile fails with ETXTBSY. Once
+/// it starts, no process holds it open for writing.
+fn wait_until_executable(command: &mut Command) {
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    while let Err(error) = command.status() {
+        assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy, "{error}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The binary's `triage` runs every input's children on a copy of itself
 /// that it makes before the first input. A minimizer that replaces the
 /// binary, as `cargo xtask sim-minimize`'s rebuild does, then can't change
@@ -1066,6 +1080,9 @@ fn the_binary_pins_itself_for_the_batch() {
     )
     .unwrap();
     fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    wait_until_executable(&mut Command::new(&exe));
+    // This run replaces a file that the test doesn't use.
+    wait_until_executable(Command::new(&cargo).env("REBUILT", dir.join("unused")));
     let inputs = ["first", "second"].map(|name| {
         let input = dir.join(name);
         fs::write(&input, LOST_UPDATE).unwrap();

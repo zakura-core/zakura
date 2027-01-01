@@ -306,7 +306,30 @@ jobs:
           dashboard_dir="/opt/zakura-testnet-dashboard"
           sudo install -d -m 755 "$dashboard_dir"
           sudo install -m 755 deploy/runner/zakura-cluster-status.py "$dashboard_dir/zakura-cluster-status.py"
-          sudo install -m 644 deploy/deployer/nodes.ci.toml "$dashboard_dir/nodes.toml"
+          # Dashboard-only row: deploy.py never manages this zcashd. The fleet watchdog
+          # reads this dashboard and posts its down and stall alerts to #zakura-alerts.
+          cp deploy/deployer/nodes.ci.toml "$RUNNER_TEMP/dashboard.nodes.toml"
+          cat >> "$RUNNER_TEMP/dashboard.nodes.toml" <<'EOF'
+
+          # Public-Testnet zcashd-compat (NU8 build) on roman-dev-2. Its only peer is
+          # zakura-testnet-1's legacy listener, reached through an SSH tunnel bound to
+          # 127.0.0.1:18233 on the host.
+          [[nodes]]
+          name       = "zcashd-compat"
+          ssh_string = "root@157.245.239.19"
+          probe_kind = "zcashd"
+          service_name = ""
+          metrics_endpoint = ""
+          health_listen_addr = ""
+          log_file = ""
+          bin_path = "/root/projects/zcashd-nu8-586c2c49f/zcashd"
+          rpc_listen_addr = "127.0.0.1:18232"
+          rpc_auth = "cookie"
+          rpc_config_path = "/root/.zcash/testnet3/.cookie"
+          state_cache_dir = "/root/.zcash"
+          process_pattern = "zcashd -testnet -connect=127.0.0.1:18233"
+          EOF
+          sudo install -m 644 "$RUNNER_TEMP/dashboard.nodes.toml" "$dashboard_dir/nodes.toml"
 
           sudo tee /etc/systemd/system/zakura-testnet-dashboard.service >/dev/null <<'EOF'
           [Unit]

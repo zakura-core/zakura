@@ -2779,7 +2779,7 @@ where
                     .map_error(server::error::LegacyCode::Verify);
             }
             Inputs::MissingParent => (mempool::Gossip::RpcMissingParent(tx.clone()), Some(tx)),
-            Inputs::Inconclusive => (mempool::Gossip::Tx(tx.clone()), Some(tx)),
+            Inputs::Inconclusive => (mempool::Gossip::RpcUnchecked(tx.clone()), Some(tx)),
             Inputs::Normal => {
                 let _ = queue_sender.send(tx.clone());
                 (mempool::Gossip::Tx(tx), None)

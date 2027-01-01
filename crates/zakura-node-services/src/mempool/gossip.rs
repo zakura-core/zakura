@@ -14,6 +14,10 @@ pub enum Gossip {
     /// One local submission with a missing transparent parent. Its admission
     /// ends in the pool before the RPC reports a timeout.
     RpcMissingParent(UnminedTx),
+
+    /// The RPC could not check the parents. Use normal verification time,
+    /// but do not restart a pending payment after cancelling the caller.
+    RpcUnchecked(UnminedTx),
 }
 
 impl Gossip {
@@ -26,7 +30,7 @@ impl Gossip {
     pub fn id(&self) -> UnminedTxId {
         match self {
             Gossip::Id(txid) => *txid,
-            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => tx.id(),
+            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) | Gossip::RpcUnchecked(tx) => tx.id(),
         }
     }
 
@@ -34,7 +38,9 @@ impl Gossip {
     pub fn tx(&self) -> Option<UnminedTx> {
         match self {
             Gossip::Id(_) => None,
-            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => Some(tx.clone()),
+            Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) | Gossip::RpcUnchecked(tx) => {
+                Some(tx.clone())
+            }
         }
     }
 }

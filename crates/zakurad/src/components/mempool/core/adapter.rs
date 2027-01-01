@@ -649,7 +649,7 @@ async fn bring_in(
     });
     // The body, and the legacy peer whose bytes it is, if any.
     let (tx, sender) = match item {
-        Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) => {
+        Gossip::Tx(tx) | Gossip::RpcMissingParent(tx) | Gossip::RpcUnchecked(tx) => {
             let sender = match &from {
                 Some(QueueSource::LegacySocket(addr)) => Some(PeerSocketAddr::from(*addr)),
                 Some(QueueSource::Zakura(_)) | None => None,

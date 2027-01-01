@@ -719,6 +719,9 @@ where
                     None => block.view().transaction_hashes(),
                 };
                 let schedule = preverified_store.as_ref().filter(|_| !request.is_proposal());
+                let trace_parent = private_block_workers()
+                    && std::env::var_os("WAVE_PARITY_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
+                let parent_clock = move || trace_parent.then(std::time::Instant::now);
                 let (index, coverage) = {
                     let (block, network) = (block.clone(), network.clone());
                     let transaction_hashes = transaction_hashes.clone();
@@ -730,9 +733,10 @@ where
                         let index = index::BodyIndex::new(&network, height, &block, &transaction_hashes, ids);
                         let coverage = parents.map(|parents| {
                             use rayon::prelude::*;
+                            let start = parent_clock();
                             let missing:Vec<_> = index.external_inputs.par_iter().with_min_len(256)
                                 .copied().filter(|op|parents.get(op).is_none()).collect();
-                            (Arc::downgrade(&parents),missing)
+                            (Arc::downgrade(&parents), missing, start.map(|t| t.elapsed()))
                         });
                         (index,coverage)
                     }).await?
@@ -866,17 +870,29 @@ where
                 // and carries the in-block ordering of each output.
                 let mut parent_utxos = Arc::new(zs::ParentUtxos::default());
                 if !external_inputs.is_empty() {
+                    let mut scan = None;
+                    let mut read = None;
+                    let mut merge = None;
                     let reused_parent = preverified
                         .as_ref()
                         .and_then(|pv| pv.parent_utxos.as_ref())
                         .cloned();
+                    let retained = reused_parent.as_ref().map_or(0, |p| p.len());
                     if let Some(pv_utxos) = reused_parent {
                         // A concurrent eviction or replacement invalidates the scan.
                         // Reuse it only for the exact map the verifier accepted.
                         let missing_from_pv = match coverage {
-                            Some((map,missing)) if map.ptr_eq(&Arc::downgrade(&pv_utxos)) => missing,
-                            _ => external_inputs.iter().copied()
-                                .filter(|op| pv_utxos.get(op).is_none()).collect(),
+                            Some((map, missing, elapsed)) if map.ptr_eq(&Arc::downgrade(&pv_utxos)) => {
+                                scan = elapsed;
+                                missing
+                            }
+                            _ => {
+                                let start = parent_clock();
+                                let missing = external_inputs.iter().copied()
+                                    .filter(|op| pv_utxos.get(op).is_none()).collect();
+                                scan = start.map(|t| t.elapsed());
+                                missing
+                            }
                         };
                         if missing_from_pv.is_empty() {
                             let parent_ok = matches!(
@@ -889,13 +905,15 @@ where
                             if parent_ok {
                                 parent_utxos = pv_utxos;
                             } else {
-                                match check_parent_inputs(
+                                let start = parent_clock();
+                                let inputs = check_parent_inputs(
                                     state_service.clone(),
                                     parent,
                                     external_inputs.clone(),
                                 )
-                                .await
-                                {
+                                .await;
+                                read = start.map(|t| t.elapsed());
+                                match inputs {
                                     zs::ParentInputs::Missing(outpoint) => {
                                         return Err(VerifyBlockError::MissingTransparentInput {
                                             parent,
@@ -908,13 +926,15 @@ where
                                 }
                             }
                         } else {
-                            match check_parent_inputs(
+                            let start = parent_clock();
+                            let inputs = check_parent_inputs(
                                 state_service.clone(),
                                 parent,
                                 missing_from_pv.into(),
                             )
-                            .await
-                            {
+                            .await;
+                            read = start.map(|t| t.elapsed());
+                            match inputs {
                                 zs::ParentInputs::Missing(outpoint) => {
                                     return Err(VerifyBlockError::MissingTransparentInput {
                                         parent,
@@ -922,24 +942,28 @@ where
                                     });
                                 }
                                 zs::ParentInputs::Unspent(extra) => {
+                                    let start = parent_clock();
                                     if let Some(merged) =
                                         zs::ParentUtxos::merge_same_parent(parent, &[pv_utxos, extra])
                                     {
                                         parent_utxos = merged;
                                     }
+                                    merge = start.map(|t| t.elapsed());
                                 }
                                 zs::ParentInputs::ParentUnavailable
                                 | zs::ParentInputs::Inconclusive => {}
                             }
                         }
                     } else {
-                        match check_parent_inputs(
+                        let start = parent_clock();
+                        let inputs = check_parent_inputs(
                             state_service.clone(),
                             parent,
                             external_inputs.clone(),
                         )
-                        .await
-                        {
+                        .await;
+                        read = start.map(|t| t.elapsed());
+                        match inputs {
                             zs::ParentInputs::Missing(outpoint) => {
                                 return Err(VerifyBlockError::MissingTransparentInput {
                                     parent,
@@ -949,6 +973,13 @@ where
                             zs::ParentInputs::Unspent(utxos) => parent_utxos = utxos,
                             zs::ParentInputs::ParentUnavailable | zs::ParentInputs::Inconclusive => {}
                         }
+                    }
+                    if trace_parent {
+                        tracing::debug!(
+                            target: "bpv1_stage",
+                            block_id = %hash, external = external_inputs.len(), retained,
+                            ?scan, ?read, ?merge, "parent_input_stages"
+                        );
                     }
                 }
 
@@ -1183,7 +1214,10 @@ where
                 }
 
                 if eligible > 0 {
-                    eprintln!("PQ_INPUTS hash={hash} eligible={eligible} hits={hits} misses={} executed={executed}", eligible-hits);
+                    // Emit one record so concurrent tracing cannot split its fields.
+                    let record = format!("PQ_INPUTS hash={hash} eligible={eligible} hits={hits} misses={} executed={executed}\n", eligible-hits);
+                    std::io::Write::write_all(&mut std::io::stderr(), record.as_bytes())
+                        .expect("write experiment record");
                 }
 
                 stages.finish("transactions");

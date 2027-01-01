@@ -7251,7 +7251,7 @@ async fn rpc_preciousblock_malformed_hash_is_an_invalid_parameter() {
 }
 
 /// Only a compact solve that keeps its prepared time may publish over BPv1
-/// before state admission, and never on a network that waives proof of work.
+/// before state admission. Ordinary Regtest waits for commit.
 #[test]
 fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
     let regtest = Network::new_regtest(Default::default());
@@ -7273,11 +7273,37 @@ fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
             &network
         ));
     }
+    let opted_in = option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+        && option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT") == Some("1")
+        && std::env::var("WAVE_REGTEST").as_deref() == Ok("1");
+    assert_eq!(
+        may_publish_bpv1_early(MinedBlockSubmission::CompactHeader, true, &regtest),
+        opted_in
+    );
     assert!(!may_publish_bpv1_early(
         MinedBlockSubmission::CompactHeader,
+        false,
+        &regtest
+    ));
+    assert!(!may_publish_bpv1_early(
+        MinedBlockSubmission::FullBlock,
         true,
         &regtest
     ));
+    let block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("valid block");
+    let mut header = *block.header;
+    header.previous_block_hash = regtest.genesis_hash();
+    let ready = |parent, h: &Header| {
+        extends_best_tip_with_valid_pow(parent, h, &regtest, &Height(1), &h.hash())
+    };
+    let parent = Some(regtest.genesis_hash());
+    assert!(!ready(parent, &header));
+    header.solution = zakura_chain::work::equihash::Solution::for_proposal_for_network(&regtest);
+    assert_eq!(ready(parent, &header), opted_in);
+    assert!(!ready(None, &header));
+    assert!(!ready(Some(block.hash()), &header));
 }
 
 /// An early-publish candidate publishes over BPv1 before state admission only

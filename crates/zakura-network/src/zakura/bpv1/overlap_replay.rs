@@ -29,6 +29,7 @@ use zakura_node_services::{
 };
 use zakura_rt::sync::CancellationToken;
 
+use super::commitment::versioned_commitment;
 use super::{
     blocks::WorkId,
     bpv1_service_id,
@@ -45,10 +46,9 @@ use super::{
     BlockVerifierPort, Bpv1Handle, Bpv1Service, Bpv1Startup, HavePacing, Profile, VerifierVerdict,
     ZakuraBpv1Config,
 };
-use super::{commitment::versioned_commitment, wire::ZAKURA_CAP_BPV1_SPLIT};
 use crate::zakura::{
     testkit::{LocalEndpointFactory, ZakuraTestNode},
-    CustomService, ZakuraLocalLimits, ZAKURA_CAP_BPV1,
+    CustomService, ZakuraLocalLimits,
 };
 
 /// One transaction's serialized size, near the fleet's spends.
@@ -124,7 +124,12 @@ async fn node(seed: u64, height: Height, shutdown: &CancellationToken, overlap: 
         .limits(limits)
         .max_connections_per_ip(64)
         .quic_config(quic)
-        .supported_capabilities(ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT)
+        .supported_capabilities(
+            overlap
+                .streams()
+                .iter()
+                .fold(0, |bits, stream| bits | stream.capability),
+        )
         .custom_service(service)
         .spawn()
         .await
@@ -312,6 +317,9 @@ async fn overlap_replay() {
     for round in 0..rounds {
         let txs = transactions(height, round, count);
         let solved = block(&proposer.handle, height, &txs);
+        if overlap().parity {
+            assert_eq!(format(&solved), 4);
+        }
         // The competing block leaves every receiver without its transactions,
         // so its parts are in transit when the measured block comes.
         let other = (load != "idle").then(|| {
@@ -468,6 +476,48 @@ async fn split_and_older_nodes_exchange_blocks_in_both_directions() {
         shutdown.cancel();
         for node in &nodes {
             node.node.shutdown().await;
+        }
+    }
+}
+
+/// A v5 session can carry the same W2 block as a v3 or v4 session. The
+/// proposer chooses its commitment before mining and keeps both sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn parity_peers_share_one_fallback_block_with_an_older_peer() {
+    let height = Height(20);
+    let split = Overlap {
+        split_entries: 8,
+        ..Overlap::default()
+    };
+    let parity = Overlap {
+        parity: true,
+        ..split
+    };
+    for (older, expected) in [(Overlap::default(), 2), (split, 3)] {
+        let shutdown = CancellationToken::new();
+        let mut nodes = Vec::new();
+        for (seed, trial) in (800..).zip([&parity, &parity, &older]) {
+            nodes.push(node(seed, height, &shutdown, trial).await);
+        }
+        connect_all(&nodes).await;
+        let txs = transactions(height, 0, 40);
+        let solved = block(&nodes[0].handle, height, &txs);
+        assert_eq!(format(&solved), expected);
+        for receiver in &nodes[1..] {
+            fill(receiver, &txs, held(txs.len(), 50, false, 0));
+        }
+        assert!(nodes[0].handle.publish_solved_block(&solved, height.0));
+        let id = solved.hash();
+        wait_until("both peers assemble the same fallback block", || {
+            nodes[1..]
+                .iter()
+                .all(|n| n.verifier.0.lock().unwrap().contains_key(&id))
+        })
+        .await;
+        assert!(nodes.iter().all(|n| n.handle.live_sessions() == 2));
+        shutdown.cancel();
+        for n in &nodes {
+            n.node.shutdown().await;
         }
     }
 }
@@ -778,3 +828,5 @@ async fn an_older_node_that_joins_late_keeps_its_session() {
         node.node.shutdown().await;
     }
 }
+
+mod parity;

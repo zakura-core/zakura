@@ -359,10 +359,13 @@ impl ChainTipSender {
                     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let previous = active_hash.map(|h| h.to_string()).unwrap_or_default();
                     let node = std::env::var("TIP_NODE").unwrap_or_default();
-                    eprintln!(
-                        "TIP90 {node} {} {seq} {utc} {mono} {height} {hash} {parent} {previous}",
+                    // Emit one record so concurrent tracing cannot split its fields.
+                    let record = format!(
+                        "TIP90 {node} {} {seq} {utc} {mono} {height} {hash} {parent} {previous}\n",
                         std::process::id()
                     );
+                    std::io::Write::write_all(&mut std::io::stderr(), record.as_bytes())
+                        .expect("write experiment record");
                 }
             }
         }

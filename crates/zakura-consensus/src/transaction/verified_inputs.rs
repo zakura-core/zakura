@@ -33,11 +33,26 @@ const GENERATION_KEYS: usize = match zakura_chain::block::MAX_BLOCK_BYTES {
     _ => 16_384,
 };
 
+fn generation_keys() -> usize {
+    static CAPACITY: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        if !cfg!(zakura_sim)
+            && zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000
+            && std::env::var_os("WAVE_BIG_INPUT_CACHE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            524_288
+        } else {
+            GENERATION_KEYS
+        }
+    });
+    *CAPACITY
+}
+
 /// The transactions whose transparent and PQ input checks all passed, and the network upgrade
 /// they passed under.
 ///
-/// Holds at most twice [`GENERATION_KEYS`] keys. A full generation replaces the older one, so a
-/// key is kept for at least [`GENERATION_KEYS`] later insertions. Forgetting a key only makes a
+/// Holds at most twice [`generation_keys()`] keys. A full generation replaces the older one, so a
+/// key is kept for at least [`generation_keys()`] later insertions. Forgetting a key only makes a
 /// block repeat the checks.
 #[derive(Debug, Default)]
 pub(super) struct VerifiedInputs {
@@ -50,8 +65,15 @@ impl VerifiedInputs {
     ///
     /// `id` must be computed from the transaction whose checks passed.
     pub(super) fn insert(&mut self, id: UnminedTxId, upgrade: NetworkUpgrade) {
-        if self.current.len() >= GENERATION_KEYS {
-            eprintln!("PQ_ROTATE evicted={} retained={}", self.previous.len(), self.current.len());
+        if self.current.len() >= generation_keys() {
+            // Emit one record so concurrent tracing cannot split its fields.
+            let record = format!(
+                "PQ_ROTATE evicted={} retained={}\n",
+                self.previous.len(),
+                self.current.len()
+            );
+            std::io::Write::write_all(&mut std::io::stderr(), record.as_bytes())
+                .expect("write experiment record");
             self.previous = std::mem::take(&mut self.current);
         }
         self.current.insert((id, upgrade));
@@ -98,16 +120,16 @@ mod tests {
     #[test]
     fn keys_last_one_generation_and_the_set_is_bounded() {
         let mut verified = VerifiedInputs::default();
-        for index in 0..=GENERATION_KEYS {
+        for index in 0..=generation_keys() {
             verified.insert(id(index, 0), NetworkUpgrade::Nu7);
         }
         assert!(verified.contains(id(0, 0), NetworkUpgrade::Nu7));
 
-        for index in GENERATION_KEYS + 1..=3 * GENERATION_KEYS {
+        for index in generation_keys() + 1..=3 * generation_keys() {
             verified.insert(id(index, 0), NetworkUpgrade::Nu7);
-            assert!(verified.current.len() + verified.previous.len() <= 2 * GENERATION_KEYS);
+            assert!(verified.current.len() + verified.previous.len() <= 2 * generation_keys());
         }
         assert!(!verified.contains(id(0, 0), NetworkUpgrade::Nu7));
-        assert!(verified.contains(id(3 * GENERATION_KEYS, 0), NetworkUpgrade::Nu7));
+        assert!(verified.contains(id(3 * generation_keys(), 0), NetworkUpgrade::Nu7));
     }
 }

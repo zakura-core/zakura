@@ -10,7 +10,7 @@ use super::{
     slices::SliceUse,
     split::{HintMode, MAX_PIECE_ENTRIES},
     tree::TreeUse,
-    wire::{BPV1_DATA_KIND, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
+    wire::{BPV1_DATA_KIND, BPV1_SECTION_STREAMS, BPV1_SPLIT_STREAMS, BPV1_STREAMS},
 };
 
 /// What the environment asks this node to try.
@@ -28,6 +28,8 @@ pub(in crate::zakura) struct Overlap {
     pub(super) write_ahead_kb: Option<usize>,
     /// Data frames that wait for the stream writer (`WAVE_DATA_OUTBOUND`).
     pub(super) outbound: Option<usize>,
+    /// Offer the private parity layout alongside older layouts.
+    pub(super) parity: bool,
     /// The hints in each piece of a split announcement (`WAVE_SPLIT_HINTS`).
     /// 0 neither offers nor proposes split announcements.
     pub(super) split_entries: u16,
@@ -79,6 +81,7 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
             trace_repair: number("WAVE_REPAIR_TRACE") == Some(1),
             write_ahead_kb: number("WAVE_DATA_WRITE_AHEAD_KB"),
             outbound: number("WAVE_DATA_OUTBOUND"),
+            parity: !cfg!(zakura_sim) && super::compact::private_switch("WAVE_PARITY"),
             split_entries: number("WAVE_SPLIT_HINTS")
                 .unwrap_or(0)
                 // The bound is 5,461, so it fits a `u16`.
@@ -113,6 +116,11 @@ pub(in crate::zakura) fn overlap() -> &'static Overlap {
     })
 }
 
+/// Whether this private node offers the version 6 parity profile.
+pub(in crate::zakura) fn parity_enabled() -> bool {
+    overlap().parity
+}
+
 fn number<T: FromStr>(name: &str) -> Option<T> {
     let text = std::env::var(name).ok()?;
     let value = text.parse().ok();
@@ -130,6 +138,9 @@ impl Overlap {
         let mut streams = BPV1_STREAMS.to_vec();
         if self.split_entries > 0 {
             streams.extend(BPV1_SPLIT_STREAMS);
+        }
+        if self.parity {
+            streams.extend(BPV1_SECTION_STREAMS);
         }
         for data in streams
             .iter_mut()

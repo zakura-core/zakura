@@ -276,6 +276,8 @@ fn path_loss_ewma_needs_enough_packets_and_decays_when_idle() {
 /// [`PeerInput`]s straight to the session's routine.
 #[derive(Clone)]
 struct LiveSession {
+    #[cfg(not(zakura_sim))]
+    parity: Option<parity::Link>,
     conn_id: ZakuraConnId,
     session_gen: u64,
     inputs: mpsc::UnboundedSender<PeerInput>,
@@ -446,6 +448,10 @@ struct ActivePullTelemetry {
 /// Shared node state accessed by peer routines, driver task, and proposer driver
 /// strictly under short, non-awaited locks (`opt-6`).
 struct SharedNode {
+    #[cfg(not(zakura_sim))]
+    parity: parity::State,
+    #[cfg(not(zakura_sim))]
+    tx_pause: crate::zakura::tx_relay::pause::Pause,
     pool: Option<zakura_node_services::mempool::port::PoolReader>,
     compact_reuse: AtomicBool,
     compact_proposals: AtomicBool,
@@ -1903,7 +1909,7 @@ pub(super) fn use_compact_template(coding: &Coding) -> bool {
 
 fn template_key(identity: [u8; 32], form: MetaForm) -> [u8; 32] {
     match form {
-        MetaForm::Plain => identity,
+        MetaForm::Plain | MetaForm::Parity => identity,
         MetaForm::Compact => blake3::derive_key("Zakura BPv1 compact template", &identity),
         MetaForm::Split => blake3::derive_key("Zakura BPv1 split template", &identity),
     }
@@ -1913,7 +1919,7 @@ fn template_key(identity: [u8; 32], form: MetaForm) -> [u8; 32] {
 fn encoding_charge(coding: Coding, form: MetaForm) -> u64 {
     let hints = || super::compact::Compact::size(&coding).unwrap_or_default();
     let metadata = match form {
-        MetaForm::Plain => 0,
+        MetaForm::Plain | MetaForm::Parity => 0,
         MetaForm::Compact => hints(),
         MetaForm::Split => hints().saturating_add(super::split::MAX_MANIFEST_BYTES),
     };
@@ -2087,6 +2093,10 @@ impl Bpv1Handle {
             .map_err(|_| Bpv1PublishSkip::Serialize)?;
         let tx_count =
             u32::try_from(block.transactions.len()).map_err(|_| Bpv1PublishSkip::Serialize)?;
+        #[cfg(not(zakura_sim))]
+        if version == 4 {
+            return parity::publish(&self.node, block, block_id, commitment_hash, header_bytes);
+        }
         let reused = self
             .node
             .reuse_template_paths(block, commitment_hash, tx_count);
@@ -2281,6 +2291,8 @@ impl Bpv1Handle {
     /// Retirement drops the parts still queued to peers, ends their `Want`s,
     /// and keeps the block out of the replay to sessions that connect later.
     pub fn retire_failed_block(&self, block_id: block::Hash) {
+        #[cfg(not(zakura_sim))]
+        self.node.parity.retire_failed_proposal(block_id);
         self.node
             .apply_block_input(BlockInput::ProposedCommitFailed { block_id });
     }
@@ -2373,6 +2385,19 @@ impl Bpv1Handle {
                     && lengths.len() == after_coinbase.len()
                     && use_compact_template(coding)
             });
+        #[cfg(not(zakura_sim))]
+        if coding.is_some() && super::overlap::parity_enabled() {
+            if let Some(prepared) = parity::prepare(
+                &self.node,
+                light_client_root,
+                body_identity,
+                after_coinbase,
+                body_after_coinbase,
+                lengths,
+            ) {
+                return Some(prepared);
+            }
+        }
         let form = match &coding {
             Some(coding) if self.node.proposes_split(coding) => MetaForm::Split,
             Some(_) => MetaForm::Compact,
@@ -2636,13 +2661,13 @@ pub struct Bpv1Startup {
 impl Bpv1Startup {
     /// Starts BPv1, funding what it holds from `memory_pool`'s
     /// `Consumer::Propagation`, and returns it as a [`CustomService`] with its
-    /// [`Bpv1Handle`]. `tx_holders` is the record that `tx-relay` writes.
+    /// [`Bpv1Handle`]. `tx_sessions` is the record that `tx-relay` writes.
     pub(in crate::zakura) fn start(
         self,
         memory_pool: MemoryPool,
-        tx_holders: Option<TxHolders>,
+        tx_sessions: Option<crate::zakura::TxRelaySessions>,
     ) -> (CustomService, Bpv1Handle) {
-        let (service, handle) = Bpv1Service::start_with(self, memory_pool, overlap(), tx_holders);
+        let (service, handle) = Bpv1Service::start_with(self, memory_pool, overlap(), tx_sessions);
         let custom = CustomService {
             service,
             provides: vec![bpv1_service_id()],
@@ -2666,7 +2691,7 @@ impl Bpv1Service {
         startup: Bpv1Startup,
         memory_pool: MemoryPool,
         overlap: &Overlap,
-        tx_holders: Option<TxHolders>,
+        tx_sessions: Option<crate::zakura::TxRelaySessions>,
     ) -> (Arc<Self>, Bpv1Handle) {
         let Bpv1Startup {
             config,
@@ -2686,13 +2711,20 @@ impl Bpv1Service {
         let memory = Bpv1Memory::new(memory_pool);
         let (driver_urgent_tx, driver_urgent_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
+            #[cfg(not(zakura_sim))]
+            parity: parity::State::default(),
             pool: ports.pool,
             compact_reuse: AtomicBool::new(config.compact_reuse),
             compact_proposals: AtomicBool::new(config.compact_proposals),
             split_entries: overlap.split_entries,
             slices: overlap.slices,
             pool_slices: overlap.pool_slices,
-            tx_holders,
+            #[cfg(not(zakura_sim))]
+            tx_pause: tx_sessions
+                .as_ref()
+                .map(|s| s.pause.clone())
+                .unwrap_or_default(),
+            tx_holders: tx_sessions.and_then(|s| s.holders),
             hint_schedule: overlap.schedule,
             have_pacing,
             measure_table: super::compact::private_switch("WAVE_PEER_TIMING"),
@@ -2813,9 +2845,27 @@ impl Service for Bpv1Service {
         else {
             return;
         };
-        let split = version == BPV1_SPLIT_STREAM_VERSION;
-        let Some((data_recv, data_send)) = peer.take_stream(BPV1_DATA_KIND) else {
+        let split = version >= BPV1_SPLIT_STREAM_VERSION;
+        let Some((_, data_version, data_recv, data_send)) =
+            peer.take_versioned_stream_with_session_id(BPV1_DATA_KIND)
+        else {
             return;
+        };
+        if data_version != version {
+            return;
+        }
+        let (meta_recv, meta_send) = if version == super::wire::BPV1_SECTIONS_VERSION {
+            let Some((_, meta_version, recv, send)) =
+                peer.take_versioned_stream_with_session_id(super::wire::BPV1_METADATA_KIND)
+            else {
+                return;
+            };
+            if meta_version != version {
+                return;
+            }
+            (Some(recv), Some(send))
+        } else {
+            (None, None)
         };
 
         let conn_id = peer.conn_id;
@@ -2844,6 +2894,18 @@ impl Service for Bpv1Service {
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
+                #[cfg(not(zakura_sim))]
+                parity: meta_send.map(|metadata| {
+                    parity::Link::new(
+                        peer_node,
+                        session_gen,
+                        ctrl_send.clone(),
+                        data_send.clone(),
+                        metadata,
+                        peer.load().cloned(),
+                        session_cancel.clone(),
+                    )
+                }),
                 path_loss: PathLoss::default(),
                 last_observed: None,
                 conn_id,
@@ -2881,6 +2943,7 @@ impl Service for Bpv1Service {
                 ctrl_send,
                 data_recv,
                 data_send,
+                meta_recv,
                 inputs_rx,
                 snapshot,
                 early_data_bytes,
@@ -3432,6 +3495,8 @@ fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant
 /// `SessionEnded`, and only this driver runs `SessionEnded`, so the table
 /// takes the batch before the end of any session the batch saw (`bpv1-65`).
 fn run_path_tick(node: &Arc<SharedNode>) {
+    #[cfg(not(zakura_sim))]
+    parity::mesh_tick(node);
     let started = Instant::now();
     let estimates: Vec<(NodeId, PathEstimate)> = {
         let mut sessions = node.lock_sessions();
@@ -4815,6 +4880,7 @@ async fn run_peer_routine(
     ctrl_send: FramedSend,
     mut data_recv: FramedRecv,
     data_send: FramedSend,
+    mut meta_recv: Option<FramedRecv>,
     mut inputs: mpsc::UnboundedReceiver<PeerInput>,
     snapshot: Arc<Mutex<PullPeerState>>,
     early_data_bytes: Arc<AtomicUsize>,
@@ -4856,6 +4922,9 @@ async fn run_peer_routine(
         }
         let mut armed_tick: Option<Instant> = None;
         let mut armed_ctrl_stall: Option<Instant> = None;
+
+        let mut control_wait: Option<BoxFuture<'static, ()>> = None;
+        let mut data_wait: Option<BoxFuture<'static, ()>> = None;
 
         loop {
             // Update the pull-capacity snapshot `BlockTable::plan_stripe` reads,
@@ -4913,8 +4982,32 @@ async fn run_peer_routine(
                     PartResult::Invalid => PeerInput::PartFailed { token },
                     PartResult::Unjoined(fragment) => PeerInput::PartUnjoined { token, fragment },
                 },
-                frame = ctrl_recv.recv() => {
+                _ = async { if let Some(f) = &mut control_wait { f.await; } }, if control_wait.is_some() => {
+                    control_wait = None;
+                    continue;
+                }
+                _ = async { if let Some(f) = &mut data_wait { f.await; } }, if data_wait.is_some() => {
+                    data_wait = None;
+                    continue;
+                }
+                frame = async { meta_recv.as_mut()?.recv().await }, if meta_recv.is_some() => {
                     let Some(frame) = frame else { break };
+                    #[cfg(not(zakura_sim))]
+                    if frame.message_type == message_type::PARITY_METADATA {
+                        // Each candidate consumes at most one transaction section.
+                        drop(parity::receive(&node, peer_node, session_gen, frame));
+                        continue;
+                    }
+                    peer_cancel.cancel();
+                    break;
+                }
+                frame = ctrl_recv.recv(), if control_wait.is_none() => {
+                    let Some(frame) = frame else { break };
+                    #[cfg(not(zakura_sim))]
+                    if frame.message_type == message_type::PARITY_CONTROL {
+                        control_wait = parity::receive(&node, peer_node,session_gen,frame);
+                        continue;
+                    }
                     match control_input(&frame) {
                         Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
                             tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
@@ -4936,8 +5029,13 @@ async fn run_peer_routine(
                         }
                     }
                 }
-                frame = data_recv.recv(), if !data_paused => {
+                frame = data_recv.recv(), if !data_paused && data_wait.is_none() => {
                     let Some(frame) = frame else { break };
+                    #[cfg(not(zakura_sim))]
+                    if frame.message_type == message_type::PARITY_DATA {
+                        data_wait = parity::receive(&node, peer_node,session_gen,frame);
+                        continue;
+                    }
                     match data_input(frame) {
                         Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
                             tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
@@ -6463,6 +6561,8 @@ mod tests {
         handle.node.lock_sessions().insert(
             peer,
             LiveSession {
+                #[cfg(not(zakura_sim))]
+                parity: None,
                 path_loss: PathLoss::default(),
                 last_observed: None,
                 conn_id: 1,
@@ -6616,6 +6716,8 @@ mod tests {
             handle.node.lock_sessions().insert(
                 peer,
                 LiveSession {
+                    #[cfg(not(zakura_sim))]
+                    parity: None,
                     path_loss: PathLoss::default(),
                     last_observed: None,
                     conn_id: 1,
@@ -6931,3 +7033,6 @@ mod compact_tests {
 
 #[cfg(test)]
 pub(super) mod session_replay;
+
+#[cfg(not(zakura_sim))]
+mod parity;

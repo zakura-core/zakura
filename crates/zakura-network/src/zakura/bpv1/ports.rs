@@ -225,6 +225,12 @@ pub trait BlockStreamHandle: Send + Sync + 'static {
         stripe_sources: Vec<Vec<Arc<[u8]>>>,
     ) -> PortFuture<'_, Option<(Header, Vec<UnminedTx>)>>;
 
+    /// Queue one parse on the speculative workers, outside the decode pool.
+    fn schedule_parse(&self, job: Box<dyn FnOnce() + Send>);
+
+    /// Submits complete transactions recovered from authenticated parity stripes.
+    fn push_recovered(&self, transactions: Vec<UnminedTx>);
+
     /// Publishes completed checks for a block that the compact path assembled.
     fn publish_partial(&self) -> PortFuture<'_, ()>;
 

@@ -24,6 +24,8 @@ mod hint_schedule;
 mod interest;
 pub mod memory;
 pub(in crate::zakura) mod overlap;
+#[cfg(not(zakura_sim))]
+mod parity;
 pub mod paths;
 pub mod peer;
 pub mod ports;

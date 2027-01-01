@@ -15,6 +15,7 @@ use crate::zakura::{bpv1::tx_holders::TxHolders, ZakuraConnId, ZakuraPeerId};
 /// record.
 #[derive(Clone, Debug, Default)]
 pub struct TxRelaySessions {
+    pub(in crate::zakura) pause: super::pause::Pause,
     live: Arc<Mutex<HashMap<ZakuraPeerId, Vec<SessionName>>>>,
     /// Which peers announced each transaction, if BPv1 asks their pools.
     pub(in crate::zakura) holders: Option<TxHolders>,

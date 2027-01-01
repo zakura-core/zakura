@@ -2176,3 +2176,72 @@ fn a_moved_timer_replaces_its_older_entry() {
     }
     assert!(timers.latest.is_empty());
 }
+
+#[cfg(not(zakura_sim))]
+#[tokio::test(start_paused = true)]
+async fn parity_pause_defers_adverts_and_crossed_pool_grants() {
+    use crate::zakura::tx_relay::pause::Pause;
+    use zakura_chain::block::Hash;
+
+    let mut bench = Bench::new();
+    let (outbound, incoming, later) = (bench.id(1), bench.id(2), bench.id(3));
+    bench.add(&[outbound]);
+    let session = bench.join(1);
+    let pause = Pause::enabled();
+    bench.machine.machines.get_mut(&session).unwrap().pause = pause.clone();
+    bench.have(session, &[incoming]);
+    let call = bench.call(incoming);
+    let guard = pause.begin(Hash([1; 32]), Hash([2; 32])).unwrap();
+    let grant = bench.granted(false);
+    bench.answer(call, grant);
+    assert!(bench.asked().is_empty());
+    bench.have(session, &[later]);
+    bench.tick(HAVE_RETRY);
+    assert!(called(&bench).is_empty());
+    assert!(bench
+        .send_have(session, MAX_SERVES + 1, Paid::Now)
+        .is_empty());
+    drop(guard);
+    // A resume notification makes the routine step even without a timer.
+    bench.rtt(session, MS);
+    assert_eq!(
+        bench.send_have(session, MAX_SERVES + 1, Paid::Now),
+        vec![outbound]
+    );
+    assert!(called(&bench).contains(&incoming));
+    assert!(called(&bench).contains(&later));
+    bench.fetch(session, incoming);
+}
+
+#[cfg(not(zakura_sim))]
+#[tokio::test(start_paused = true)]
+async fn parity_pause_preserves_a_previous_advert_and_request() {
+    use crate::zakura::tx_relay::pause::Pause;
+    use zakura_chain::block::Hash;
+
+    let mut bench = Bench::new();
+    let (sent, requested) = (bench.id(1), bench.id(2));
+    bench.add(&[sent]);
+    let session = bench.join(1);
+    let pause = Pause::enabled();
+    bench.machine.machines.get_mut(&session).unwrap().pause = pause.clone();
+    assert_eq!(
+        bench.send_have(session, MAX_SERVES + 1, Paid::Now),
+        vec![sent]
+    );
+    bench.have(session, &[requested]);
+    bench.fetch(session, requested);
+    let _guard = pause.begin(Hash([3; 32]), Hash([4; 32])).unwrap();
+    bench.get_txs(session, sent);
+    assert_eq!(
+        bench.effects,
+        vec![RelayEffect::Serve { session, id: sent }]
+    );
+    bench.not_found(session, requested);
+    assert!(!bench
+        .machine
+        .session(session)
+        .unwrap()
+        .requests
+        .contains_key(&requested));
+}

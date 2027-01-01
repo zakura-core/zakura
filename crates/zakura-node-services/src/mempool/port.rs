@@ -60,6 +60,9 @@ use zakura_rt::{
 use super::{EvictionCost, TransactionDependencies};
 use crate::{block_memory::TransactionHandle, shared_map::SharedMap};
 
+mod parity_cache;
+pub use parity_cache::{ParitySymbol, PARITY_DOMAIN, PARITY_SYMBOL_BYTES};
+
 #[cfg(test)]
 mod tests;
 
@@ -615,6 +618,77 @@ enum Hinted {
     Several(u32),
 }
 
+/// The private parity experiment maintains one extra snapshot index at most.
+/// Width eight uses the normal hint index without any additional storage.
+pub fn parity_hint_width() -> usize {
+    static WIDTH: LazyLock<usize> = LazyLock::new(|| {
+        if cfg!(zakura_sim)
+            || block::MAX_BLOCK_BYTES != 256_000_000
+            || std::env::var_os("WAVE_PARITY").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return 8;
+        }
+        match std::env::var("WAVE_PARITY_HINT_BYTES").as_deref() {
+            Ok("8") => 8,
+            Ok("5") => 5,
+            _ => 6,
+        }
+    });
+    *WIDTH
+}
+
+#[derive(Clone, Debug)]
+enum PrefixEntry {
+    Unique(transaction::Hash),
+    Ambiguous(Vec<transaction::Hash>),
+}
+
+#[derive(Clone, Debug)]
+struct PrefixIndex {
+    width: usize,
+    entries: SharedMap<TxHint, PrefixEntry>,
+}
+
+impl PrefixIndex {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            entries: SharedMap::default(),
+        }
+    }
+
+    fn key(&self, mut hint: TxHint) -> TxHint {
+        hint.0[self.width..].fill(0);
+        hint
+    }
+
+    fn add(&mut self, hint: TxHint, id: transaction::Hash) {
+        let key = self.key(hint);
+        match self.entries.get_mut(&key) {
+            Some(entry) => match entry {
+                PrefixEntry::Unique(old) => *entry = PrefixEntry::Ambiguous(vec![*old, id]),
+                PrefixEntry::Ambiguous(ids) => ids.push(id),
+            },
+            None => {
+                self.entries.insert(key, PrefixEntry::Unique(id));
+            }
+        }
+    }
+
+    fn remove(&mut self, hint: TxHint, id: transaction::Hash) {
+        let key = self.key(hint);
+        if let Some(PrefixEntry::Ambiguous(ids)) = self.entries.get_mut(&key) {
+            ids.retain(|&other| other != id);
+            if let [only] = ids.as_slice() {
+                let remaining = *only;
+                self.entries.insert(key, PrefixEntry::Unique(remaining));
+            }
+        } else {
+            self.entries.remove(&key);
+        }
+    }
+}
+
 /// The pool at one moment. Immutable once published.
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
@@ -632,6 +706,8 @@ pub struct PoolSnapshot {
     /// publishing one costs the size of the change, not of the pool.
     by_mined_id: SharedMap<transaction::Hash, Arc<VerifiedUnminedTx>>,
     by_hint: SharedMap<TxHint, Hinted>,
+    prefixes: PrefixIndex,
+    parity: Option<parity_cache::ParityCache>,
     spent: SharedMap<transparent::OutPoint, ()>,
 }
 
@@ -650,6 +726,8 @@ impl PoolSnapshot {
             dependencies,
             by_mined_id: SharedMap::default(),
             by_hint: SharedMap::default(),
+            prefixes: PrefixIndex::new(parity_hint_width()),
+            parity: parity_cache::ParityCache::configured(),
             spent: SharedMap::default(),
         };
         for tx in transactions {
@@ -714,10 +792,17 @@ impl PoolSnapshot {
         // leaves can share an outpoint with one that arrives in its place.
         for id in pooled_now.keys() {
             if let Some(old) = self.by_mined_id.remove(id) {
+                if let Some(cache) = &mut self.parity {
+                    cache.remove(&old.transaction.id());
+                }
                 for outpoint in old.transaction.transaction().spent_outpoints() {
                     self.spent.remove(&outpoint);
                 }
-                self.remove_hint(old.transaction.id().into());
+                let hint = old.transaction.id().into();
+                self.remove_hint(hint);
+                if self.prefixes.width != 8 {
+                    self.prefixes.remove(hint, *id);
+                }
             }
         }
         for (id, now_pooled) in pooled_now {
@@ -734,7 +819,14 @@ impl PoolSnapshot {
             self.spent.insert(outpoint, ());
         }
         let id = tx.transaction.id();
-        self.add_hint(id.into(), id.mined_id());
+        let hint = id.into();
+        self.add_hint(hint, id.mined_id());
+        if self.prefixes.width != 8 {
+            self.prefixes.add(hint, id.mined_id());
+        }
+        if let Some(cache) = &mut self.parity {
+            cache.insert(&tx.transaction);
+        }
         self.by_mined_id.insert(id.mined_id(), tx);
     }
 
@@ -768,6 +860,20 @@ impl PoolSnapshot {
         match self.by_hint.get(hint)? {
             Hinted::One(id) => self.transaction(id),
             Hinted::Several(_) => None,
+        }
+    }
+
+    /// Find a unique local candidate. Recovery still authenticates the source bytes.
+    pub fn hinted_prefix(&self, hint: &TxHint, width: usize) -> Option<&VerifiedUnminedTx> {
+        if width == 8 {
+            return self.hinted(hint);
+        }
+        if width != self.prefixes.width {
+            return None;
+        }
+        match self.prefixes.entries.get(&self.prefixes.key(*hint))? {
+            PrefixEntry::Unique(id) => self.transaction(id),
+            PrefixEntry::Ambiguous(_) => None,
         }
     }
 

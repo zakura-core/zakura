@@ -98,7 +98,7 @@ pub struct PreverifiedBlock {
     pub upgrade: NetworkUpgrade,
     /// Merged parent UTXOs returned as `ParentInputs::Unspent` by `zakura-state` for `parent_hash`.
     pub parent_utxos: Option<Arc<zs::ParentUtxos>>,
-    /// Eligible 1-input v7 PQ transactions verified against `parent_utxos`, recording
+    /// Eligible 1-input v7 PQ transactions verified against state at `parent_hash`, recording
     /// their exact spent outpoint so `block::Verifier` confirms it is external (`!known_utxos`).
     pub(crate) checked: HashMap<UnminedTxId, (transparent::OutPoint, CheckedTransaction)>,
 }
@@ -245,6 +245,7 @@ pub struct StreamBlockVerifier {
     stream_groups: bool,
     stream_drain: bool,
     stream_auth_batch: bool,
+    stream_checks_only: bool,
 }
 
 impl std::fmt::Debug for StreamBlockVerifier {
@@ -277,6 +278,7 @@ impl StreamBlockVerifier {
             stream_groups: stream_parts && enabled("WAVE_STREAM_GROUPS"),
             stream_drain: stream_parts && enabled("WAVE_STREAM_DRAIN"),
             stream_auth_batch: stream_parts && enabled("WAVE_STREAM_AUTH_BATCH"),
+            stream_checks_only: MAX_BLOCK_BYTES == 256_000_000 && enabled("WAVE_STREAM_CHECKS_ONLY"),
         }
     }
 
@@ -401,6 +403,19 @@ impl BlockStreamSession {
         res
     }
 
+    /// Run a recovered stripe parser on the same workers as speculative checks.
+    pub fn schedule_parse(&self, job: Box<dyn FnOnce() + Send>) {
+        stream_pool().spawn_fifo(job);
+    }
+
+    /// Submit already parsed missing transactions. The parity receiver owns
+    /// assembly and uses only checks completed when it calls publish_partial.
+    pub fn push_recovered(&self, transactions: Vec<UnminedTx>) {
+        if !transactions.is_empty() {
+            let _ = self.tx.send(StreamCmd::Recovered(transactions));
+        }
+    }
+
     /// Hand completed checks to the ordinary verifier without waiting for unfinished work.
     pub async fn publish_partial(&self) {
         let (tx, rx) = oneshot::channel();
@@ -425,6 +440,7 @@ impl Drop for BlockStreamSession {
 }
 
 enum StreamCmd {
+    Recovered(Vec<UnminedTx>),
     Partial(oneshot::Sender<()>),
     Source {
         ordinal: usize,
@@ -469,6 +485,9 @@ async fn run_stream_coordinator(
     } else {
         None
     };
+    // The parity layout interleaves padded symbols across stripes. It cannot
+    // use the contiguous byte scanner or its predicted transaction boundaries.
+    let mut recovered: Option<VecDeque<UnminedTx>> = None;
     let mut contiguous_stripes: usize = 0;
     let mut cursor_offset: usize = 0;
     let mut total_scanned_txs: usize = 0;
@@ -481,7 +500,7 @@ async fn run_stream_coordinator(
         set
     }));
     all_txs.push(coinbase);
-    let mut parent_utxo_merger = zs::ParentUtxosMerger::new(parent_hash, expected_non_cb);
+    let mut parent_utxo_merger = None;
     let mut checked_map: HashMap<UnminedTxId, (transparent::OutPoint, CheckedTransaction)> =
         HashMap::with_capacity(expected_non_cb);
     let chunks = verifier.stream_chunks && source_plan.is_some();
@@ -501,7 +520,7 @@ async fn run_stream_coordinator(
         |batch: Option<BatchOutput>,
          source_plan: &mut Option<SourcePlan>,
          all_txs: &mut Vec<UnminedTx>,
-         parent_utxo_merger: &mut zs::ParentUtxosMerger,
+         parent_utxo_merger: &mut Option<zs::ParentUtxosMerger>,
          checked_map: &mut HashMap<UnminedTxId, (transparent::OutPoint, CheckedTransaction)>,
          fallback: &mut bool| {
             let Some(batch) = batch else {
@@ -517,7 +536,10 @@ async fn run_stream_coordinator(
             }
             all_txs.extend(batch.txs);
             if let Some(utxos) = batch.parent_utxos {
-                let _ = parent_utxo_merger.extend_same_parent(&utxos);
+                let merger = parent_utxo_merger.get_or_insert_with(|| {
+                    zs::ParentUtxosMerger::new(parent_hash, expected_non_cb)
+                });
+                let _ = merger.extend_same_parent(&utxos);
             }
             for (id, outpoint, checked) in batch.checked {
                 checked_map.insert(id, (outpoint, checked));
@@ -550,16 +572,47 @@ async fn run_stream_coordinator(
             match cmd {
                 StreamCmd::Abort => return,
                 StreamCmd::Partial(reply) => {
+                    // The command branch wins ties over completed checks. Merge
+                    // all immediately available results before retiring the rest.
+                    use futures::FutureExt;
+                    while pending.len() > 0 {
+                        let Some(done) = pending.join().now_or_never() else {
+                            break;
+                        };
+                        absorb(
+                            done,
+                            &mut source_plan,
+                            &mut all_txs,
+                            &mut parent_utxo_merger,
+                            &mut checked_map,
+                            &mut fallback,
+                        );
+                    }
                     tracing::info!(%block_id, completed=checked_map.len(), outstanding=pending.len(),
                         batches=batches_spawned, fallback, "compact_stream");
+                    drop(pending);
                     if !fallback && !checked_map.is_empty() {
                         verifier.preverified.insert(Arc::new(PreverifiedBlock {
-                            block_hash: block_id, parent_hash, height, time, upgrade,
-                            parent_utxos: parent_utxo_merger.finish(), checked: checked_map,
+                            block_hash: block_id,
+                            parent_hash,
+                            height,
+                            time,
+                            upgrade,
+                            parent_utxos: parent_utxo_merger.and_then(zs::ParentUtxosMerger::finish),
+                            checked: checked_map,
                         }));
                     }
                     let _ = reply.send(());
                     return;
+                }
+                StreamCmd::Recovered(txs) => {
+                    source_plan = None;
+                    let queue = recovered.get_or_insert_with(VecDeque::new);
+                    if total_scanned_txs + queue.len() + txs.len() > expected_non_cb {
+                        fallback = true;
+                    } else {
+                        queue.extend(txs);
+                    }
                 }
                 StreamCmd::Source { ordinal, payload } => {
                     if let Some(plan) = &mut source_plan {
@@ -588,7 +641,8 @@ async fn run_stream_coordinator(
         let mut finish = if let Some((stripe_sources, reply)) = finish_req.take() {
             let finish_start = Instant::now();
             rx_complete.store(true, Ordering::Release);
-            if fallback || !validate_final_stripes(&coding, &stripe_sources) {
+            if recovered.is_some() || fallback || !validate_final_stripes(&coding, &stripe_sources)
+            {
                 let _ = reply.send(None);
                 return;
             }
@@ -637,6 +691,7 @@ async fn run_stream_coordinator(
                     &coding,
                     &received,
                     source_plan.as_mut(),
+                    recovered.as_mut(),
                     finish.is_some(),
                     contiguous_stripes,
                     &mut cursor_offset,
@@ -709,7 +764,7 @@ async fn run_stream_coordinator(
             }
 
             let merge_start = Instant::now();
-            let merged_parent_utxos = parent_utxo_merger.finish();
+            let merged_parent_utxos = parent_utxo_merger.and_then(zs::ParentUtxosMerger::finish);
             let merge_ms = merge_start.elapsed().as_secs_f64() * 1000.0;
             let preverified = Arc::new(PreverifiedBlock {
                 block_hash: block_id,
@@ -751,6 +806,7 @@ fn scan_batch(
     coding: &StreamBlockCoding,
     received: &[Option<Vec<Arc<[u8]>>>],
     source_plan: Option<&mut SourcePlan>,
+    recovered: Option<&mut VecDeque<UnminedTx>>,
     finish: bool,
     contiguous_stripes: usize,
     cursor_offset: &mut usize,
@@ -765,20 +821,32 @@ fn scan_batch(
     rx_complete: &Arc<AtomicBool>,
     drain: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<impl Future<Output = Option<BatchOutput>> + Send + 'static> {
-    let fifo = verifier.stream_fifo && verifier.stream_chunks && source_plan.is_some();
+    let fifo = verifier.stream_fifo
+        && verifier.stream_chunks
+        && (source_plan.is_some() || recovered.is_some());
     let grouped = fifo && verifier.stream_auth_batch && verifier.stream_groups;
     let part_len = coding.part_bytes;
-    let ParseBatch {
-        parts: owned_parts,
-        ranges,
-        ordinals,
-    } = if let Some(plan) = source_plan {
+    enum Input {
+        Parsed(Vec<UnminedTx>),
+        Encoded(ParseBatch),
+    }
+    // Parity checks still read the pinned parent. In checks-only mode the
+    // final verifier reads all external inputs once and rechecks coverage.
+    let retain_parents = recovered.is_none() || !verifier.stream_checks_only;
+    let input = if let Some(queue) = recovered {
+        if queue.is_empty() {
+            return None;
+        }
+        let count = queue.len().min(parts::MAX_CHUNK);
+        *total_scanned_txs += count;
+        Input::Parsed(queue.drain(..count).collect())
+    } else if let Some(plan) = source_plan {
         let batch = plan.batch(finish, verifier.stream_chunks)?;
         *total_scanned_txs += batch.ranges.len();
         *cursor_offset += batch.ranges.iter().map(|(_, len)| len).sum::<usize>();
-        batch
+        Input::Encoded(batch)
     } else {
-        scan_prefix(
+        Input::Encoded(scan_prefix(
             coding,
             received,
             contiguous_stripes,
@@ -786,63 +854,73 @@ fn scan_batch(
             total_scanned_txs,
             expected_non_cb,
             fallback,
-        )?
+        )?)
     };
     let verifier = verifier.clone();
     let created_shared = Arc::clone(known_created);
     let rx_done = Arc::clone(rx_complete);
 
     Some(async move {
-        // Stage 1: Parse + fused UnminedTx (txid + auth_digest) in parallel on Rayon.
-        let batch_auth = verifier.stream_auth_batch;
-        let parsed = on_stream_rayon(&rx_done, &verifier.preverified, move || {
-            let refs: Vec<&[u8]> = owned_parts.iter().map(|p| p.as_ref()).collect();
-            let parse = |&(start, len): &(usize, usize)| {
-                let first = refs.get(start / part_len)?.get(start % part_len..)?;
-                let mut joined;
-                let mut input = if let Some(bytes) = first.get(..len) {
-                    bytes
-                } else {
-                    joined = Vec::with_capacity(len);
-                    joined.extend_from_slice(first);
-                    for part in refs.get(start / part_len + 1..)? {
-                        joined.extend_from_slice(&part[..part.len().min(len - joined.len())]);
-                        if joined.len() == len {
-                            break;
-                        }
+        let (parsed, ordinals) = match input {
+            Input::Parsed(txs) => (txs, Vec::new()),
+            Input::Encoded(ParseBatch {
+                parts: owned_parts,
+                ranges,
+                ordinals,
+            }) => {
+                let batch_auth = verifier.stream_auth_batch;
+                let parsed = on_stream_rayon(&rx_done, &verifier.preverified, move || {
+                    let refs: Vec<&[u8]> = owned_parts.iter().map(|p| p.as_ref()).collect();
+                    let parse = |&(start, len): &(usize, usize)| {
+                        let first = refs.get(start / part_len)?.get(start % part_len..)?;
+                        let mut joined;
+                        let mut input = if let Some(bytes) = first.get(..len) {
+                            bytes
+                        } else {
+                            joined = Vec::with_capacity(len);
+                            joined.extend_from_slice(first);
+                            for part in refs.get(start / part_len + 1..)? {
+                                joined
+                                    .extend_from_slice(&part[..part.len().min(len - joined.len())]);
+                                if joined.len() == len {
+                                    break;
+                                }
+                            }
+                            joined.get(..len)?
+                        };
+                        let tx = Transaction::zcash_deserialize_bounded(&mut input).ok()?;
+                        input.is_empty().then_some((tx, len))
+                    };
+                    if !batch_auth {
+                        return ranges
+                            .par_iter()
+                            .with_min_len(32)
+                            .map(|range| {
+                                let (tx, len) = parse(range)?;
+                                Some(UnminedTx::from_parsed(tx, len))
+                            })
+                            .collect::<Option<Vec<_>>>();
                     }
-                    joined.get(..len)?
-                };
-                let tx = Transaction::zcash_deserialize_bounded(&mut input).ok()?;
-                input.is_empty().then_some((tx, len))
-            };
-            if !batch_auth {
-                return ranges
-                    .par_iter()
-                    .with_min_len(32)
-                    .map(|range| {
-                        let (tx, len) = parse(range)?;
-                        Some(UnminedTx::from_parsed(tx, len))
-                    })
-                    .collect::<Option<Vec<_>>>();
-            }
 
-            if grouped {
-                return parse_groups(&ranges, parse);
-            }
+                    if grouped {
+                        return parse_groups(&ranges, parse);
+                    }
 
-            // Keep the same minimum Rayon task size of 32 transactions.
-            let groups = ranges
-                .par_chunks(UnminedTx::AUTH_BATCH_SIZE)
-                .with_min_len(32 / UnminedTx::AUTH_BATCH_SIZE)
-                .map(|group| {
-                    let parsed = group.iter().map(parse).collect::<Option<Vec<_>>>()?;
-                    Some(UnminedTx::from_parsed_group(parsed))
+                    // Keep the same minimum Rayon task size of 32 transactions.
+                    let groups = ranges
+                        .par_chunks(UnminedTx::AUTH_BATCH_SIZE)
+                        .with_min_len(32 / UnminedTx::AUTH_BATCH_SIZE)
+                        .map(|group| {
+                            let parsed = group.iter().map(parse).collect::<Option<Vec<_>>>()?;
+                            Some(UnminedTx::from_parsed_group(parsed))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(groups.into_iter().flatten().collect())
                 })
-                .collect::<Option<Vec<_>>>()?;
-            Some(groups.into_iter().flatten().collect())
-        })
-        .await?;
+                .await?;
+                (parsed, ordinals)
+            }
+        };
 
         let mut outpoints = Vec::with_capacity(parsed.len());
         let mut seen_ops = HashSet::with_capacity(parsed.len());
@@ -941,7 +1019,7 @@ fn scan_batch(
         Some(BatchOutput {
             ordinals,
             txs: parsed,
-            parent_utxos: Some(parent_utxos),
+            parent_utxos: retain_parents.then_some(parent_utxos),
             checked,
         })
     })
@@ -1110,9 +1188,7 @@ fn stream_pool() -> &'static rayon::ThreadPool {
             .thread_name(|i| format!("stream-verify-{i}"));
         #[cfg(target_os = "linux")]
         let builder = builder.start_handler(stream_niceness);
-        builder
-            .build()
-            .expect("stream verify rayon pool")
+        builder.build().expect("stream verify rayon pool")
     })
 }
 
@@ -1208,6 +1284,9 @@ async fn check_groups(
         let turn = Arc::clone(&admission);
         let (tx, rx) = oneshot::channel();
         let job = move || {
+            if tx.is_closed() {
+                return;
+            }
             let (parsed, conflicts, check) = &*batch;
             let output = check(&parsed[start..(start + GROUP_SPENDS).min(count)], conflicts);
             drop(batch);
@@ -1565,6 +1644,101 @@ mod tests {
         assert_eq!(c_fresh, ids.len());
         assert_eq!(r_fresh, ids.len());
         assert_eq!(reused, canonical);
+    }
+
+    #[tokio::test]
+    async fn recovered_transactions_publish_only_completed_valid_checks() {
+        check_partial_handoff(false).await;
+        check_partial_handoff(true).await;
+    }
+
+    async fn check_partial_handoff(checks_only: bool) {
+        struct Gated {
+            reader: MapParentReader,
+            started: mpsc::UnboundedSender<u32>,
+        }
+        impl ParentInputsReader for Gated {
+            fn check_parent_inputs(
+                &self,
+                parent: block::Hash,
+                ops: Arc<[OutPoint]>,
+            ) -> ParentReadFuture {
+                self.started.send(ops[0].index).unwrap();
+                if ops[0].index < 2 {
+                    self.reader.check_parent_inputs(parent, ops)
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            }
+        }
+        let header = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+            .zcash_deserialize_into::<Block>()
+            .unwrap()
+            .header;
+        let mut coins = HashMap::new();
+        let mut txs = Vec::<UnminedTx>::new();
+        for i in 0..4u8 {
+            let op = OutPoint {
+                hash: transaction::Hash([i + 10; 32]),
+                index: i.into(),
+            };
+            let (tx, prev) = signed_pq_only_spend(i + 1, op, 100_000, i == 1);
+            coins.insert(
+                op,
+                OrderedUtxo::new_pq(prev, block::Height(1), i as usize + 1),
+            );
+            txs.push(tx.into());
+        }
+        let net = test_network();
+        let checker = make_checker(&net);
+        let store = PreverifiedStore::new();
+        let (started, mut requests) = mpsc::unbounded_channel();
+        let reader = Gated {
+            reader: MapParentReader {
+                expected_parent: header.previous_block_hash,
+                coins: Arc::new(coins),
+                unavailable: false,
+            },
+            started,
+        };
+        let mut verifier = StreamBlockVerifier::new(net, checker, store.clone(), Arc::new(reader));
+        // Two ordered slots make admission of group three a completion
+        // barrier for group one. The last two reads never return.
+        verifier.stream_chunks = false;
+        verifier.stream_checks_only = checks_only;
+        let id = block::Hash([0x34; 32]);
+        let session = verifier
+            .start_block(
+                id,
+                header.zcash_serialize_to_vec().unwrap(),
+                make_coinbase(TEST_HEIGHT).zcash_serialize_to_vec().unwrap(),
+                StreamBlockCoding {
+                    stripes: 1,
+                    k: 64,
+                    part_bytes: 8192,
+                    tx_count: 5,
+                    body_bytes: txs.iter().map(UnminedTx::size).sum(),
+                    max_block_bytes: MAX_BLOCK_BYTES,
+                },
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            session.push_recovered(txs[..2].to_vec());
+            assert_eq!(requests.recv().await, Some(0));
+            for i in 2..4 {
+                session.push_recovered(vec![txs[i].clone()]);
+                assert_eq!(requests.recv().await, Some(i as u32));
+            }
+            session.publish_partial().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.parent_map(&id).is_none(), checks_only);
+        let pv = store.take(&id).unwrap();
+        assert_eq!(pv.parent_utxos.is_none(), checks_only);
+        assert_eq!(pv.parent_hash, header.previous_block_hash);
+        assert_eq!(pv.checked.len(), 1);
+        assert!(pv.checked.contains_key(&txs[0].id()));
     }
 
     #[tokio::test]

@@ -96,6 +96,14 @@ impl BlockStreamHandle for ConsensusStreamHandle {
         Box::pin(self.session.finish(stripe_sources))
     }
 
+    fn schedule_parse(&self, job: Box<dyn FnOnce() + Send>) {
+        self.session.schedule_parse(job);
+    }
+
+    fn push_recovered(&self, transactions: Vec<UnminedTx>) {
+        self.session.push_recovered(transactions);
+    }
+
     fn publish_partial(&self) -> PortFuture<'_, ()> {
         Box::pin(self.session.publish_partial())
     }

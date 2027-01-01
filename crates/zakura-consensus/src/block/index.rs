@@ -224,7 +224,10 @@ fn timed<T>(name: &str, job: impl FnOnce() -> T) -> T {
     let result = job();
     let us = start.elapsed().as_micros();
     if us > 200 {
-        eprintln!("OPT index.{name} {us}");
+        // Emit one record so concurrent tracing cannot split its fields.
+        let record = format!("OPT index.{name} {us}\n");
+        std::io::Write::write_all(&mut std::io::stderr(), record.as_bytes())
+            .expect("write experiment record");
     }
     result
 }

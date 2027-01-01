@@ -1107,6 +1107,8 @@ impl Routine {
             )
         };
         wakes.notify();
+        machine.pause = wiring.record.pause.clone();
+        machine.pause.register(&wake);
         if option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256") {
             if let (Ok(roster), Ok(local)) = (
                 std::env::var("GAP_RELAY_ROSTER"),
@@ -1930,12 +1932,21 @@ impl Routine {
     fn effect(&mut self, effect: RelayEffect) {
         match effect {
             RelayEffect::Ask { id, .. } => {
+                // The machine committed this request when it booked the timer.
+                if self.machine.pause.active() {
+                    metrics::counter!("zakura.p2p.tx_relay.pause_prior_get").increment(1);
+                }
                 self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::GetTxs(id));
             }
             // The machine queued the id, and `flush_adverts` asks it for an
             // `Have` after every step.
             RelayEffect::Advert { .. } => {}
-            RelayEffect::Serve { id, .. } => self.serve(id),
+            RelayEffect::Serve { id, .. } => {
+                if self.machine.pause.active() {
+                    metrics::counter!("zakura.p2p.tx_relay.pause_serve").increment(1);
+                }
+                self.serve(id);
+            }
             RelayEffect::NotFound { id, .. } => {
                 self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::NotFound(id));
             }
@@ -2099,6 +2110,9 @@ impl Routine {
             let entries = self.machine.next_have(&view, room, at);
             if entries.is_empty() {
                 return;
+            }
+            if self.machine.pause.active() {
+                metrics::counter!("zakura.p2p.tx_relay.pause_prior_have").increment(1);
             }
             let message = TxRelayMessage::Have(with_fees(&view.0, entries));
             let Ok(frame) = encode_frame(&message) else {

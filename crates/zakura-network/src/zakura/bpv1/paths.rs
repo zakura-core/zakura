@@ -52,6 +52,21 @@ pub enum PathDirection {
     Seed,
 }
 
+/// Relay scoring inputs stay valid until the next path refresh.
+#[cfg(not(zakura_sim))]
+#[derive(Clone, Copy)]
+pub(super) struct RelayPath {
+    rtt: Duration,
+    rate_bps: u64,
+}
+
+#[cfg(not(zakura_sim))]
+impl RelayPath {
+    pub(super) fn eta(self, ahead: u64, bytes: u64) -> Duration {
+        arrival_duration(self.rtt, ahead.saturating_add(bytes), self.rate_bps)
+    }
+}
+
 /// One arrival estimate and the path terms it used (`decision-12`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Arrival {
@@ -507,6 +522,23 @@ impl PeerPaths {
     pub fn seed_time(&self, peer: &NodeId, bytes: u64) -> Duration {
         let (rtt, rate_bps) = self.resolve(peer, PathDirection::Seed);
         arrival_duration(rtt, bytes, rate_bps)
+    }
+
+    /// Apply the same loss and miss penalties as supplier selection.
+    #[cfg(not(zakura_sim))]
+    pub(super) fn relay_path(&self, peer: &NodeId) -> RelayPath {
+        let (rtt, rate) = self.resolve(peer, PathDirection::Seed);
+        RelayPath {
+            rtt,
+            rate_bps: self.penalized(peer, rate),
+        }
+    }
+
+    /// Independent reference for the replay and cache equivalence tests.
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn ranked_seed_time(&self, peer: &NodeId, ahead: u64, bytes: u64) -> Duration {
+        let arrival = self.arrival(peer, PathDirection::Seed, ahead, bytes, Instant::now());
+        self.ranked_duration(peer, &arrival, ahead.saturating_add(bytes))
     }
 
     /// The rate at which `holder` pushes one copy of each part to its

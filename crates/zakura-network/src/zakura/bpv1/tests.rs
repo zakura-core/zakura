@@ -1207,6 +1207,32 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
     }
 }
 
+#[test]
+fn parity_layout_adds_one_bounded_envelope_to_each_stream() {
+    use super::wire::BPV1_PARITY_STREAMS;
+
+    check_frame_filter(&BPV1_PARITY_STREAMS);
+    check_frame_filter(&super::wire::BPV1_SECTION_STREAMS);
+    for (i, (kind, limit)) in [
+        (message_type::PARITY_CONTROL, 65_536),
+        (message_type::PARITY_DATA, 600_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let old = BPV1_SPLIT_STREAMS[i];
+        let new = BPV1_PARITY_STREAMS[i];
+        assert_eq!(old.frame_cap, new.frame_cap);
+        assert_eq!(old.queue_depths, new.queue_depths);
+        assert_eq!(old.priority, new.priority);
+        let (envelope, common) = new.messages.unwrap().split_last().unwrap();
+        assert_eq!(common, old.messages.unwrap());
+        assert_eq!(envelope.message_type, kind);
+        assert_eq!(envelope.payload.min(), 33);
+        assert_eq!(envelope.payload.max(), limit);
+    }
+}
+
 /// The control stream outranks the data stream (spec: "The control stream
 /// MUST have higher write priority than the data stream"), and a block in
 /// flight outranks header sync, block sync and tx relay on one connection.

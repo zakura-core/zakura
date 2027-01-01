@@ -1481,14 +1481,23 @@ fn rejects_template(error: &zakura_consensus::BoxError) -> bool {
         .is_some_and(zakura_consensus::VerifyBlockError::rejects_template)
 }
 
+/// Only the private 256 MB build accepts the native Regtest sweep switch.
+pub fn private_regtest_experiment(network: &Network) -> bool {
+    option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256")
+        && option_env!("ZAKURA_LARGE_BLOCK_EXPERIMENT") == Some("1")
+        && network.is_regtest()
+        && network.disable_pow()
+        && std::env::var("WAVE_REGTEST").as_deref() == Ok("1")
+}
+
 /// Whether a solve may publish over BPv1 before state admission, once its parent is the best
 /// tip and its proof of work holds.
 ///
 /// Only a compact solve of a server template qualifies. Peers close a session that sends an
 /// invalid header, so the solve must keep the prepared time: preparation checked that header
 /// against the parent's time and difficulty rules, and the proof of work check covers the nonce
-/// and solution. A solve with a new time publishes after admission. A network that waives proof
-/// of work never relays before commit, as in state's optimistic relay rule.
+/// and solution. The private Regtest sweep uses a native proposal in place of a solve.
+/// All other networks that waive proof of work wait for commit.
 fn may_publish_bpv1_early(
     submission: MinedBlockSubmission,
     keeps_prepared_time: bool,
@@ -1496,7 +1505,7 @@ fn may_publish_bpv1_early(
 ) -> bool {
     submission == MinedBlockSubmission::CompactHeader
         && keeps_prepared_time
-        && !network.disable_pow()
+        && (!network.disable_pow() || private_regtest_experiment(network))
 }
 
 /// Whether a solve that [`may_publish_bpv1_early`] admits can publish over BPv1 now. It can when
@@ -1510,6 +1519,10 @@ fn extends_best_tip_with_valid_pow(
     hash: &block::Hash,
 ) -> bool {
     best_tip_hash == Some(header.previous_block_hash)
+        && (!network.disable_pow()
+            || (private_regtest_experiment(network)
+                && header.solution
+                    == zakura_chain::work::equihash::Solution::for_proposal_for_network(network)))
         && zakura_consensus::proof_of_work_is_valid(header, network, height, hash)
 }
 
@@ -1889,6 +1902,7 @@ where
         chain_info: &zakura_state::GetBlockTemplateChainInfo,
         rejection_state: &types::get_block_template::TemplateRejections,
         client_long_poll_id: Option<&types::long_poll::LongPollId>,
+        sweep: bool,
     ) -> Result<Option<GetBlockTemplateResponse>> {
         let mut long_poll_id = LongPollInput::new(
             chain_info.tip_height,
@@ -1913,9 +1927,12 @@ where
                 self.empty_template_bpv1_proposer(chain_info),
             )
             .await?;
-        let response = self
-            .finish_mining_template(template, chain_info, miner_params)
-            .await?;
+        let response = if sweep {
+            self.finish_sweep_template(template, chain_info).await?
+        } else {
+            self.finish_mining_template(template, chain_info, miner_params)
+                .await?
+        };
         if let Some(GetBlockTemplateResponse::TemplateMode(template)) = &response {
             self.gbt
                 .trace
@@ -1956,6 +1973,36 @@ where
             )
             .await?;
 
+        self.validate_foreground_template(template, chain_info, state, false)
+            .await
+    }
+
+    /// The controller can submit immediately. Never give it a pending work ID.
+    async fn finish_sweep_template(
+        &self,
+        template: BlockTemplateResponse,
+        chain_info: &zakura_state::GetBlockTemplateChainInfo,
+    ) -> Result<Option<GetBlockTemplateResponse>> {
+        let state = self.gbt.template_rejections.borrow().clone();
+        if state.parent != Some(chain_info.tip_hash)
+            || state.revision != template.long_poll_id.revision
+        {
+            return Ok(None);
+        }
+        if state.needs_fallback() {
+            return Err(ErrorObject::new(0, "Regtest template needs recovery"));
+        }
+        self.validate_foreground_template(template, chain_info, &state, true)
+            .await
+    }
+
+    async fn validate_foreground_template(
+        &self,
+        template: BlockTemplateResponse,
+        chain_info: &zakura_state::GetBlockTemplateChainInfo,
+        state: &types::get_block_template::TemplateRejections,
+        sweep: bool,
+    ) -> Result<Option<GetBlockTemplateResponse>> {
         // One deadline covers validation and the committed-tip check that follows it, so a slow
         // validation cannot hand the tip read an already-expired budget.
         let deadline = tokio::time::Instant::now() + TEMPLATE_PREPARATION_TIMEOUT;
@@ -1988,14 +2035,34 @@ where
 
         let error = match preparation {
             Preparation::Prepared(block) => {
+                let header = *block.header;
                 self.gbt.prepared_candidates().insert(
                     block,
                     template.work_id(),
                     zakura_consensus::PreparedCandidateSource::ServerTemplate,
                     &self.network,
                 );
+                if sweep {
+                    let ready = self
+                        .gbt
+                        .prepared_candidates()
+                        .resolve(template.work_id(), header)
+                        .is_ok_and(|candidate| {
+                            candidate.keeps_prepared_time
+                                && candidate.server_transactions_size.is_some()
+                        });
+                    if !ready {
+                        return Err(ErrorObject::new(
+                            0,
+                            "Regtest template cache admission failed",
+                        ));
+                    }
+                    tracing::info!(work_id = %template.work_id(), "regtest_template_ready");
+                }
                 return Ok(Some(template.into()));
             }
+            Preparation::Rejected if sweep => "Regtest template rejected".to_string(),
+            Preparation::TimedOut if sweep => "Regtest template preparation timed out".to_string(),
             Preparation::Rejected => {
                 "empty template recovery was rejected; wait for a new tip".to_string()
             }
@@ -3908,6 +3975,7 @@ where
         });
 
         let private_compact = compact_work && option_env!("ZAKURA_PRIVATE_BLOCK_MB") == Some("256");
+        let sweep = private_compact && private_regtest_experiment(&self.network);
 
         let request_id = next_request_id();
         let request_started = std::time::Instant::now();
@@ -4007,6 +4075,7 @@ where
                             &chain_info,
                             &rejection_state,
                             client_long_poll_id.as_ref(),
+                            sweep,
                         )
                         .await?
                     {
@@ -4276,6 +4345,7 @@ where
                                 &chain_info,
                                 &rejection_state,
                                 client_long_poll_id.as_ref(),
+                                sweep,
                             )
                             .await?
                         {
@@ -4380,10 +4450,13 @@ where
                     bpv1_proposer,
                 )
                 .await?;
-            if let Some(response) = self
-                .finish_mining_template(template, &chain_info, miner_params)
-                .await?
-            {
+            let response = if sweep {
+                self.finish_sweep_template(template, &chain_info).await?
+            } else {
+                self.finish_mining_template(template, &chain_info, miner_params)
+                    .await?
+            };
+            if let Some(response) = response {
                 if let GetBlockTemplateResponse::TemplateMode(template) = &response {
                     self.gbt.trace.full_returned(
                         request_id,

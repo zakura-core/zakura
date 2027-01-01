@@ -7019,9 +7019,24 @@ impl BlockTable {
             let proposer = block.meta.proposer_node;
             block.slice_proposer = self.config.slice_proposer
                 && peer_states.iter().any(|ps| ps.peer == proposer && ps.split);
+            // Replay only. Stop unsolicited pushes when sparse requests can
+            // recover the block with at most a quarter of its body bytes.
+            #[cfg(test)]
+            let cancel_sparse = body.slices.is_some()
+                && std::env::var_os("REPLAY_CANCEL_SPARSE").is_some()
+                && body
+                    .transactions
+                    .iter()
+                    .filter_map(|(len, tx)| tx.is_none().then_some(*len))
+                    .sum::<usize>()
+                    <= coding.body_bytes as usize / 4;
             block.pool_body = Some(body);
             self.submit_pool_body(block_id, step);
-            if stripes.is_empty() && (cfg!(test) || std::env::var_os("WAVE_NO_PUSH").is_some()) {
+            let cancel =
+                stripes.is_empty() && (cfg!(test) || std::env::var_os("WAVE_NO_PUSH").is_some());
+            #[cfg(test)]
+            let cancel = cancel || cancel_sparse;
+            if cancel {
                 step.outputs.push(BlockOutput::NotifyNoPush { block_id });
             }
             self.plan_stripes(now, block_id, &stripes, peer_states, step);

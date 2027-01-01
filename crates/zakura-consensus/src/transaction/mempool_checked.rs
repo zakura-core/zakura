@@ -131,6 +131,12 @@ impl MempoolChecked {
             if let Some(results) =
                 preverified.and_then(|pv| self.complete_stream(context, block, ids, upgrade, pv))
             {
+                tracing::info!(
+                    pool = 0,
+                    streamed = ids.len() - 1,
+                    direct_checks = 0,
+                    "compact_checks"
+                );
                 return Ok((results, ids.len() - 1));
             }
         }

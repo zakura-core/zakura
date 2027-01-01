@@ -4765,6 +4765,31 @@ impl tracing::Subscriber for NamedEvents {
 }
 
 #[tokio::test]
+async fn batch_reads_append_no_partial_bytes_and_preserve_offsets() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let server = server();
+        let client = client();
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        recv.trace_reads();
+        send.write_all(b"bodyNEXT").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.try_read_batch_exact(0).await.unwrap(), Some(vec![]));
+        assert_eq!(recv.try_read_batch_exact(9).await.unwrap(), None);
+        let body = recv.try_read_batch_exact(1).await.unwrap().unwrap();
+        assert_eq!(body, b"b");
+        assert_eq!(body.capacity(), body.len());
+        assert_eq!(recv.arrival(1).unwrap().offsets, 0..1);
+        let mut next = [0; 7];
+        recv.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"odyNEXT");
+        assert_eq!(recv.try_read_batch_exact(1).await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_traced_frame_reports_when_it_left_and_when_it_arrived() {
     const FRAME: usize = 300_000;
     let events = NamedEvents {

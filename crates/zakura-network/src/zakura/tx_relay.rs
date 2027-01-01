@@ -13,6 +13,7 @@ pub(crate) mod config;
 #[cfg(all(test, not(zakura_sim)))]
 mod conformance_tests;
 pub(crate) mod machine;
+pub(in crate::zakura) mod pause;
 pub(crate) mod service;
 #[cfg(all(test, not(zakura_sim)))]
 mod service_tests;
@@ -73,6 +74,12 @@ impl TxRelayStartup {
     /// The service carries its live-session record.
     pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
         let mut sessions = TxRelaySessions::default();
+        if super::bpv1::overlap::parity_enabled()
+            && std::env::var_os("WAVE_PAUSE_TX").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            sessions.pause = pause::Pause::enabled();
+            tracing::info!("parity_tx_pause_enabled");
+        }
         sessions.holders = overlap().pool_slices.then(TxHolders::default);
         let service: Arc<TxRelayService> =
             TxRelayService::spawn(self, memory_pool, sessions.clone());

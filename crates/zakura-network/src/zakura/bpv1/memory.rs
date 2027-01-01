@@ -146,15 +146,27 @@ pub struct SessionBase {
 impl SessionBase {
     /// The base of one session under `config`.
     pub fn new(config: &ZakuraBpv1Config) -> Self {
+        let metadata = if overlap().parity {
+            super::wire::METADATA_BUDGET.output
+        } else {
+            0
+        };
         Self {
             receive: BPV1_CONTROL_BUDGET
                 .receive
                 .unsolicited
-                .saturating_add(BPV1_DATA_BUDGET.receive.unsolicited),
+                .saturating_add(BPV1_DATA_BUDGET.receive.unsolicited)
+                .saturating_add(metadata),
             session: BPV1_CONTROL_BUDGET
                 .output
                 .saturating_add(BPV1_DATA_BUDGET.output)
                 .saturating_add(BPV1_SESSION_HELD_OUTPUT_BYTES)
+                .saturating_add(metadata)
+                .saturating_add(if overlap().parity {
+                    u64::from(super::wire::METADATA_FRAME_CAP)
+                } else {
+                    0
+                })
                 .saturating_add(config.early_node_bytes_cap(1))
                 .saturating_add(EARLY_CONTROL_BYTES),
         }

@@ -302,3 +302,33 @@ fn homogeneous_holder_egress_ignores_noisy_rate_in_and_uses_excess_loss() {
             )
     );
 }
+
+#[cfg(not(zakura_sim))]
+#[test]
+fn cached_relay_path_matches_live_scoring_after_refresh() {
+    let mut paths = PeerPaths::new();
+    let peer = node_id(1);
+    for i in 0..4 {
+        if i > 0 {
+            paths.observe(
+                node_id(i),
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(17 * u64::from(i))),
+                    rate_out: Some(8_000_000 * u64::from(i)),
+                    loss_ppm: Some(60_000 / u32::from(i)),
+                    ..Default::default()
+                },
+            );
+            paths.record_miss(peer, Instant::now());
+        }
+        for id in [peer, node_id(5)] {
+            let cached = paths.relay_path(&id);
+            for ahead in [0, 8387, 4_000_000, 256_000_000] {
+                assert_eq!(
+                    cached.eta(ahead, 8387),
+                    paths.ranked_seed_time(&id, ahead, 8387)
+                );
+            }
+        }
+    }
+}

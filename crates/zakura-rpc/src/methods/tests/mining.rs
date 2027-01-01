@@ -2240,3 +2240,47 @@ fn bpv1_records_each_transaction_length_in_template_order() {
     assert_eq!(cached, result);
     assert_eq!(proposer.prepared().len(), 2);
 }
+
+#[test]
+fn early_bpv1_sweep_waits_for_server_preparation_and_reports_failure() {
+    mining_runtime(async {
+        for succeeds in [true, false] {
+            let chain = chain_info(2, 1, 400_000_000);
+            let (_, info) = watch::channel(chain.clone());
+            let (rpc, _tip, mut verifier) = mining_rpc(info);
+            let (template, _) = bounded(rpc.build_mining_template(
+                None,
+                rpc.gbt.miner_params().unwrap(),
+                &chain,
+                template_id(&chain),
+                vec![],
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+            rpc.gbt.template_rejections.send_modify(|state| {
+                state.set_parent(chain.tip_hash);
+            });
+            let work_id = template.work_id().to_owned();
+            let request = rpc.finish_sweep_template(template, &chain);
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            let pending = verifier
+                .expect_request_that(|req| matches!(req, zakura_consensus::Request::Prepare { .. }))
+                .await;
+            if succeeds {
+                pending.respond(Hash([9; 32]));
+                assert!(bounded(request).await.unwrap().is_some());
+            } else {
+                pending.respond_error("template verification failure".into());
+                let err = bounded(request).await.unwrap_err();
+                assert!(err.message().contains("template verification failure"));
+            }
+            assert_eq!(
+                rpc.gbt.template_rejections.borrow().is_prepared(&work_id),
+                succeeds
+            );
+        }
+    });
+}

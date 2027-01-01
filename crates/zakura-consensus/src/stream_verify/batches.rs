@@ -2,7 +2,8 @@
 
 use futures::stream::{FuturesOrdered, StreamExt};
 use std::future::Future;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::BatchOutput;
 
@@ -14,7 +15,7 @@ pub(super) const CHUNK_LIMIT: usize = 4;
 pub(super) const SIX_CHUNKS: usize = 6;
 
 pub(super) enum Batches {
-    Ordered(FuturesOrdered<JoinHandle<Option<BatchOutput>>>),
+    Ordered(FuturesOrdered<AbortOnDropHandle<Option<BatchOutput>>>),
     Chunks(JoinSet<Option<BatchOutput>>),
 }
 
@@ -49,7 +50,7 @@ impl Batches {
         task: impl Future<Output = Option<BatchOutput>> + Send + 'static,
     ) {
         match self {
-            Self::Ordered(tasks) => tasks.push_back(tokio::spawn(task)),
+            Self::Ordered(tasks) => tasks.push_back(AbortOnDropHandle::new(tokio::spawn(task))),
             Self::Chunks(tasks) => {
                 tasks.spawn(task);
             }
@@ -63,5 +64,41 @@ impl Batches {
             Self::Chunks(tasks) => tasks.join_next().await,
         }?
         .ok()?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn handoff_drains_ready_batch_and_cancels_unfinished_read() {
+        for chunks in [false, true] {
+            let mut pending = Batches::new(chunks);
+            let (sent, ready) = oneshot::channel();
+            pending.push(async move {
+                let _ = sent.send(());
+                Some(BatchOutput {
+                    ordinals: Vec::new(),
+                    txs: Vec::new(),
+                    parent_utxos: None,
+                    checked: Vec::new(),
+                })
+            });
+            let (mut stalled, wait) = oneshot::channel::<()>();
+            pending.push(async move {
+                let _ = wait.await;
+                None
+            });
+            ready.await.unwrap();
+            assert!(matches!(pending.join().now_or_never(), Some(Some(_))));
+            assert!(pending.join().now_or_never().is_none());
+            drop(pending);
+            tokio::time::timeout(std::time::Duration::from_secs(1), stalled.closed())
+                .await
+                .expect("the parent read outlived its batch");
+        }
     }
 }

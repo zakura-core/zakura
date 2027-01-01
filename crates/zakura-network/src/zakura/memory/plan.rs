@@ -33,8 +33,9 @@ use crate::{
             DEFAULT_BS_BBR_MIN_CWND_BYTES, LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
         },
         bpv1::{
-            wire::ZAKURA_CAP_BPV1_SPLIT, PropagationReserve, SessionBase as Bpv1SessionBase,
-            ZakuraBpv1Config, NODE_PROFILE, ZAKURA_CAP_BPV1,
+            wire::{ZAKURA_CAP_BPV1_PARITY, ZAKURA_CAP_BPV1_SECTIONS, ZAKURA_CAP_BPV1_SPLIT},
+            PropagationReserve, SessionBase as Bpv1SessionBase, ZakuraBpv1Config, NODE_PROFILE,
+            ZAKURA_CAP_BPV1,
         },
         discovery::{discovery_serving_output_bytes, DISCOVERY_BUDGET},
         handler::{
@@ -257,7 +258,14 @@ impl SessionBases {
                 self.block_sync,
             ),
             ("tx_relay", ZAKURA_CAP_TX_RELAY, self.tx_relay),
-            ("bpv1", ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT, self.bpv1),
+            (
+                "bpv1",
+                ZAKURA_CAP_BPV1
+                    | ZAKURA_CAP_BPV1_SPLIT
+                    | ZAKURA_CAP_BPV1_PARITY
+                    | ZAKURA_CAP_BPV1_SECTIONS,
+                self.bpv1,
+            ),
             (CUSTOM_KINDS, 0, self.custom_kinds),
         ]
     }
@@ -1550,11 +1558,16 @@ mod tests {
         assert_eq!(cost.custom_kinds, 0);
         assert_eq!(cost.total(), bases.required_chain_connection_bytes());
 
-        // Both stream versions share one BPv1 session.
+        // All stream versions share one BPv1 session.
         for mask in [
             ZAKURA_CAP_BPV1,
             ZAKURA_CAP_BPV1_SPLIT,
             ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT,
+            ZAKURA_CAP_BPV1_PARITY,
+            ZAKURA_CAP_BPV1
+                | ZAKURA_CAP_BPV1_SPLIT
+                | ZAKURA_CAP_BPV1_PARITY
+                | ZAKURA_CAP_BPV1_SECTIONS,
         ] {
             let cost = bases.connection_cost(chain | mask, false);
             assert_eq!(cost.bpv1, bases.bpv1.total());
@@ -1775,7 +1788,13 @@ mod tests {
                 assert!(plan.sessions_share - reserve >= floor, "{budget}");
             }
         }
-        let large = if MAX_BLOCK_BYTES == 128_000_000 { 320 } else if MAX_BLOCK_BYTES == 64_000_000 { 160 } else { 64 };
+        let large = if MAX_BLOCK_BYTES == 128_000_000 {
+            320
+        } else if MAX_BLOCK_BYTES == 64_000_000 {
+            160
+        } else {
+            64
+        };
         let plan = MemoryPlan::size(large * GIB, &config, &Network::Mainnet).expect("fits");
         assert_eq!(
             plan.gateway_reserve(crate::zakura::MAX_PREFERRED_GATEWAYS),
@@ -2023,7 +2042,13 @@ mod tests {
         capped.zakura.block_sync.node_serve_output_bytes = Some(1);
 
         let [small, large] = if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000 | 128_000_000) {
-            if MAX_BLOCK_BYTES == 128_000_000 { [320, 384] } else if MAX_BLOCK_BYTES == 64_000_000 { [160, 192] } else { [80, 96] }
+            if MAX_BLOCK_BYTES == 128_000_000 {
+                [320, 384]
+            } else if MAX_BLOCK_BYTES == 64_000_000 {
+                [160, 192]
+            } else {
+                [80, 96]
+            }
         } else {
             [12, 16]
         };
@@ -2272,7 +2297,13 @@ mod tests {
             let plan = MemoryPlan::size(host_b(16 * GIB), &config, &Network::Mainnet)
                 .expect("the planner reports a shortfall");
             assert!(plan.shortfall.is_some());
-            if MAX_BLOCK_BYTES == 128_000_000 { [320, 384, 512] } else if MAX_BLOCK_BYTES == 64_000_000 { [160, 192, 256] } else { [80, 96, 128] }
+            if MAX_BLOCK_BYTES == 128_000_000 {
+                [320, 384, 512]
+            } else if MAX_BLOCK_BYTES == 64_000_000 {
+                [160, 192, 256]
+            } else {
+                [80, 96, 128]
+            }
         } else {
             [16, 32, 64]
         };
@@ -2351,7 +2382,7 @@ mod tests {
             )
             .unwrap();
             eprintln!("{plan}");
-            assert!(plan.shortfall.is_none() && plan.planned_full_connections>=79);
+            assert!(plan.shortfall.is_none() && plan.planned_full_connections >= 79);
         }
     }
 
@@ -2511,14 +2542,19 @@ mod tests {
         // 2. A lower connection cap fits.
         let mut modest_cfg = default_cfg.clone();
         modest_cfg.zakura.max_connections = Some(64);
-        let modest_plan =
-            MemoryPlan::size(budget, &modest_cfg, &Network::Mainnet).expect("sizes");
+        let modest_plan = MemoryPlan::size(budget, &modest_cfg, &Network::Mainnet).expect("sizes");
         assert!(modest_plan.shortfall.is_none());
 
         // 3. Raised settings past B start anyway and name themselves.
         let mut overrun_cfg = default_cfg.clone();
         overrun_cfg.zakura.max_connections = Some(2_000);
-        overrun_cfg.zakura.max_pending_handshakes = if MAX_BLOCK_BYTES == 128_000_000 { 1_000_000 } else if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000) { 500_000 } else { 50_000 };
+        overrun_cfg.zakura.max_pending_handshakes = if MAX_BLOCK_BYTES == 128_000_000 {
+            1_000_000
+        } else if matches!(MAX_BLOCK_BYTES, 32_000_000 | 64_000_000) {
+            500_000
+        } else {
+            50_000
+        };
         let overrun_plan =
             MemoryPlan::size(budget, &overrun_cfg, &Network::Mainnet).expect("sizes");
         assert_eq!(

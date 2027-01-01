@@ -90,6 +90,57 @@ async fn bpv1_streams_need_the_stream_version_3_bit() {
     shutdown.cancel();
 }
 
+/// Negotiation selects one set of streams, even when peers share several layouts.
+#[tokio::test]
+async fn parity_negotiates_the_newest_shared_layout() {
+    use super::{
+        overlap::Overlap,
+        service::Bpv1Service,
+        test_support::{propagation_pool, startup},
+        wire::{ZAKURA_CAP_BPV1_PARITY, ZAKURA_CAP_BPV1_SECTIONS, ZAKURA_CAP_BPV1_SPLIT},
+        ZakuraBpv1Config,
+    };
+
+    let shutdown = CancellationToken::new();
+    let ports = ports(
+        10,
+        ScriptedVerifier::new(VerifierVerdict::Valid),
+        SharedBodyClaims::new(),
+    );
+    let trial = Overlap {
+        split_entries: 1024,
+        parity: true,
+        ..Overlap::default()
+    };
+    let (svc, _handle) = Bpv1Service::start_with(
+        startup(Profile::TINY, regtest_nu7(), node_id(70), ports, &shutdown),
+        propagation_pool(&ZakuraBpv1Config::default(), Profile::TINY),
+        &trial,
+        None,
+    );
+    let registry = ServiceRegistry::new(vec![svc as Arc<dyn Service>]).unwrap();
+    let split = ZAKURA_CAP_BPV1 | ZAKURA_CAP_BPV1_SPLIT;
+    let all = split | ZAKURA_CAP_BPV1_SECTIONS;
+    assert_eq!(registry.supported_capabilities(), all);
+    for (mask, version) in [
+        (ZAKURA_CAP_BPV1, 3),
+        (split, 4),
+        (split | ZAKURA_CAP_BPV1_PARITY, 4),
+        (all, 6),
+        (ZAKURA_CAP_BPV1_SECTIONS, 6),
+    ] {
+        let streams = registry.persistent_streams_for_negotiated(mask);
+        assert_eq!(streams.len(), if version == 6 { 3 } else { 2 });
+        if version == 6 {
+            assert_eq!(streams[2].kind, super::wire::BPV1_METADATA_KIND);
+        }
+        assert_eq!(streams[0].kind, BPV1_CONTROL_KIND);
+        assert_eq!(streams[1].kind, BPV1_DATA_KIND);
+        assert!(streams.iter().all(|s| s.version == version));
+    }
+    shutdown.cancel();
+}
+
 /// Sessions are granted first come, first served, so a cap below the admitted
 /// connections would let idle peers hold every slot (F-979). By default BPv1
 /// sets no cap of its own, and the memory budget funds each session's base.
@@ -211,8 +262,12 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
 
     // Each stream's writer holds one encoded frame outside its output gate.
     // The node funds it before a peer picks one of the versions.
-    let held = [&super::wire::BPV1_STREAMS, &super::wire::BPV1_SPLIT_STREAMS]
-        .map(|streams| streams.iter().map(|s| u64::from(s.frame_cap)).sum::<u64>());
+    let held = [
+        &super::wire::BPV1_STREAMS,
+        &super::wire::BPV1_SPLIT_STREAMS,
+        &super::wire::BPV1_PARITY_STREAMS,
+    ]
+    .map(|streams| streams.iter().map(|s| u64::from(s.frame_cap)).sum::<u64>());
     assert_eq!(
         Some(&super::config::BPV1_SESSION_HELD_OUTPUT_BYTES),
         held.iter().max(),

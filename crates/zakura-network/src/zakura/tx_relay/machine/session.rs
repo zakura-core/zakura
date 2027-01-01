@@ -109,6 +109,7 @@ pub(crate) struct PeerMachine {
     fan_out: FanOut,
     short_ids: ShortIds,
     standing: Standing,
+    pub(crate) pause: crate::zakura::tx_relay::pause::Pause,
     pub(crate) mesh: Option<(usize, usize)>,
     pub(crate) drift: Option<(usize, u32)>,
     /// When it last read the pool.
@@ -217,6 +218,7 @@ impl PeerMachine {
             fan_out: shared.fan_out,
             short_ids: shared.short_ids.clone(),
             standing: Standing::default(),
+            pause: Default::default(),
             mesh: None,
             drift: None,
             read_at: now,
@@ -952,6 +954,10 @@ impl PeerMachine {
         if self.ended || queued == 0 || self.have_due.is_some_and(|due| now < due) {
             return Vec::new();
         }
+        if self.pause.active() {
+            metrics::counter!("zakura.p2p.tx_relay.pause_have_deferred").increment(1);
+            return Vec::new();
+        }
         self.have_due = None;
         let wait = if room.free <= MAX_SERVES {
             Some(now.saturating_add(HAVE_RETRY))
@@ -966,6 +972,10 @@ impl PeerMachine {
         if let Some(at) = wait {
             self.have_due = Some(at);
             self.timers.push(at, Timer::Have);
+            return Vec::new();
+        }
+        if !self.pause.try_commit() {
+            metrics::counter!("zakura.p2p.tx_relay.pause_have_deferred").increment(1);
             return Vec::new();
         }
         self.take_have(pool, MAX_HAVE_ENTRIES)
@@ -1937,12 +1947,14 @@ impl PeerMachine {
             Ok(granted) => {
                 wanted.granted(now, chance);
                 let cooling = shared.reactor.is_cooling(peer, now);
+                // A pause can start while the pool answers a reservation.
+                // Return that slot without starting a request timer.
                 let ready = still_claimed && pool.live() && !cooling;
                 if ready && !granted.has_room {
                     self.state.pending.defer_offer(id, pending.generation, now);
                     wanted.release(id, pending.generation, session, now, false);
                     shared.give_back(granted.reservation);
-                } else if ready {
+                } else if ready && self.pause.try_commit() {
                     self.state.send(pending, granted.reservation, now);
                     // Sending moves every unmissed deadline of the session.
                     for (id, request) in &self.state.requests {
@@ -1953,8 +1965,9 @@ impl PeerMachine {
                     self.reservations.insert(granted.reservation, id);
                     shared.effects.push(RelayEffect::Ask { session, id });
                 } else {
-                    // The peer started cooling, the pool turned off, or the
-                    // claim is gone: nothing is asked for.
+                    if ready {
+                        metrics::counter!("zakura.p2p.tx_relay.pause_grant_returned").increment(1);
+                    }
                     shared.give_back(granted.reservation);
                     shared
                         .wanted
@@ -2012,6 +2025,12 @@ impl PeerMachine {
     /// The oldest id this session may claim now, if it has a free slot.
     fn next_claim(&self, shared: &Shared, pool: &dyn PoolView) -> Option<Pending> {
         if self.ended || self.part_full || !pool.live() || shared.stopped {
+            return None;
+        }
+        if self.pause.active() {
+            if self.holds_pending() {
+                metrics::counter!("zakura.p2p.tx_relay.pause_fetch_deferred").increment(1);
+            }
             return None;
         }
         let (peer, session, state) = (self.state.peer, self.session, &self.state);

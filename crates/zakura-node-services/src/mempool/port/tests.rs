@@ -607,3 +607,30 @@ fn publish_batches_in_place_reuses_unshared_snapshot_and_cows_for_readers() {
     assert!(reader_snapshot.spends(&outpoint(1)) && !reader_snapshot.spends(&outpoint(3)));
     assert!(!latest.spends(&outpoint(1)) && latest.spends(&outpoint(3)));
 }
+
+#[test]
+fn parity_prefix_collision_and_removal_preserve_snapshot_isolation() {
+    let (a, b) = (spending(1), spending(2));
+    for width in [5, 6] {
+        let mut pool = snapshot_at(ChangeSeq(0));
+        pool.prefixes = super::PrefixIndex::new(width);
+        pool.insert(std::sync::Arc::new(a.clone()));
+        pool.insert(std::sync::Arc::new(b.clone()));
+        let hint: TxHint = a.transaction.id().into();
+        let mut other = hint;
+        other.0[width] ^= 1;
+        let old = pool.clone();
+        let id = b.transaction.id().mined_id();
+        pool.prefixes.add(other, id);
+        let ambiguous = pool.clone();
+        assert_eq!(pool.hinted_prefix(&hint, width), None);
+        assert_eq!(pool.hinted_prefix(&other, width), None);
+        assert_eq!(pool.hinted_prefix(&hint, 8), Some(&a));
+        assert_eq!(old.hinted_prefix(&other, width), Some(&a));
+        pool.prefixes.remove(other, id);
+        assert_eq!(pool.hinted_prefix(&hint, width), Some(&a));
+        assert_eq!(ambiguous.hinted_prefix(&hint, width), None);
+        pool.prefixes.remove(hint, a.transaction.id().mined_id());
+        assert_eq!(pool.hinted_prefix(&hint, width), None);
+    }
+}

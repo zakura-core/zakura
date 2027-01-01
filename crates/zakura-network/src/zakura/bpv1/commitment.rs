@@ -100,6 +100,8 @@ pub(super) enum MetaForm {
     Compact,
     /// Format 03: a manifest of the compact extension's pieces.
     Split,
+    /// Private format 04 binds the transaction layout and stripe roots.
+    Parity,
 }
 
 impl MetaForm {
@@ -120,12 +122,14 @@ impl MetaForm {
             Self::Plain => 1,
             Self::Compact => 2,
             Self::Split => 3,
+            Self::Parity => 4,
         }
     }
 
     /// The form of a recognized format byte.
     pub(super) fn from_version(version: u8) -> Self {
         match version {
+            4 => Self::Parity,
             3 => Self::Split,
             2 => Self::Compact,
             _ => Self::Plain,
@@ -363,7 +367,7 @@ pub fn check_block_commitments(
 /// Returns `C` from the coinbase's only recognized commitment output (check-4,
 /// bpv1-70).
 ///
-/// Readers ignore outputs outside formats 01 to 03. With no
+/// Only private parity nodes recognize format 04. With no
 /// commitment, or with two or more, the coinbase has no binding.
 pub fn extract_single_commitment(coinbase: &Transaction) -> Result<[u8; 32], CommitmentError> {
     versioned_commitment(coinbase).map(|(_, hash)| hash)
@@ -391,13 +395,16 @@ fn commitment_from_output(output: &Output) -> Option<(u8, [u8; 32])> {
     if !output.value.is_zero() {
         return None;
     }
-    let [version @ 1..=3, hash @ ..] = output
+    let [version @ 1..=4, hash @ ..] = output
         .lock_script
         .as_raw_bytes()
         .strip_prefix(&COMMITMENT_SCRIPT_PREFIX[..4])?
     else {
         return None;
     };
+    if *version == 4 && !super::overlap::parity_enabled() {
+        return None;
+    }
     Some((*version, hash.try_into().ok()?))
 }
 

@@ -583,6 +583,10 @@ impl ZakuraConfig {
             };
             kinds.push((BPV1_CONTROL_KIND, BPV1_CONTROL_BUDGET));
             kinds.push((BPV1_DATA_KIND, BPV1_DATA_BUDGET));
+            if super::bpv1::overlap::parity_enabled() {
+                use super::bpv1::wire::{BPV1_METADATA_KIND, METADATA_BUDGET};
+                kinds.push((BPV1_METADATA_KIND, METADATA_BUDGET));
+            }
         }
         // An unset window gets the derived control share; a set one is the
         // operator's handshake window, even if it equals the default.
@@ -6304,11 +6308,11 @@ async fn spawn_zakura_endpoint_inner(
     memory_plan.publish_metrics();
     let memory_pool = memory_plan.build_pool();
     custom_services.extend(tx_relay.map(|startup| startup.start(memory_pool.clone())));
-    let tx_holders = custom_services
+    let tx_sessions = custom_services
         .iter()
-        .find_map(|custom| custom.tx_relay_sessions.as_ref()?.holders.clone());
+        .find_map(|custom| custom.tx_relay_sessions.clone());
     let bpv1 = bpv1.map(|startup| {
-        let (service, handle) = startup.start(memory_pool.clone(), tx_holders);
+        let (service, handle) = startup.start(memory_pool.clone(), tx_sessions);
         custom_services.push(service);
         handle
     });
@@ -8283,6 +8287,9 @@ async fn read_frame_payload(
     read_timeout: Duration,
 ) -> Result<Vec<u8>, ZakuraHandlerError> {
     let read = async {
+        if let Some(bytes) = recv.try_read_batch_exact(payload_len).await? {
+            return Ok(bytes);
+        }
         let mut payload = PayloadParts::default();
         while payload.received < payload_len {
             let Some(chunk) = recv.read_chunk(payload_len - payload.received).await? else {
@@ -8623,6 +8630,7 @@ fn stream_kind_label(stream_kind: u16) -> &'static str {
         super::tx_relay::wire::TX_RELAY_STATE_KIND => "tx_relay_state",
         super::bpv1::wire::BPV1_CONTROL_KIND => "bpv1_control",
         super::bpv1::wire::BPV1_DATA_KIND => "bpv1_data",
+        super::bpv1::wire::BPV1_METADATA_KIND => "bpv1_metadata",
         _ => "unknown",
     }
 }

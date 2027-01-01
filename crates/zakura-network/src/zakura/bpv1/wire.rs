@@ -59,6 +59,19 @@ pub const ZAKURA_CAP_BPV1_SPLIT: u64 = 1 << 19;
 /// `CompactHints` on the data stream.
 pub const BPV1_SPLIT_STREAM_VERSION: u16 = 4;
 
+/// Private capability for the parity experiment. Bit 20 belongs to test services.
+pub const ZAKURA_CAP_BPV1_PARITY: u64 = 1 << 21;
+
+/// Version 5 keeps version 4's messages for blocks mined with the older profile.
+pub const BPV1_PARITY_STREAM_VERSION: u16 = 5;
+
+/// Private layout with an independent transaction metadata stream.
+pub const ZAKURA_CAP_BPV1_SECTIONS: u64 = 1 << 22;
+/// Layout version for independently authenticated sections.
+pub const BPV1_SECTIONS_VERSION: u16 = 6;
+/// QUIC stream kind for source roots and compact transaction metadata.
+pub const BPV1_METADATA_KIND: u16 = 13;
+
 /// Protocol maximum live `Want`s per connection direction; server closes only above 2×.
 pub const MAX_WANTS_INFLIGHT: u32 = 64;
 
@@ -86,24 +99,30 @@ pub mod message_type {
     pub const WANT_END: u16 = 11;
     /// `NoPush` (control, Announcement).
     pub const NO_PUSH: u16 = 12;
-    /// `HeaderAnnounce` (control, Announcement, version 4 only).
+    /// `HeaderAnnounce` (control, Announcement, versions 4 and 5).
     pub const HEADER_ANNOUNCE: u16 = 13;
-    /// `CompactHints` (data, Announcement, version 4 only).
+    /// `CompactHints` (data, Announcement, versions 4 and 5).
     pub const COMPACT_HINTS: u16 = 14;
-    /// `Interest` (control, Announcement, version 4 only).
+    /// `Interest` (control, Announcement, versions 4 and 5).
     pub const INTEREST: u16 = 15;
-    /// `WantPayload` (control, Request, version 4 only).
+    /// `WantPayload` (control, Request, versions 4 and 5).
     pub const WANT_PAYLOAD: u16 = 16;
-    /// `PartPayload` (data, Response, version 4 only).
+    /// `PartPayload` (data, Response, versions 4 and 5).
     pub const PART_PAYLOAD: u16 = 17;
-    /// `WantPayloadEnd` (data, Response, version 4 only).
+    /// `WantPayloadEnd` (data, Response, versions 4 and 5).
     pub const WANT_PAYLOAD_END: u16 = 18;
-    /// `WantSlices` (control, Request, version 4 only).
+    /// `WantSlices` (control, Request, versions 4 and 5).
     pub const WANT_SLICES: u16 = 19;
-    /// `PartSlices` (data, Response, version 4 only).
+    /// `PartSlices` (data, Response, versions 4 and 5).
     pub const PART_SLICES: u16 = 20;
-    /// `WantSlicesEnd` (data, Response, version 4 only).
+    /// `WantSlicesEnd` (data, Response, versions 4 and 5).
     pub const WANT_SLICES_END: u16 = 21;
+    /// Candidate announcements and bounded subscriptions on version 5.
+    pub const PARITY_CONTROL: u16 = 22;
+    /// Candidate metadata and verified symbol batches on version 5.
+    pub const PARITY_DATA: u16 = 23;
+    /// Source roots and transaction hints, only on the metadata stream.
+    pub const PARITY_METADATA: u16 = 24;
 }
 
 /// Exact-index 11-byte bitmap carried by `Want` (decision-14).
@@ -1348,6 +1367,47 @@ const _: () = assert!(BPV1_STREAMS[0].priority > BPV1_STREAMS[1].priority);
 pub const SPLIT_CONTROL_FRAME_CAP: u32 =
     (HEADER_ANNOUNCE_RULE.payload.max() + FRAME_HEADER_BYTES) as u32;
 
+// Version 4 uses the common prefix of each table. Each version 5 envelope
+// starts with a one-byte operation and a 32-byte candidate identifier.
+const PARITY_CONTROL_RULES: &[MessageRule] = &[
+    WANT_RULE,
+    STRIPE_DONE_RULE,
+    BLOCK_DONE_RULE,
+    NO_PUSH_RULE,
+    HEADER_ANNOUNCE_RULE,
+    INTEREST_RULE,
+    WANT_PAYLOAD_RULE,
+    WANT_SLICES_RULE,
+    MessageRule {
+        name: "parity-control",
+        message_type: message_type::PARITY_CONTROL,
+        payload: PayloadLen::between(33, 65_536),
+        role: MessageRole::Announcement {
+            cadence: DONE_CADENCE,
+        },
+    },
+];
+
+const PARITY_DATA_RULES: &[MessageRule] = &[
+    HEADER_META_RULE,
+    COMPACT_HINTS_RULE,
+    PART_RULE,
+    HAVE_RULE,
+    WANT_END_RULE,
+    PART_PAYLOAD_RULE,
+    WANT_PAYLOAD_END_RULE,
+    PART_SLICES_RULE,
+    WANT_SLICES_END_RULE,
+    MessageRule {
+        name: "parity-data",
+        message_type: message_type::PARITY_DATA,
+        payload: PayloadLen::between(33, 600_000),
+        role: MessageRole::Announcement {
+            cadence: HAVE_CADENCE,
+        },
+    },
+];
+
 /// The two streams of version 4. They keep version 3's queues and priorities,
 /// so the comparison changes only the messages.
 pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
@@ -1355,38 +1415,80 @@ pub const BPV1_SPLIT_STREAMS: [Stream; 2] = [
         version: BPV1_SPLIT_STREAM_VERSION,
         frame_cap: SPLIT_CONTROL_FRAME_CAP,
         capability: ZAKURA_CAP_BPV1_SPLIT,
-        messages: Some(&[
-            WANT_RULE,
-            STRIPE_DONE_RULE,
-            BLOCK_DONE_RULE,
-            NO_PUSH_RULE,
-            HEADER_ANNOUNCE_RULE,
-            INTEREST_RULE,
-            WANT_PAYLOAD_RULE,
-            WANT_SLICES_RULE,
-        ]),
+        messages: Some(PARITY_CONTROL_RULES.split_at(8).0),
         ..BPV1_STREAMS[0]
     },
     Stream {
         version: BPV1_SPLIT_STREAM_VERSION,
         capability: ZAKURA_CAP_BPV1_SPLIT,
-        messages: Some(&[
-            HEADER_META_RULE,
-            COMPACT_HINTS_RULE,
-            PART_RULE,
-            HAVE_RULE,
-            WANT_END_RULE,
-            PART_PAYLOAD_RULE,
-            WANT_PAYLOAD_END_RULE,
-            PART_SLICES_RULE,
-            WANT_SLICES_END_RULE,
-        ]),
+        messages: Some(PARITY_DATA_RULES.split_at(9).0),
         ..BPV1_STREAMS[1]
     },
 ];
 
+/// The parity envelopes fit the existing frame caps, queues and byte budgets.
+pub const BPV1_PARITY_STREAMS: [Stream; 2] = [
+    Stream {
+        version: BPV1_PARITY_STREAM_VERSION,
+        capability: ZAKURA_CAP_BPV1_PARITY,
+        messages: Some(PARITY_CONTROL_RULES),
+        ..BPV1_SPLIT_STREAMS[0]
+    },
+    Stream {
+        version: BPV1_PARITY_STREAM_VERSION,
+        capability: ZAKURA_CAP_BPV1_PARITY,
+        messages: Some(PARITY_DATA_RULES),
+        ..BPV1_SPLIT_STREAMS[1]
+    },
+];
+
+/// One outstanding transaction section in each direction per active candidate.
+pub const METADATA_FRAME_CAP: u32 = 600_000 + FRAME_HEADER_BYTES as u32;
+/// Fund the four-candidate queue independently of control and symbol frames.
+pub const METADATA_BUDGET: ReactorBudget = ReactorBudget {
+    receive: ReceiveBudget::unsolicited_only(4 * METADATA_FRAME_CAP as u64),
+    output: 4 * METADATA_FRAME_CAP as u64,
+}
+.assert_frame_cap(METADATA_FRAME_CAP);
+
+/// Version 6 sends authenticated parity roots before seeds. The transaction
+/// list uses its own ordered stream at the same priority as those seeds.
+pub const BPV1_SECTION_STREAMS: [Stream; 3] = [
+    Stream {
+        version: BPV1_SECTIONS_VERSION,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        ..BPV1_PARITY_STREAMS[0]
+    },
+    Stream {
+        version: BPV1_SECTIONS_VERSION,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        ..BPV1_PARITY_STREAMS[1]
+    },
+    Stream {
+        kind: BPV1_METADATA_KIND,
+        version: BPV1_SECTIONS_VERSION,
+        frame_cap: METADATA_FRAME_CAP,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        messages: Some(&[MessageRule {
+            name: "parity-metadata",
+            message_type: message_type::PARITY_METADATA,
+            payload: PayloadLen::between(33, 600_000),
+            role: MessageRole::Announcement {
+                cadence: HAVE_CADENCE,
+            },
+        }]),
+        queue_depths: Some(StreamQueueDepths {
+            inbound: 4,
+            outbound: 4,
+        }),
+        ..BPV1_PARITY_STREAMS[1]
+    },
+];
+
 const _: () = {
+    Stream::validate_layout(&BPV1_SECTION_STREAMS);
     Stream::validate_layout(&BPV1_SPLIT_STREAMS);
+    Stream::validate_layout(&BPV1_PARITY_STREAMS);
     BPV1_CONTROL_BUDGET.assert_frame_cap(SPLIT_CONTROL_FRAME_CAP);
     // A session that holds early data keeps room for one largest part, so a
     // metadata piece must fit in that room.

@@ -206,6 +206,11 @@ fn bpv1_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
     u128::try_from(limits.total_connections())
         .unwrap_or(u128::MAX)
         .saturating_mul(u128::from(
-            crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES,
+            crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES
+                + if crate::zakura::bpv1::overlap::parity_enabled() {
+                    u64::from(crate::zakura::bpv1::wire::METADATA_FRAME_CAP)
+                } else {
+                    0
+                },
         ))
 }

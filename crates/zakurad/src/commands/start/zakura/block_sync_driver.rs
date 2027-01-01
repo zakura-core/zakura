@@ -132,6 +132,12 @@ pub(crate) async fn drive_block_sync_actions<ReadState, BlockVerifier>(
                 &trace,
             );
         }
+        // A body that fails can't reach this: invalid, unavailable and timed-out
+        // applies complete as `BlockApplyTerminal::Rejected`, which keeps native
+        // ownership. `Failed` means an accepted apply was dropped without a
+        // terminal result, for example by a panic mid-apply, or the phase lock
+        // was poisoned. Shutting down here therefore can't put the node in a
+        // restart loop on an invalid body.
         if !shutting_down
             && matches!(
                 block_sync_handoff.apply_phase(),

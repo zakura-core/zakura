@@ -322,7 +322,8 @@ impl PreparedCandidateResolver {
             return Err(ResolvePreparedCandidateError::CandidateMismatch);
         }
         let partition = match source {
-            PreparedCandidateSource::ServerTemplate => &inner.server,
+            PreparedCandidateSource::ServerTemplate
+            | PreparedCandidateSource::SpeculativeTemplate => &inner.server,
             PreparedCandidateSource::ClientProposal => &inner.proposals,
         };
         let keeps_prepared_time = partition
@@ -426,7 +427,8 @@ impl CacheInner {
 
     fn partition(&mut self, source: PreparedCandidateSource) -> &mut Partition {
         match source {
-            PreparedCandidateSource::ServerTemplate => &mut self.server,
+            PreparedCandidateSource::ServerTemplate
+            | PreparedCandidateSource::SpeculativeTemplate => &mut self.server,
             PreparedCandidateSource::ClientProposal => &mut self.proposals,
         }
     }

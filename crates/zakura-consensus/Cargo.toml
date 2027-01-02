@@ -85,6 +85,9 @@ zcash_protocol.workspace = true
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 # Rebuilds post-quantum signature digests from their definitions.
 blake2b_simd = { workspace = true }

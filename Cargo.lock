@@ -3416,6 +3416,7 @@ dependencies = [
  "getset",
  "hex",
  "incrementalmerkletree",
+ "libc",
  "metrics",
  "pin-project",
  "proptest",

@@ -1368,6 +1368,7 @@ enum Preparation {
 async fn verify_server_template<BlockVerifierRouter>(
     verifier: BlockVerifierRouter,
     template: QueuedTemplate,
+    source: zakura_consensus::PreparedCandidateSource,
 ) -> Preparation
 where
     BlockVerifierRouter: BlockVerifierService,
@@ -1389,7 +1390,7 @@ where
 
     let request = zakura_consensus::Request::Prepare {
         block: block.clone().into(),
-        source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+        source,
     };
 
     match verifier.oneshot(request).await {
@@ -1436,7 +1437,12 @@ where
     }
 
     Some(tokio::spawn(
-        verify_server_template(verifier, template.clone()).in_current_span(),
+        verify_server_template(
+            verifier,
+            template.clone(),
+            zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
+        )
+        .in_current_span(),
     ))
 }
 
@@ -1473,7 +1479,7 @@ where
         _ = stale => Preparation::Stale,
         result = tokio::time::timeout(
             TEMPLATE_PREPARATION_TIMEOUT,
-            verify_server_template(verifier, QueuedTemplate::new(template, network)),
+            verify_server_template(verifier, QueuedTemplate::new(template, network), zakura_consensus::PreparedCandidateSource::ServerTemplate),
         ) => result.unwrap_or(Preparation::TimedOut),
     }
 }

@@ -6834,7 +6834,7 @@ async fn prepared_server_template_registers_its_rpc_work_id() {
                 matches!(
                     request,
                     zakura_consensus::Request::Prepare {
-                        source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                        source: zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
                         ..
                     }
                 )

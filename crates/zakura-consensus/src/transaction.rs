@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
 };
 
@@ -46,10 +46,17 @@ use crate::{
     script, BoxError,
 };
 
+use verified_inputs::VerifiedInputs;
+
 pub mod check;
+mod mempool_checked;
 #[cfg(test)]
 mod tests;
+mod verified_inputs;
 mod zip248;
+
+pub use mempool_checked::MempoolChecked;
+pub(crate) use mempool_checked::{BlockContext, CheckedTransaction};
 
 /// A timeout applied to UTXO lookup requests.
 ///
@@ -116,6 +123,9 @@ pub struct Verifier<ZS, Mempool> {
     // TODO: Use an enum so that this can either be Pending(oneshot::Receiver) or Initialized(MempoolService)
     mempool: Option<Timeout<Mempool>>,
     script_verifier: script::Verifier,
+    /// The transactions whose input checks passed in mempool verification, so block
+    /// verification does not repeat them.
+    verified_inputs: Arc<RwLock<VerifiedInputs>>,
     mempool_setup_rx: oneshot::Receiver<Mempool>,
 }
 
@@ -138,6 +148,7 @@ where
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
+            verified_inputs: Default::default(),
             mempool_setup_rx,
         }
     }
@@ -152,6 +163,15 @@ impl<ZS, Mempool> Verifier<ZS, Mempool> {
     ) -> Self {
         self.shielded_pool_freezes = shielded_pool_freezes;
         self
+    }
+
+    /// Returns a checker for block transactions whose inputs this verifier checks for the mempool.
+    pub fn mempool_checked(&self) -> MempoolChecked {
+        MempoolChecked {
+            network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
+            verified_inputs: self.verified_inputs.clone(),
+        }
     }
 }
 
@@ -211,6 +231,7 @@ impl
             state: Timeout::new(TestStateService::new(state), UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
+            verified_inputs: Default::default(),
             mempool_setup_rx: oneshot::channel().1,
         }
     }
@@ -274,7 +295,6 @@ pub enum Response {
         /// [`UnminedTxId::mined_id`], because the block's authorizing data root
         /// will be checked during contextual validation.
         tx_id: UnminedTxId,
-
         /// The full transaction fee before the block's aggregate NSM fee split.
         ///
         /// `None` for coinbase transactions.
@@ -503,6 +523,7 @@ where
     // TODO: break up each chunk into its own method
     fn call(&mut self, req: Request) -> Self::Future {
         let script_verifier = self.script_verifier;
+        let verified_inputs = self.verified_inputs.clone();
         let network = self.network.clone();
         let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
@@ -520,7 +541,7 @@ where
             Request::Block {
                 known_outpoint_hashes,
                 ..
-            } if tx.has_shielded_data() => {
+            } if tx.has_shielded_data() || tx.contains_pq_shielded_bundles() => {
                 primitives::flush::Queueing::for_transaction(known_outpoint_hashes)
             }
             Request::Block { .. } | Request::Mempool { .. } => None,
@@ -529,130 +550,13 @@ where
         async move {
             tracing::trace!(?tx_id, ?req, "got tx verify request");
 
-            // Do quick checks first
-            check::version_has_a_verifier(&tx)?;
-            check::has_inputs_and_outputs(&tx)?;
-            check::has_enough_orchard_flags(&tx)?;
-            check::has_enough_ironwood_flags(&tx)?;
-            check::orchard_cross_address_disabled(&tx)?;
-            match check::consensus_branch_id(&tx, req.height(), &network) {
-                Err(TransactionError::WrongConsensusBranchId)
-                    if req.is_mempool()
-                        && is_nu6_3_branch_id_misbehavior_grace_period(&tx, req.height(), &network) =>
-                {
-                    return Err(TransactionError::WrongConsensusBranchIdNu6_3GracePeriod);
-                }
-                Err(error) => return Err(error),
-                Ok(()) => {}
-            }
-            // This is the only check on Sapling `cv` encodings before proof
-            // verification: librustzcash keeps `cv` as bytes when it parses, so
-            // `to_librustzcash` no longer rejects an invalid one. Keep it here,
-            // ahead of every conversion and proof.
-            check::sapling_point_encodings_are_valid(&tx)?;
-
-            // A transaction whose own shielded counts exceed a per-block ZIP 218
-            // limit can never be mined, so reject it on submission. ZIP 218 does
-            // not specify this rejection. The error's mempool misbehavior score
-            // is 100.
-            crate::block::check::shielded_action_limits_are_valid(
-                std::iter::once(&tx),
+            check_structure(
+                &tx,
                 req.height(),
                 &network,
+                &shielded_pool_freezes,
+                req.is_mempool(),
             )?;
-
-            // Soft fork: temporarily require transactions to not contain Orchard actions.
-            //
-            // This soft fork was added while NU 6.1 was the active epoch on the Zcash
-            // chain, but we apply it uniformly even if NU 6.1 is not active in case it is
-            // ported to other chains with a different sequence of NUs.
-            //
-            // This will be treated as "Rules that apply generally before the next NU"
-            // when we add the NU that re-enables Orchard actions.
-            if network.is_orchard_temporarily_disabled(req.height()) && tx.orchard_shielded_data().is_some() {
-                return Err(TransactionError::Other("transaction has Orchard actions (temporarily disabled)".into()));
-            }
-
-            // Require every Orchard or Ironwood proof to have the canonical length for
-            // its number of actions.
-            // A proof that is present but not canonically sized can be padded with
-            // arbitrary trailing data without affecting its validity, allowing excess
-            // bandwidth and storage costs to be imposed while paying only fees sized to a
-            // canonical proof.
-            //
-            // Transaction parsing enforces the same rule. Repeat it here for
-            // defense-in-depth and transactions constructed in memory.
-            check::shielded_proof_size_is_canonical(&tx)?;
-
-            // Validate the coinbase input consensus rules
-            if req.is_mempool() && tx.is_coinbase() {
-                return Err(TransactionError::CoinbaseInMempool);
-            }
-
-            if tx.is_coinbase() {
-                check::coinbase_tx_no_prevout_joinsplit_spend(&tx)?;
-                check::coinbase_has_no_orchard_shielded_data(&tx, req.height(), &network)?;
-                check::coinbase_has_no_sapling_outputs(&tx, req.height(), &network)?;
-            } else if !tx.is_valid_non_coinbase() {
-                return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
-            } else {
-                check::non_coinbase_has_no_null_prevout(&tx)?;
-            }
-
-            // Validate `nExpiryHeight` consensus rules
-            if tx.is_coinbase() {
-                check::coinbase_expiry_height(&req.height(), &tx, &network)?;
-            } else {
-                check::non_coinbase_expiry_height(&req.height(), &tx)?;
-            }
-
-            // Consensus rule:
-            //
-            // > Either v_{pub}^{old} or v_{pub}^{new} MUST be zero.
-            //
-            // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
-            check::joinsplit_has_vpub_zero(&tx)?;
-
-            // [Canopy onward]: `vpub_old` MUST be zero.
-            // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
-            check::disabled_add_to_sprout_pool(&tx, req.height(), &network)?;
-            // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
-            check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
-            // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
-            check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
-            // Orchard closes at the configured recovery height, even if NU9 activates later.
-            check::no_orchard_actions_after_recovery_activation(&tx, req.height(), &network)?;
-
-            check::spend_conflicts(&tx)?;
-
-            let nu = req.upgrade(&network);
-            if tx.contains_pq_shielded_bundles() {
-                if nu != NetworkUpgrade::Nu9 {
-                    return Err(TransactionError::WrongConsensusBranchId);
-                }
-                // Refuse a payment before recovery activates here, ahead of the state lookups
-                // and the proofs.
-                if !network.recovery_active(req.height()) {
-                    return Err(TransactionError::RecoveryNotActive);
-                }
-            }
-            zip248::check_bundles_and_deltas(&tx, nu)?;
-            if network.recovery_active(req.height()) {
-                if tx.has_standard_sapling_bundle() {
-                    return Err(TransactionError::SaplingAfterRecoveryActivation);
-                }
-                if tx.has_standard_ironwood_bundle() {
-                    return Err(TransactionError::IronwoodAfterRecoveryActivation);
-                }
-            }
-
-            // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
-            //
-            // This comes after the other structural rules, so a transaction that also breaks
-            // one of them gets that rule's error and misbehaviour score, and before the state
-            // lookups, proofs and signatures, so a transaction in a frozen pool is rejected
-            // cheaply.
-            check::shielded_pools_not_frozen(&tx, req.height(), &shielded_pool_freezes)?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -690,11 +594,14 @@ where
             let (spent_utxos, spent_outputs, spent_pq_outputs, spent_mempool_outpoints) =
                 load_spent_utxos_fut.await?;
 
+            let nu = req.upgrade(&network);
             // With the quick ZIP 248 checks, this makes a v7 transaction's stated fee the
             // value it leaves, so it runs before any fee is read.
             zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
 
-            let offload_pq = has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
+            // One task polls every transaction of a block, so inline work on them runs one
+            // transaction at a time while the Rayon workers wait for script checks.
+            let offload = tx.contains_pq_shielded_bundles() || !req.is_mempool() || has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
             let spent_outputs = Arc::new(spent_outputs);
             let spent_pq_outputs = Arc::new(spent_pq_outputs);
 
@@ -707,7 +614,7 @@ where
                     let spent_outputs = spent_outputs.clone();
                     let spent_pq_outputs = spent_pq_outputs.clone();
                     let unmined_tx = unmined_tx.clone();
-                    run_transaction_work(offload_pq, move || {
+                    run_transaction_work(offload, move || {
                         prepare_mempool_prechecks(
                             &unmined_tx,
                             &spent_utxos,
@@ -720,45 +627,79 @@ where
 
                 // Reject unknown anchors and already-spent nullifiers before dispatching
                 // cryptographic work to the verifiers shared with block verification.
-                let response = state
-                    .clone()
-                    .oneshot(zs::Request::CheckBestChainTipNullifiersAndAnchors(
-                        unmined_tx,
-                    ))
-                    .await?;
-                let root = match response {
-                    zs::Response::ValidBestChainTipNullifiersAndAnchors => None,
-                    zs::Response::SaplingWithdrawalRoot(root) => Some(root),
-                    _ => unreachable!("unexpected response to CheckBestChainTipNullifiersAndAnchors"),
+                let root = if tx.has_shielded_data() || tx.contains_pq_shielded_bundles() {
+                    let response = state
+                        .clone()
+                        .oneshot(zs::Request::CheckBestChainTipNullifiersAndAnchors(
+                            unmined_tx,
+                        ))
+                        .await?;
+                    match response {
+                        zs::Response::ValidBestChainTipNullifiersAndAnchors => None,
+                        zs::Response::SaplingWithdrawalRoot(root) => Some(root),
+                        _ => unreachable!("unexpected response to CheckBestChainTipNullifiersAndAnchors"),
+                    }
+                } else {
+                    None
                 };
                 (None, Some(prechecks), PqShieldedContext::Mempool { replayed_root: root })
             } else {
                 (Some(spent_utxos), None, PqShieldedContext::Block)
             };
 
-            let cached_ffi_transaction = {
+            let is_block = !req.is_mempool();
+            let (cached_ffi_transaction, block_sigops) = {
                 let tx = tx.clone();
                 let network = network.clone();
                 let height = req.height();
-                run_transaction_work(offload_pq || tx.contains_pq_shielded_bundles(), move || {
+                let mined_txid = tx_id.mined_id();
+                run_transaction_work(offload, move || {
                     let version = tx.version();
-                    CachedFfiTransaction::new_for_network(
-                        tx,
+                    let cached = CachedFfiTransaction::new_for_network_with_txid(
+                        tx.clone(),
+                        Some(mined_txid),
                         spent_outputs,
                         spent_pq_outputs,
                         &network,
                         height,
                     )
-                    .map(Arc::new)
                     .map_err(|error| match error {
                         zakura_script::Error::Pq(_) => TransactionError::InvalidRecoveryPayment,
                         _ => TransactionError::UnsupportedByNetworkUpgrade(version, nu),
-                    })
+                    })?;
+                    // In block validation, the consensus sigop total must include P2SH
+                    // redeem-script and PQ sigops, matching zcashd's `ConnectBlock` which sums
+                    // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
+                    // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
+                    // sigops. See
+                    // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
+                    //
+                    // Computing sigops here alongside transaction preparation avoids a third
+                    // Rayon FIFO round-trip after script verification completes.
+                    let sigops =
+                        is_block.then(|| tx.sigops().saturating_add(cached.p2sh_sigops()));
+                    Ok((Arc::new(cached), sigops))
                 })
                 .await?
             };
 
             tracing::trace!(?tx_id, "got state UTXOs");
+
+            // On readmission the state lookups and maturity checks above run again.
+            // Only reuse the scripts for an identical PQ spend under the same upgrade.
+            let pq_only = !tx.pq_inputs().is_empty() && tx.inputs().is_empty() && !tx.has_shielded_data() && !tx.contains_pq_shielded_bundles();
+            let input_checks = if !tx.contains_pq_shielded_bundles() && (!req.is_mempool() || pq_only)
+                && read_verified_inputs(&verified_inputs).contains(tx_id, nu)
+            {
+                if req.is_mempool() {
+                    metrics::counter!("mempool.verified.input_checks.skipped").increment(1);
+                } else {
+                    metrics::counter!("zcash.chain.verified.block.input_checks.skipped").increment(1);
+                }
+                InputChecks::PassedInMempool
+            } else {
+                InputChecks::Run
+            };
 
             // Built inside the block flush scope, so each batch request takes a flush guard.
             let build_checks = || match tx.as_ref() {
@@ -772,6 +713,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     joinsplit_data.as_deref(),
                     tx_id,
@@ -782,6 +724,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v5 transaction has a witnessed transaction ID"),
                 ),
@@ -791,6 +734,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v6 transaction has a witnessed transaction ID"),
                 ),
@@ -800,6 +744,7 @@ where
                     &req,
                     &network,
                     script_verifier,
+                    input_checks,
                     cached_ffi_transaction.clone(),
                     wtx_id.expect("a v7 transaction has a witnessed transaction ID"),
                     context,
@@ -817,6 +762,15 @@ where
 
             tracing::trace!(?tx_id, "finished async checks");
 
+            // Every input check of this transaction ran and passed. `tx_id` is the ID of the
+            // `UnminedTx` in the request, which computes it from the transaction.
+            if req.is_mempool() && !tx.contains_pq_shielded_bundles() {
+                verified_inputs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(tx_id, nu);
+            }
+
             let rsp = match req {
                 Request::Block { .. } => {
                     let miner_fee = if tx.is_coinbase() {
@@ -828,16 +782,7 @@ where
                         )?)
                     };
 
-                    // In block validation, the consensus sigop total must include P2SH
-                    // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
-                    // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
-                    // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
-                    // sigops. See
-                    // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                    let sigops = run_transaction_work(offload_pq, move || {
-                        Ok(tx.sigops().saturating_add(cached_ffi_transaction.p2sh_sigops()))
-                    })
-                    .await?;
+                    let sigops = block_sigops.expect("block requests compute sigops during prep");
 
                     Response::Block {
                         tx_id,
@@ -1257,6 +1202,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         joinsplit_data: Option<&transaction::JoinSplitData<Groth16Proof>>,
         tx_id: UnminedTxId,
@@ -1273,6 +1219,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1284,6 +1231,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sprout_shielded_data(joinsplit_data, &sighash)?)
@@ -1382,6 +1330,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
     ) -> Result<AsyncChecks, TransactionError> {
@@ -1398,6 +1347,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1409,6 +1359,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sapling_bundle(
@@ -1473,6 +1424,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
     ) -> Result<AsyncChecks, TransactionError> {
@@ -1490,6 +1442,7 @@ where
             return Self::verify_transparent_inputs_and_outputs(
                 request,
                 script_verifier,
+                input_checks,
                 cached_ffi_transaction,
             );
         }
@@ -1501,6 +1454,7 @@ where
         Ok(Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction,
         )?
         .and(Self::verify_sapling_bundle(
@@ -1548,6 +1502,7 @@ where
         request: &Request,
         network: &Network,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
         wtx_id: transaction::WtxId,
         context: PqShieldedContext,
@@ -1582,15 +1537,18 @@ where
         let mut checks = Self::verify_transparent_inputs_and_outputs(
             request,
             script_verifier,
+            input_checks,
             cached_ffi_transaction.clone(),
         )?;
-        // Each post-quantum (PQ) input is checked on its own, as each legacy input is,
-        // unless the PQ inputs share one authorization. Then the first input's script runs
-        // once, and its verdict, which covers every input and every spent coin, is the
-        // verdict of the whole transparent bundle, so one request is the work to do.
-        let pq_requests = transaction
+        // Resolve the authorization variant even when the mempool checked the inputs.
+        // A shared authorization needs one script request for the entire bundle.
+        let scripts = transaction
             .scripted_pq_inputs()
             .ok_or_else(zip248::unknown_pq_sighash_variant)?;
+        let pq_requests = match input_checks {
+            InputChecks::Run => scripts,
+            InputChecks::PassedInMempool => 0,
+        };
         checks = checks.and(
             (0..pq_requests)
                 .map(|pq_input_index| {
@@ -1669,9 +1627,13 @@ where
     fn verify_transparent_inputs_and_outputs(
         request: &Request,
         script_verifier: script::Verifier,
+        input_checks: InputChecks,
         cached_ffi_transaction: Arc<CachedFfiTransaction<TransactionHandle>>,
     ) -> Result<AsyncChecks, TransactionError> {
         let count = Self::legacy_script_input_count(&request.transaction())?;
+        if input_checks == InputChecks::PassedInMempool {
+            return Ok(AsyncChecks::new());
+        }
         Ok((0..count)
             .map(move |input_index| {
                 script_verifier.oneshot(script::Request {
@@ -1913,6 +1875,139 @@ where
     }
 }
 
+/// Checks every rule that needs only the transaction, the height of its block and the network.
+///
+/// These rules run before any state lookup, proof or signature, so a transaction that breaks
+/// one is rejected cheaply.
+fn check_structure(
+    tx: &Transaction,
+    height: block::Height,
+    network: &Network,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
+    is_mempool: bool,
+) -> Result<(), TransactionError> {
+    check::version_has_a_verifier(tx)?;
+    check::has_inputs_and_outputs(tx)?;
+    check::has_enough_orchard_flags(tx)?;
+    check::has_enough_ironwood_flags(tx)?;
+    check::orchard_cross_address_disabled(tx)?;
+    match check::consensus_branch_id(tx, height, network) {
+        Err(TransactionError::WrongConsensusBranchId)
+            if is_mempool && is_nu6_3_branch_id_misbehavior_grace_period(tx, height, network) =>
+        {
+            return Err(TransactionError::WrongConsensusBranchIdNu6_3GracePeriod);
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
+    // This is the only check on Sapling `cv` encodings before proof
+    // verification: librustzcash keeps `cv` as bytes when it parses, so
+    // `to_librustzcash` no longer rejects an invalid one. Keep it here,
+    // ahead of every conversion and proof.
+    check::sapling_point_encodings_are_valid(tx)?;
+
+    // A transaction whose own shielded counts exceed a per-block ZIP 218
+    // limit can never be mined, so reject it on submission. ZIP 218 does
+    // not specify this rejection. The error's mempool misbehavior score
+    // is 100.
+    crate::block::check::shielded_action_limits_are_valid(std::iter::once(tx), height, network)?;
+
+    // Soft fork: temporarily require transactions to not contain Orchard actions.
+    //
+    // This soft fork was added while NU 6.1 was the active epoch on the Zcash
+    // chain, but we apply it uniformly even if NU 6.1 is not active in case it is
+    // ported to other chains with a different sequence of NUs.
+    //
+    // This will be treated as "Rules that apply generally before the next NU"
+    // when we add the NU that re-enables Orchard actions.
+    if network.is_orchard_temporarily_disabled(height) && tx.orchard_shielded_data().is_some() {
+        return Err(TransactionError::Other(
+            "transaction has Orchard actions (temporarily disabled)".into(),
+        ));
+    }
+
+    // Require every Orchard or Ironwood proof to have the canonical length for
+    // its number of actions.
+    // A proof that is present but not canonically sized can be padded with
+    // arbitrary trailing data without affecting its validity, allowing excess
+    // bandwidth and storage costs to be imposed while paying only fees sized to a
+    // canonical proof.
+    //
+    // Transaction parsing enforces the same rule. Repeat it here for
+    // defense-in-depth and transactions constructed in memory.
+    check::shielded_proof_size_is_canonical(tx)?;
+
+    // Validate the coinbase input consensus rules
+    if is_mempool && tx.is_coinbase() {
+        return Err(TransactionError::CoinbaseInMempool);
+    }
+
+    if tx.is_coinbase() {
+        check::coinbase_tx_no_prevout_joinsplit_spend(tx)?;
+        check::coinbase_has_no_orchard_shielded_data(tx, height, network)?;
+        check::coinbase_has_no_sapling_outputs(tx, height, network)?;
+    } else if !tx.is_valid_non_coinbase() {
+        return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
+    } else {
+        check::non_coinbase_has_no_null_prevout(tx)?;
+    }
+
+    // Validate `nExpiryHeight` consensus rules
+    if tx.is_coinbase() {
+        check::coinbase_expiry_height(&height, tx, network)?;
+    } else {
+        check::non_coinbase_expiry_height(&height, tx)?;
+    }
+
+    // Consensus rule:
+    //
+    // > Either v_{pub}^{old} or v_{pub}^{new} MUST be zero.
+    //
+    // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
+    check::joinsplit_has_vpub_zero(tx)?;
+
+    // [Canopy onward]: `vpub_old` MUST be zero.
+    // https://zips.z.cash/protocol/protocol.pdf#joinsplitdesc
+    check::disabled_add_to_sprout_pool(tx, height, network)?;
+    // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
+    check::disabled_add_to_orchard_pool(tx, height, network)?;
+    // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
+    check::disabled_add_to_sapling_pool(tx, height, network)?;
+
+    check::no_orchard_actions_after_recovery_activation(tx, height, network)?;
+    check::spend_conflicts(tx)?;
+
+    let nu = NetworkUpgrade::current(network, height);
+    if tx.contains_pq_shielded_bundles() {
+        if nu != NetworkUpgrade::Nu9 {
+            return Err(TransactionError::WrongConsensusBranchId);
+        }
+        // Refuse a payment before recovery activates here, ahead of the state lookups
+        // and the proofs.
+        if !network.recovery_active(height) {
+            return Err(TransactionError::RecoveryNotActive);
+        }
+    }
+    zip248::check_bundles_and_deltas(tx, nu)?;
+    if network.recovery_active(height) {
+        if tx.has_standard_sapling_bundle() {
+            return Err(TransactionError::SaplingAfterRecoveryActivation);
+        }
+        if tx.has_standard_ironwood_bundle() {
+            return Err(TransactionError::IronwoodAfterRecoveryActivation);
+        }
+    }
+
+    // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
+    //
+    // This comes after the other structural rules, so a transaction that also breaks
+    // one of them gets that rule's error and misbehaviour score, and before the state
+    // lookups, proofs and signatures, so a transaction in a frozen pool is rejected
+    // cheaply.
+    check::shielded_pools_not_frozen(tx, height, shielded_pool_freezes)?;
+    Ok(())
+}
+
 /// Returns `true` if `tx` or `spent_pq_outputs` carries post-quantum (PQ) transparent inputs,
 /// whose unlock scripts can reach up to ~2 MB and must be scanned and hashed off the Tokio
 /// runtime threads.
@@ -1930,10 +2025,8 @@ fn miner_fee_for_transaction(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    if let Some(fee) = tx.v7_fee_delta() {
-        return (-fee)
-            .constrain()
-            .map_err(|_| TransactionError::IncorrectFee);
+    if let Some(fee) = stated_miner_fee(tx) {
+        return fee;
     }
     match tx.value_balance(spent_utxos) {
         Ok(value_balance) => value_balance
@@ -1941,6 +2034,17 @@ fn miner_fee_for_transaction(
             .map_err(|_| TransactionError::IncorrectFee),
         Err(_) => Err(TransactionError::IncorrectFee),
     }
+}
+
+/// Returns the fee that a v7 transaction states, which needs no spent coin. Returns `None` for
+/// earlier versions. See [`miner_fee_for_transaction`].
+fn stated_miner_fee(tx: &Transaction) -> Option<Result<Amount<NonNegative>, TransactionError>> {
+    let fee = tx.v7_fee_delta()?;
+    Some(
+        (-fee)
+            .constrain()
+            .map_err(|_| TransactionError::IncorrectFee),
+    )
 }
 
 /// Validates standardness, signature-operation limits, and ZIP-317 fee policy for a mempool
@@ -2019,13 +2123,36 @@ fn verify_pq_shielded(
     .ok_or(TransactionError::InvalidRecoveryPayment)
 }
 
-/// Runs the requested work on Rayon when the caller asks to offload it.
-async fn run_transaction_work<T, F>(offload_pq: bool, f: F) -> Result<T, TransactionError>
+/// Whether a transaction's transparent and post-quantum (PQ) input checks have to run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputChecks {
+    /// Check every input.
+    Run,
+    /// Mempool verification checked every input of this transaction under the same network
+    /// upgrade. See [`VerifiedInputs`].
+    PassedInMempool,
+}
+
+/// Reads `verified_inputs`. A panic while it is locked cannot leave a key that no check
+/// passed for, so a poisoned lock is still correct.
+fn read_verified_inputs(
+    verified_inputs: &RwLock<VerifiedInputs>,
+) -> std::sync::RwLockReadGuard<'_, VerifiedInputs> {
+    verified_inputs
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `f` on Rayon if `offload` is set, and on the calling thread otherwise.
+///
+/// Block transactions and transactions with PQ inputs are offloaded. A mempool transaction
+/// without PQ inputs has its own task and little to hash, so it stays on the calling thread.
+async fn run_transaction_work<T, F>(offload: bool, f: F) -> Result<T, TransactionError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
 {
-    if !offload_pq {
+    if !offload {
         return f();
     }
 

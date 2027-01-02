@@ -1413,7 +1413,7 @@ pub async fn test_mining_rpcs<State, ReadState>(
             matches!(
                 request,
                 zakura_consensus::Request::Prepare {
-                    source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                    source: zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
                     ..
                 }
             )

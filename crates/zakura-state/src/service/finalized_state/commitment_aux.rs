@@ -12,12 +12,12 @@ use std::{
 };
 
 use thiserror::Error;
-use zakura_chain::{block, ironwood, orchard, sapling, sprout};
+use zakura_chain::{block, ironwood, orchard, sapling, serialization::bincode_format, sprout};
 
 #[cfg(test)]
 use zakura_chain::block::merkle::AuthDataRoot;
 
-use super::{FromDisk, IntoDisk, ZakuraDb};
+use super::{IntoDisk, ZakuraDb};
 
 /// Per-block verified commitment roots
 pub(super) use zakura_chain::parallel::commitment_aux::BlockCommitmentRoots;
@@ -189,6 +189,15 @@ pub(super) enum FinalFrontiersParseError {
         /// Number of trailing bytes.
         trailing_len: usize,
     },
+    /// A tree blob was framed properly, but its bytes failed to deserialize.
+    InvalidTree {
+        /// The tree whose blob failed to deserialize.
+        tree: &'static str,
+        /// Byte offset where the blob starts.
+        offset: usize,
+        /// Underlying deserialization error message.
+        error: String,
+    },
 }
 
 impl fmt::Display for FinalFrontiersParseError {
@@ -226,6 +235,11 @@ impl fmt::Display for FinalFrontiersParseError {
                 f,
                 "unexpected trailing final frontier bytes at byte {offset}: {trailing_len} bytes"
             ),
+            FinalFrontiersParseError::InvalidTree {
+                tree,
+                offset,
+                error,
+            } => write!(f, "invalid {tree} frontier tree at byte {offset}: {error}"),
         }
     }
 }
@@ -268,14 +282,15 @@ impl FinalFrontiers {
                 })?;
         let height = block::Height(u32::from_le_bytes(height_bytes));
 
-        // Read a `u32`-length-prefixed blob starting at `cursor`, returning the blob and
-        // the cursor position just past it. A plain fn (not a closure) so the cursor
-        // threads through by value, and callers can freely inspect it between calls.
-        fn read_blob(
-            bytes: &[u8],
+        // Read a `u32`-length-prefixed blob starting at `cursor`, returning the blob slice,
+        // its starting byte offset, and the cursor position just past it. A plain fn (not a
+        // closure) so the cursor threads through by value, and callers can freely inspect it
+        // between calls.
+        fn read_blob<'a>(
+            bytes: &'a [u8],
             cursor: usize,
             tree: &'static str,
-        ) -> Result<(Vec<u8>, usize), FinalFrontiersParseError> {
+        ) -> Result<(&'a [u8], usize, usize), FinalFrontiersParseError> {
             let len_end =
                 cursor
                     .checked_add(4)
@@ -321,13 +336,29 @@ impl FinalFrontiers {
                         expected_len: len,
                         remaining: bytes.len().saturating_sub(cursor),
                     })?;
-            Ok((blob.to_vec(), blob_end))
+            Ok((blob, cursor, blob_end))
+        }
+
+        // Decode a note commitment tree blob directly via bincode rather than `FromDisk`,
+        // because `FromDisk` panics on malformed bytes while this boundary returns `Result`.
+        fn decode_tree<T: serde::de::DeserializeOwned>(
+            blob: &[u8],
+            offset: usize,
+            tree: &'static str,
+        ) -> Result<T, FinalFrontiersParseError> {
+            bincode_format::deserialize(blob).map_err(|error| {
+                FinalFrontiersParseError::InvalidTree {
+                    tree,
+                    offset,
+                    error: error.to_string(),
+                }
+            })
         }
 
         // Read three `u32`-length-prefixed blobs starting after the height.
-        let (sapling, cursor) = read_blob(bytes, 4, "sapling")?;
-        let (orchard, cursor) = read_blob(bytes, cursor, "orchard")?;
-        let (sprout, cursor) = read_blob(bytes, cursor, "sprout")?;
+        let (sapling, sapling_offset, cursor) = read_blob(bytes, 4, "sapling")?;
+        let (orchard, orchard_offset, cursor) = read_blob(bytes, cursor, "orchard")?;
+        let (sprout, sprout_offset, cursor) = read_blob(bytes, cursor, "sprout")?;
 
         // The Ironwood blob was added after the original 3-blob format shipped (and after
         // the embedded `vct/mainnet-frontier.bin` was generated). Older bytes end right
@@ -337,8 +368,8 @@ impl FinalFrontiers {
         let (ironwood, cursor) = if cursor == bytes.len() {
             (None, cursor)
         } else {
-            let (blob, cursor) = read_blob(bytes, cursor, "ironwood")?;
-            (Some(blob), cursor)
+            let (blob, offset, cursor) = read_blob(bytes, cursor, "ironwood")?;
+            (Some((blob, offset)), cursor)
         };
 
         if cursor != bytes.len() {
@@ -350,19 +381,11 @@ impl FinalFrontiers {
 
         Ok(FinalFrontiers {
             height,
-            sapling: Arc::new(<sapling::tree::NoteCommitmentTree as FromDisk>::from_bytes(
-                sapling,
-            )),
-            orchard: Arc::new(<orchard::tree::NoteCommitmentTree as FromDisk>::from_bytes(
-                orchard,
-            )),
-            sprout: Arc::new(<sprout::tree::NoteCommitmentTree as FromDisk>::from_bytes(
-                sprout,
-            )),
+            sapling: Arc::new(decode_tree(sapling, sapling_offset, "sapling")?),
+            orchard: Arc::new(decode_tree(orchard, orchard_offset, "orchard")?),
+            sprout: Arc::new(decode_tree(sprout, sprout_offset, "sprout")?),
             ironwood: Arc::new(match ironwood {
-                Some(ironwood) => {
-                    <ironwood::tree::NoteCommitmentTree as FromDisk>::from_bytes(ironwood)
-                }
+                Some((blob, offset)) => decode_tree(blob, offset, "ironwood")?,
                 None => ironwood::tree::NoteCommitmentTree::default(),
             }),
         })
@@ -1433,5 +1456,131 @@ mod tests {
                 trailing_len: 1,
             }
         );
+    }
+
+    /// Build a length-prefixed `FinalFrontiers` payload from raw tree blobs and return
+    /// both the encoded bytes and the starting byte offset of each blob.
+    fn encode_final_frontiers_blobs(
+        height: block::Height,
+        blobs: &[&[u8]],
+    ) -> (Vec<u8>, Vec<usize>) {
+        let mut out = height.0.to_le_bytes().to_vec();
+        let mut offsets = Vec::with_capacity(blobs.len());
+        for blob in blobs {
+            let len = u32::try_from(blob.len()).expect("test blob fits in u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            offsets.push(out.len());
+            out.extend_from_slice(blob);
+        }
+        (out, offsets)
+    }
+
+    #[test]
+    fn final_frontiers_bytes_reject_malformed_tree_blobs() {
+        let valid_sapling = IntoDisk::as_bytes(&sapling::tree::NoteCommitmentTree::default());
+        let valid_orchard = IntoDisk::as_bytes(&orchard::tree::NoteCommitmentTree::default());
+        let valid_sprout = IntoDisk::as_bytes(&sprout::tree::NoteCommitmentTree::default());
+        let valid_ironwood = IntoDisk::as_bytes(&ironwood::tree::NoteCommitmentTree::default());
+
+        let valid_blobs: [(&str, Vec<u8>); 4] = [
+            ("sapling", valid_sapling),
+            ("orchard", valid_orchard),
+            ("sprout", valid_sprout),
+            ("ironwood", valid_ironwood),
+        ];
+
+        // Malformed bytes (garbage, empty, and valid-blob-with-trailing-byte) for each tree
+        // must return an error naming the tree and blob offset rather than panicking.
+        for (corrupt_idx, (tree_name, valid_blob)) in valid_blobs.iter().enumerate() {
+            let mut with_trailing = valid_blob.clone();
+            with_trailing.push(0);
+
+            for bad_blob in [
+                &[0xffu8, 0xff, 0xff, 0xff][..],
+                &[][..],
+                with_trailing.as_slice(),
+            ] {
+                let blobs: Vec<&[u8]> = valid_blobs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, blob))| {
+                        if idx == corrupt_idx {
+                            bad_blob
+                        } else {
+                            blob.as_slice()
+                        }
+                    })
+                    .collect();
+
+                let (payload, offsets) =
+                    encode_final_frontiers_blobs(block::Height(1_687_200), &blobs);
+                let err = FinalFrontiers::from_bytes(&payload).expect_err(
+                    "properly framed malformed tree blob must return Err instead of panicking",
+                );
+                match &err {
+                    FinalFrontiersParseError::InvalidTree {
+                        tree,
+                        offset,
+                        error,
+                    } => {
+                        assert_eq!(tree, tree_name);
+                        assert_eq!(*offset, offsets[corrupt_idx]);
+                        assert!(
+                            !error.is_empty(),
+                            "underlying decode error should be non-empty"
+                        );
+                    }
+                    other => panic!("expected InvalidTree for {tree_name}, got {other:?}"),
+                }
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(tree_name) && msg.contains(&offsets[corrupt_idx].to_string()),
+                    "error message should name tree {tree_name} and offset {}: got {msg}",
+                    offsets[corrupt_idx]
+                );
+
+                // Public validation API must also return InvalidBytes rather than panicking.
+                let validation_err = super::super::vct::validate_final_frontiers_bytes(
+                    &payload,
+                    block::Height(1_687_200),
+                )
+                .expect_err("validate_final_frontiers_bytes must reject malformed tree blob");
+                match validation_err {
+                    super::super::vct::FinalFrontiersValidationError::InvalidBytes { error } => {
+                        assert!(
+                            error.contains(tree_name)
+                                && error.contains(&offsets[corrupt_idx].to_string()),
+                            "validation error should name tree {tree_name} and offset {}: got {error}",
+                            offsets[corrupt_idx]
+                        );
+                    }
+                    other => panic!("expected InvalidBytes, got {other:?}"),
+                }
+            }
+        }
+
+        // Pre-Ironwood 3-blob format with a malformed sprout blob must also return Err.
+        let (three_blob_bad, three_offsets) = encode_final_frontiers_blobs(
+            block::Height(1_687_200),
+            &[
+                valid_blobs[0].1.as_slice(),
+                valid_blobs[1].1.as_slice(),
+                &[0xde, 0xad, 0xbe, 0xef],
+            ],
+        );
+        let err = FinalFrontiers::from_bytes(&three_blob_bad)
+            .expect_err("pre-Ironwood malformed sprout blob must return Err");
+        match &err {
+            FinalFrontiersParseError::InvalidTree {
+                tree,
+                offset,
+                error,
+            } => {
+                assert_eq!(*tree, "sprout");
+                assert_eq!(*offset, three_offsets[2]);
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected InvalidTree for sprout, got {other:?}"),
+        }
     }
 }

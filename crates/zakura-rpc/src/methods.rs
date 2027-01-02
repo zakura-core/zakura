@@ -855,6 +855,7 @@ pub trait RpcServer {
     /// Zebra verifies blocks in parallel, and keeps recent chains in parallel,
     /// so moving between chains and forking chains is very cheap.
     #[method(name = "getblocktemplate")]
+    #[encode_on_blocking_thread_if(GetBlockTemplateResponse::has_transactions)]
     async fn get_block_template(
         &self,
         parameters: Option<GetBlockTemplateParameters>,
@@ -2736,7 +2737,7 @@ where
 
         // Reference for the legacy error code:
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
-        let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
+        let raw_transaction_bytes = hex_data::decode(raw_transaction_hex.as_bytes())
             .map_error(server::error::LegacyCode::Deserialization)?;
         let mut raw_transaction_reader = raw_transaction_bytes.as_slice();
         let raw_transaction = Transaction::zcash_deserialize_bounded(&mut raw_transaction_reader)

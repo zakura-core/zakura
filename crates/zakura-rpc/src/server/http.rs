@@ -37,7 +37,16 @@ pub type HttpResponse<B = HttpBody> = hyper::Response<B>;
 ///
 /// [`HttpRequestMiddleware`](super::http_request_compatibility::HttpRequestMiddleware) applies a
 /// smaller limit first.
-pub(super) const MAX_REQUEST_BODY_SIZE: u32 = 10 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BODY_SIZE: u32 = {
+    const FLOOR: u32 = 10 * 1024 * 1024;
+    // Two hex characters per byte of the largest private block fit in u32.
+    let required = (zakura_chain::block::MAX_BLOCK_BYTES as u32) * 2 + 1024 * 1024;
+    if required > FLOOR {
+        required
+    } else {
+        FLOOR
+    }
+};
 
 /// The maximum number of requests a server handles at the same time.
 const MAX_CONCURRENT_REQUESTS: usize = 100;
@@ -178,7 +187,7 @@ pub(super) async fn answer_body<S: RpcServiceT>(
 
     response_with_body(
         StatusCode::OK,
-        response_from_json_rpc_2(version, response.into_json()),
+        response_from_json_rpc_2(version, response.into_bytes()),
         JSON,
     )
 }
@@ -284,11 +293,7 @@ fn strip_leading_whitespace(body: &[u8]) -> Option<(&[u8], bool)> {
 
 /// Returns a response with `status` and a JSON-RPC `response` body.
 fn json_response(status: StatusCode, response: MethodResponse) -> HttpResponse {
-    response_with_body(
-        status,
-        String::from(Box::<str>::from(response.into_json())),
-        JSON,
-    )
+    response_with_body(status, response.into_bytes(), JSON)
 }
 
 /// Returns a response with `status` and a plain text `body`.

@@ -325,6 +325,24 @@ impl SpeculationBreaker {
     }
 }
 
+/// The most JSON bytes a [`TransactionTemplate`] takes beside its hex data: its field names, two
+/// hashes and four small values.
+const TRANSACTION_JSON_OVERHEAD: usize = 260;
+
+/// Serializes a template's transactions, after reserving room for them in the response. Their hex
+/// takes twice the size of the block.
+fn serialize_transactions<S: serde::Serializer>(
+    transactions: &[TransactionTemplate<amount::NonNegative>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let json_size = transactions
+        .iter()
+        .map(|tx| 2 * tx.data.as_ref().len() + TRANSACTION_JSON_OVERHEAD)
+        .sum();
+    crate::server::jsonrpc::hint_response_capacity(json_size);
+    serde::Serialize::serialize(transactions, serializer)
+}
+
 /// An alias to indicate that a usize value represents the depth of in-block dependencies of a
 /// transaction.
 ///
@@ -390,6 +408,7 @@ pub struct BlockTemplateResponse {
     pub(crate) default_roots: DefaultRoots,
 
     /// The non-coinbase transactions selected for this block template.
+    #[serde(serialize_with = "serialize_transactions")]
     #[getset(get = "pub")]
     pub(crate) transactions: Vec<TransactionTemplate<amount::NonNegative>>,
 
@@ -785,6 +804,12 @@ impl GetBlockTemplateResponse {
             Self::TemplateMode(template) => Some(*template),
             Self::ProposalMode(_) => None,
         }
+    }
+
+    /// Whether this is a template with transactions besides the coinbase, so that it can be many
+    /// megabytes long.
+    pub(crate) fn has_transactions(&self) -> bool {
+        matches!(self, Self::TemplateMode(template) if !template.transactions.is_empty())
     }
 }
 

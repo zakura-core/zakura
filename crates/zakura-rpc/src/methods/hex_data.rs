@@ -7,16 +7,16 @@
 //! identical to the `hex` crate's.
 //!
 //! Use it with `#[serde(with = "...::hex_data")]` only for types whose hex form
-//! is their raw bytes in order. Hashes display reversed bytes through their
-//! `hex::ToHex` implementations, so they keep `#[serde(with = "hex")]`.
+//! is their raw bytes in order. Hashes display reversed bytes. The hashes of a
+//! template's transactions use [`display_hash`], and others keep
+//! `#[serde(with = "hex")]`.
 
 use std::fmt;
 
 use hex::FromHexError;
-use serde::{de, ser, Deserializer, Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde::{de, Deserializer, Serializer};
 
-use crate::server::jsonrpc::is_writing_result;
+use crate::server::jsonrpc::{is_writing_result, write_hex_str};
 
 #[cfg(test)]
 mod tests;
@@ -62,21 +62,16 @@ where
     S: Serializer,
     T: AsRef<[u8]>,
 {
+    let bytes = bytes.as_ref();
     if !is_writing_result() {
         return serializer.serialize_str(&encode(bytes));
     }
 
-    let bytes = bytes.as_ref();
-    let mut json = vec![b'"'; bytes.len() * 2 + 2];
-    let hex = json
-        .get_mut(1..=bytes.len() * 2)
-        .expect("the buffer holds the hex between two quotes");
-    const_hex::encode_to_slice(bytes, hex).map_err(ser::Error::custom)?;
+    if bytes.is_empty() {
+        return serializer.serialize_str("");
+    }
 
-    let json = std::str::from_utf8(&json).map_err(ser::Error::custom)?;
-    serde_json::from_str::<&RawValue>(json)
-        .map_err(ser::Error::custom)?
-        .serialize(serializer)
+    write_hex_str(bytes, serializer)
 }
 
 /// Deserializes a hex string into bytes, like `hex::deserialize`.
@@ -100,4 +95,33 @@ where
     }
 
     deserializer.deserialize_str(HexVisitor).map(T::from)
+}
+
+/// Hex encoding for a 32-byte hash in display order, like `#[serde(with = "hex")]`.
+///
+/// A block template holds two hashes for each transaction, so they are encoded on the stack.
+pub(crate) mod display_hash {
+    use hex::FromHex;
+    use serde::{Deserializer, Serializer};
+    use zakura_chain::serialization::BytesInDisplayOrder;
+
+    /// Serializes `hash` as `hex::serialize` does.
+    pub(crate) fn serialize<S, T>(hash: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: BytesInDisplayOrder<true>,
+    {
+        let mut hex = const_hex::Buffer::<32>::new();
+        serializer.serialize_str(hex.format(&hash.bytes_in_display_order()))
+    }
+
+    /// Deserializes a hash as `hex::deserialize` does.
+    pub(crate) fn deserialize<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: FromHex,
+        T::Error: std::fmt::Display,
+    {
+        hex::serde::deserialize(deserializer)
+    }
 }

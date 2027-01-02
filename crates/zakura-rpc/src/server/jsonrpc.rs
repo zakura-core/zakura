@@ -3,11 +3,16 @@
 //! Requests are parsed and responses are encoded exactly like `jsonrpsee` 0.26, which Zakura used
 //! before, so clients see the same bytes. `server/tests/wire.rs` checks this.
 
-use std::{borrow::Cow, cell::Cell, fmt, io, marker::PhantomData};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    fmt, io,
+    marker::PhantomData,
+};
 
 use serde::{
     de::{self, DeserializeOwned, Deserializer, Unexpected, Visitor},
-    ser::{SerializeStruct, Serializer},
+    ser::{self, SerializeStruct, Serializer},
     Deserialize, Serialize,
 };
 use serde_json::value::RawValue;
@@ -18,16 +23,69 @@ pub type RpcResult<T> = Result<T, ErrorObject>;
 thread_local! {
     /// Whether this thread is serializing a method's result into its response.
     static IS_WRITING_RESULT: Cell<bool> = const { Cell::new(false) };
+    /// The bytes [`hint_response_capacity`] expects, until the response's writer reserves them.
+    static RESPONSE_CAPACITY_HINT: Cell<usize> = const { Cell::new(0) };
+    /// Scratch buffer holding SIMD-encoded ASCII hex bytes for [`CompactHexFormatter`]
+    /// to flush directly into [`BoundedWriter`] without JSON string-escape scanning.
+    static HEX_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether the value being serialized on this thread is a method's result, going into its
 /// response.
-///
-/// Responses are written by `serde_json`'s own serializer, which copies a [`RawValue`] to the
-/// output as it is. Other serializers treat a `RawValue` as an ordinary struct, so a `Serialize`
-/// implementation can only hand over finished JSON while this returns true.
 pub(crate) fn is_writing_result() -> bool {
     IS_WRITING_RESULT.get()
+}
+
+/// Tells the response being written on this thread to reserve room for `additional_bytes` more,
+/// so that a large result does not copy itself each time the response outgrows its buffer.
+///
+/// Does nothing unless [`is_writing_result()`] is true.
+pub(crate) fn hint_response_capacity(additional_bytes: usize) {
+    if is_writing_result() {
+        RESPONSE_CAPACITY_HINT.set(additional_bytes);
+    }
+}
+
+/// Encodes `bytes` as lowercase hex and streams them directly through [`CompactHexFormatter`]
+/// without intermediate UTF-8 validation or JSON escape scanning.
+///
+/// Caller must ensure [`is_writing_result()`] is true.
+pub(crate) fn write_hex_str<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            HEX_SCRATCH.with(|scratch| scratch.borrow_mut().clear());
+        }
+    }
+
+    HEX_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.resize(bytes.len() * 2, 0);
+        const_hex::encode_to_slice(bytes, &mut scratch).map_err(ser::Error::custom)
+    })?;
+    let _clear = ClearOnDrop;
+    serializer.serialize_str("")
+}
+
+/// A compact JSON formatter that splices pre-encoded ASCII hex bytes from [`HEX_SCRATCH`]
+/// straight into the output writer on [`Formatter::end_string`].
+struct CompactHexFormatter;
+
+impl serde_json::ser::Formatter for CompactHexFormatter {
+    #[inline]
+    fn end_string<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        HEX_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            if !scratch.is_empty() {
+                writer.write_all(&scratch)?;
+                scratch.clear();
+            }
+            writer.write_all(b"\"")
+        })
+    }
 }
 
 /// Marks this thread as serializing a method's result, until this guard is dropped.
@@ -46,6 +104,16 @@ impl WritingResult {
 impl Drop for WritingResult {
     fn drop(&mut self) {
         IS_WRITING_RESULT.set(self.was_writing_result);
+        if !self.was_writing_result {
+            RESPONSE_CAPACITY_HINT.set(0);
+            HEX_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                scratch.clear();
+                if scratch.capacity() > 64 * 1024 {
+                    *scratch = Vec::new();
+                }
+            });
+        }
     }
 }
 
@@ -218,6 +286,17 @@ pub enum Id<'a> {
     /// A string.
     #[serde(borrow)]
     Str(Cow<'a, str>),
+}
+
+impl Id<'_> {
+    /// Returns this ID without borrowing from the request.
+    fn into_owned(self) -> Id<'static> {
+        match self {
+            Id::Null => Id::Null,
+            Id::Number(number) => Id::Number(number),
+            Id::Str(string) => Id::Str(Cow::Owned(string.into_owned())),
+        }
+    }
 }
 
 /// A method call.
@@ -606,10 +685,10 @@ pub fn log_invalid_params_object() {
     tracing::debug!("Failed to parse JSON-RPC params as object: invalid params");
 }
 
-/// A response to a method call, notification, or batch, encoded as JSON.
+/// A response to a method call, notification, or batch, encoded as UTF-8 JSON bytes.
 #[derive(Debug)]
 pub struct MethodResponse {
-    json: Box<RawValue>,
+    json: Vec<u8>,
     error_code: Option<i32>,
     is_notification: bool,
 }
@@ -640,7 +719,8 @@ impl MethodResponse {
         match result {
             Ok(result) => Self::encode_bounded(id, None, max_response_size, &mut |writer| {
                 let _writing_result = WritingResult::start();
-                serde_json::to_writer(writer, result)
+                let mut ser = serde_json::Serializer::with_formatter(writer, CompactHexFormatter);
+                result.serialize(&mut ser)
             }),
             Err(error) => {
                 Self::encode_bounded(id, Some(error.code), max_response_size, &mut |writer| {
@@ -655,6 +735,26 @@ impl MethodResponse {
                 })
             }
         }
+    }
+
+    /// Returns what [`Self::response`] returns, and encodes and drops `result` on a blocking
+    /// thread.
+    ///
+    /// A result of many megabytes keeps its thread busy for a long time. If that thread is an
+    /// async worker that was polling the I/O driver, no socket on the runtime makes progress
+    /// meanwhile, even if other workers are idle.
+    pub(crate) async fn response_on_blocking_thread<T: Serialize + Send + 'static>(
+        id: Id<'_>,
+        result: RpcResult<T>,
+        max_response_size: usize,
+    ) -> Self {
+        let encoded_id = id.clone().into_owned();
+        tokio::task::spawn_blocking(move || Self::response(encoded_id, &result, max_response_size))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(?error, "could not encode an RPC response");
+                Self::error(id, ErrorCode::InternalError.into())
+            })
     }
 
     /// Returns a response with `id` whose `result` member, or whose `error` member if
@@ -684,7 +784,7 @@ impl MethodResponse {
 
         match written {
             Ok(()) => Self {
-                json: writer.into_json(),
+                json: writer.into_bytes(),
                 error_code,
                 is_notification: false,
             },
@@ -742,7 +842,7 @@ impl MethodResponse {
 
     fn encode_error(id: &Id, error: WireError) -> Self {
         let code = error.code;
-        let json = serde_json::value::to_raw_value(&ErrorResponse { id, error })
+        let json = serde_json::to_vec(&ErrorResponse { id, error })
             .expect("error responses only contain strings and integers");
 
         Self {
@@ -755,7 +855,7 @@ impl MethodResponse {
     /// Returns the response to a notification, which is `null`.
     pub fn notification() -> Self {
         Self {
-            json: RawValue::NULL.to_owned(),
+            json: b"null".to_vec(),
             error_code: None,
             is_notification: true,
         }
@@ -776,28 +876,38 @@ impl MethodResponse {
         self.is_notification
     }
 
-    /// The response JSON.
-    pub fn as_json(&self) -> &RawValue {
+    /// The response JSON bytes.
+    pub fn as_bytes(&self) -> &[u8] {
         &self.json
     }
 
-    /// Returns the response JSON.
-    pub fn into_json(self) -> Box<RawValue> {
+    /// Returns the response JSON bytes without rescanning for UTF-8.
+    pub fn into_bytes(self) -> Vec<u8> {
         self.json
+    }
+
+    /// The response JSON string.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.json).expect("serde_json writes UTF-8")
+    }
+
+    /// Returns the response JSON string.
+    pub fn into_string(self) -> String {
+        String::from_utf8(self.json).expect("serde_json writes UTF-8")
     }
 }
 
 /// Builds the response to a batch request, as long as it is shorter than a limit.
 pub(crate) struct BatchResponseBuilder {
-    json: String,
+    json: Vec<u8>,
     max_response_size: usize,
 }
 
 impl BatchResponseBuilder {
     /// Returns an empty batch response that can be up to `max_response_size` bytes long.
     pub(crate) fn new(max_response_size: usize) -> Self {
-        let mut json = String::with_capacity(2048);
-        json.push('[');
+        let mut json = Vec::with_capacity(2048);
+        json.push(b'[');
 
         Self {
             json,
@@ -807,7 +917,7 @@ impl BatchResponseBuilder {
 
     /// Appends `response`, or returns an error response if the batch response gets too long.
     pub(crate) fn append(&mut self, response: MethodResponse) -> Result<(), MethodResponse> {
-        let json = response.json.get();
+        let json = response.as_bytes();
         if self.json.len() + json.len() + 1 > self.max_response_size {
             return Err(MethodResponse::server_error(
                 Id::Null,
@@ -817,8 +927,8 @@ impl BatchResponseBuilder {
             ));
         }
 
-        self.json.push_str(json);
-        self.json.push(',');
+        self.json.extend_from_slice(json);
+        self.json.push(b',');
         Ok(())
     }
 
@@ -834,10 +944,10 @@ impl BatchResponseBuilder {
         }
 
         self.json.pop();
-        self.json.push(']');
+        self.json.push(b']');
 
         MethodResponse {
-            json: RawValue::from_string(self.json).expect("a list of JSON responses is valid JSON"),
+            json: self.json,
             error_code: None,
             is_notification: false,
         }
@@ -854,13 +964,12 @@ impl BoundedWriter {
     fn new(max_len: usize) -> Self {
         Self {
             max_len,
-            buf: Vec::with_capacity(128),
+            buf: Vec::with_capacity(4096.min(max_len)),
         }
     }
 
-    fn into_json(self) -> Box<RawValue> {
-        let json = String::from_utf8(self.buf).expect("serde_json writes UTF-8");
-        RawValue::from_string(json).expect("serde_json writes valid JSON")
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
     }
 }
 
@@ -871,6 +980,12 @@ fn write_bytes(mut writer: &mut BoundedWriter, bytes: &[u8]) -> serde_json::Resu
 
 impl io::Write for &mut BoundedWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let expected = RESPONSE_CAPACITY_HINT.take();
+        if expected > 0 {
+            let allowed = self.max_len.saturating_sub(self.buf.len());
+            self.buf.reserve_exact(expected.min(allowed));
+        }
+
         if self.buf.len() + buf.len() > self.max_len {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -897,6 +1012,10 @@ impl io::Write for &mut BoundedWriter {
 ///   parameters can be left out.
 ///
 /// Methods without parameters ignore any parameters they are given.
+///
+/// `#[encode_on_blocking_thread_if(is_large)]` after a method's name marks a method that can have
+/// a large result. If `is_large(&result)`, [`MethodResponse::response_on_blocking_thread`] encodes
+/// the response. A small result is encoded sooner where it is.
 macro_rules! rpc_trait {
     (
         $(#[doc = $trait_doc:literal])*
@@ -904,6 +1023,7 @@ macro_rules! rpc_trait {
             $(
                 $(#[doc = $doc:literal])*
                 #[method(name = $name:literal)]
+                $(#[encode_on_blocking_thread_if($is_large:path)])?
                 $(#[doc = $doc_after:literal])*
                 $(async $(@$async:tt)?)? fn $method:ident(&self $(, $arg:ident: $ty:ty)* $(,)?)
                     -> $ret:ty;
@@ -953,10 +1073,9 @@ macro_rules! rpc_trait {
                                 Err(error) => Err(error),
                             };
 
-                            $crate::server::jsonrpc::MethodResponse::response(
-                                id,
-                                &result,
-                                max_response_size,
+                            $crate::server::jsonrpc::rpc_trait!(
+                                @encode $($is_large)?;
+                                id, result, max_response_size
                             )
                         })),
                     )*
@@ -1017,6 +1136,22 @@ macro_rules! rpc_trait {
 
     (@call $call:expr, async) => { $call.await };
     (@call $call:expr) => { $call };
+
+    (@encode; $id:ident, $result:ident, $max_response_size:ident) => {
+        $crate::server::jsonrpc::MethodResponse::response($id, &$result, $max_response_size)
+    };
+    (@encode $is_large:path; $id:ident, $result:ident, $max_response_size:ident) => {
+        if $result.as_ref().is_ok_and($is_large) {
+            $crate::server::jsonrpc::MethodResponse::response_on_blocking_thread(
+                $id,
+                $result,
+                $max_response_size,
+            )
+            .await
+        } else {
+            $crate::server::jsonrpc::MethodResponse::response($id, &$result, $max_response_size)
+        }
+    };
 
     (@decode $params:ident;) => {
         $crate::server::jsonrpc::RpcResult::Ok(())

@@ -11,9 +11,9 @@ use zakura_chain::{
     transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
-use zakura_node_services::mempool::{port::RemovalReason, TransactionDependencies};
+use zakura_node_services::mempool::{port::RemovalReason, EvictionCost, TransactionDependencies};
 
-use super::{eviction_cost::EvictionCost, SameEffectsTipRejectionError};
+use super::SameEffectsTipRejectionError;
 
 /// The most transactions in a connected group of unconfirmed dependencies.
 ///
@@ -341,6 +341,11 @@ impl VerifiedSet {
         self.refresh_eviction_candidates(&ancestors);
 
         Ok(())
+    }
+
+    /// Returns the lowest eviction cost currently in the verified set, if any.
+    pub(super) fn cheapest_eviction_score(&self) -> Option<EvictionCost> {
+        self.eviction_order.first().map(|(score, _, _)| *score)
     }
 
     /// Selects the packages to evict so that `incoming` fits under `tx_cost_limit`.

@@ -107,7 +107,11 @@ impl ConsensusVerifier {
             read_state
                 .oneshot(zs::ReadRequest::Transaction(tx.id().mined_id()))
                 .boxed();
-        match lookup.await {
+        let started = std::time::Instant::now();
+        let result = lookup.await;
+        metrics::histogram!("mempool.wave.mined_lookup.seconds")
+            .record(started.elapsed().as_secs_f64());
+        match result {
             Ok(zs::ReadResponse::Transaction(None)) => {}
             Ok(zs::ReadResponse::Transaction(Some(_))) => {
                 return Outcome::AlreadyMined(Arc::new(TransactionDownloadVerifyError::InState))
@@ -133,7 +137,10 @@ impl ConsensusVerifier {
                     height: next_height,
                 })
                 .boxed();
+        let started = std::time::Instant::now();
         let result = verification.await;
+        metrics::histogram!("mempool.wave.verification.seconds")
+            .record(started.elapsed().as_secs_f64());
 
         let error = match result {
             Ok(tx::Response::Mempool {

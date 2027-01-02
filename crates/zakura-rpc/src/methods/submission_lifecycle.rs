@@ -76,7 +76,6 @@ pub(super) enum RelayPolicy {
         /// passes, when state admission authorizes relay, or, if neither happens, when the
         /// block commits.
         bpv1_proposer: Option<Arc<dyn Bpv1ProposerHook>>,
-        server_transaction_bytes: Option<Arc<[u8]>>,
         /// Checks the parent and proof of work of a compact server-template solve, which
         /// lets BPv1 publish it before state admission.
         check_early_bpv1: Option<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -160,11 +159,6 @@ impl RelayPolicy {
         stage: &str,
     ) -> bool {
         let published = match self {
-            Self::AfterStateAdmission {
-                bpv1_proposer: Some(bpv1),
-                server_transaction_bytes: Some(bytes),
-                ..
-            } => bpv1.publish_prepared_server_block(block.clone(), height, bytes),
             Self::AfterStateAdmission {
                 bpv1_proposer: Some(bpv1),
                 ..

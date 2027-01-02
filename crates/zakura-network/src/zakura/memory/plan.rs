@@ -60,8 +60,9 @@ use crate::{
 
 const MIB: u64 = 1024 * 1024;
 
-/// Default mempool cost limit (`80_000_000 B`, matching `zakurad`'s `[mempool] tx_cost_limit`).
-pub const DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES: u64 = 80_000_000;
+/// The daemon and memory planner use the same default pool cost limit.
+pub const DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES: u64 =
+    zakura_node_services::mempool::port::DEFAULT_TX_COST_LIMIT;
 
 /// State funds the default data workers, four control workers, four block workers,
 /// serving reads and four chain-tip blocks. Each needs raw rows and a decoded block.
@@ -172,13 +173,15 @@ pub struct FixedTerms {
     pub state_reads: u64,
     /// Mempool storage pool (`tx_cost_limit`).
     pub mempool_pool: u64,
+    /// Cached parity symbols across all snapshots.
+    pub mempool_parity_cache: u64,
     /// Legacy TCP ingress buffers (`Dual` mode only; 0 in `Zakura`-only mode).
     pub legacy_tcp_ingress: u64,
 }
 
 impl FixedTerms {
     /// Every fixed term by its metric and trace label (`03 §5`).
-    pub const fn entries(&self) -> [(&'static str, u64); 9] {
+    pub const fn entries(&self) -> [(&'static str, u64); 10] {
         [
             ("socket_queues", self.socket_queues),
             ("incoming_buffers", self.incoming_buffers),
@@ -188,6 +191,7 @@ impl FixedTerms {
             ("tx_relay_maps", self.tx_relay_maps),
             ("state_reads", self.state_reads),
             ("mempool_pool", self.mempool_pool),
+            ("mempool_parity_cache", self.mempool_parity_cache),
             ("legacy_tcp_ingress", self.legacy_tcp_ingress),
         ]
     }
@@ -1085,6 +1089,7 @@ impl PlanTerms {
             },
             state_reads,
             mempool_pool: memory.mempool_tx_cost_limit,
+            mempool_parity_cache: zakura_node_services::mempool::port::PARITY_CACHE_BYTES,
             legacy_tcp_ingress,
         };
 

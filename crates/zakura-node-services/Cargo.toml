@@ -46,6 +46,7 @@ reqwest = []
 zakura-chain = { path = "../zakura-chain" , version = "19.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
 zakura-rt = { path = "../zakura-rt", version = "0.6.0" }
+blake3 = { workspace = true }
 tower = { workspace = true, features = ["buffer"] }
 
 # Optional dependencies

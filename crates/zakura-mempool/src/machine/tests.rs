@@ -561,3 +561,41 @@ fn mem7_relayed_lease_lifecycle_and_unfunded_body() {
         assert!(ends_tx_lease(&step, reservation));
     }
 }
+
+#[test]
+fn short_reorg_rechecks_displaced_legacy_spends_and_skips_common_transactions() {
+    let mut bench = Bench::new();
+    let mut runner = TestRunner::deterministic();
+    let common = build(&mut runner, &[], 1, None);
+    let displaced = build(&mut runner, &[], 1, None);
+    let coinbase = build(&mut runner, &[], 1, None);
+    let block = |at: ChainTip, transactions: &[&Tx]| ConnectedBlock {
+        hash: at.hash,
+        height: at.height,
+        transactions: transactions
+            .iter()
+            .map(|tx| TransactionHandle::Shared(tx.real.transaction.transaction().clone()))
+            .collect(),
+        transaction_hashes: transactions.iter().map(|tx| tx.id().mined_id()).collect(),
+    };
+    let old = block(bench.tip(), &[&coinbase, &common, &displaced]);
+    let replacement = tip(START, 1);
+    let winning = block(replacement, &[&coinbase, &common]);
+    let (step, reset) = bench.machine.replace_tip(old, vec![winning], bench.at());
+    assert!(!reset);
+    let jobs: Vec<_> = step
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Start {
+                tx,
+                tip,
+                after_reset,
+                ..
+            } => Some((tx.id(), *tip, *after_reset)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs, vec![(displaced.id(), replacement, true)]);
+    bench.machine.assert_invariants();
+}

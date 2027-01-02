@@ -693,6 +693,81 @@ impl<E: VerifyError> MempoolState<E> {
         self.take_step()
     }
 
+    /// Keep only independent transparent PQ spends across a one-block rollback.
+    /// The feed checks ancestry and rule transitions. A dependency on the
+    /// displaced tip, a time lock or a shielded bundle requires a full reset.
+    pub(crate) fn replace_tip(
+        &mut self,
+        old: ConnectedBlock,
+        mut branch: Vec<ConnectedBlock>,
+        now: Instant,
+    ) -> (Step, bool) {
+        let mut winning = branch.pop().expect("the feed verified a replacement tip");
+        let tip = ChainTip {
+            hash: winning.hash,
+            height: winning.height,
+        };
+        let lost: HashSet<_> = old.transaction_hashes.iter().copied().collect();
+        let independent = self.storage.transactions().values().all(|pooled| {
+            let tx = pooled.transaction.transaction();
+            tx.pq_inputs().len() == 1
+                && tx.inputs().is_empty()
+                && tx.lock_time().is_none()
+                && !tx.has_shielded_data()
+                && !tx.contains_pq_shielded_bundles()
+                && !lost.contains(&tx.pq_inputs()[0].outpoint.hash)
+        });
+        if !self.active || self.tip.hash != old.hash || !independent {
+            metrics::counter!("mempool.reorg_reset").increment(1);
+            return (self.reset(tip, now), true);
+        }
+        // Apply all winning spends in one publication. No observer sees the
+        // intermediate branch or a tip with its conflicts still in the pool.
+        if let Some(mut first) = branch.pop() {
+            first.transactions.append(&mut winning.transactions);
+            winning.transactions = first.transactions;
+            winning.transaction_hashes = first
+                .transaction_hashes
+                .iter()
+                .chain(winning.transaction_hashes.iter())
+                .copied()
+                .collect();
+        }
+        let mined: HashSet<_> = winning.transaction_hashes.iter().copied().collect();
+        self.mark_reset();
+        self.storage.clear_rejections();
+        // Readmit displaced spends through the ordinary verifier and queue
+        // budget. Skip the coinbase and transactions on both branches.
+        for (body, hash) in old
+            .transactions
+            .iter()
+            .zip(old.transaction_hashes.iter())
+            .skip(1)
+        {
+            if mined.contains(hash) || self.queued.contains_key(hash) || self.storage.contains(hash)
+            {
+                continue;
+            }
+            let tx = UnminedTx::from(&**body);
+            if self.admission_of.contains_key(&tx.id()) || tx.id().mined_id() != *hash {
+                continue;
+            }
+            let cost = (tx.size() as u64).max(transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD);
+            let key = self.fresh();
+            self.queued.insert(*hash, key);
+            self.queue.insert(key, Queued { tx, cost });
+            self.queued_cost = self.queued_cost.saturating_add(cost);
+        }
+        self.trim_queue();
+        metrics::counter!("mempool.reorg_delta").increment(1);
+        let mut step = self.grow(winning, now);
+        self.rerun_parked();
+        let extra = self.take_step();
+        step.effects.extend(extra.effects);
+        step.changes.extend(extra.changes);
+        (step, false)
+    }
+
     /// The tip changed some other way than by one block: a reorg, several
     /// blocks at once, or new rules for the next block. The core does not
     /// know which blocks changed, so every pooled and parked transaction is
@@ -831,9 +906,39 @@ impl<E: VerifyError> MempoolState<E> {
             last_change,
             changes,
             |id| self.storage.transactions().get(id),
-            self.storage.mining_order().collect(),
             self.storage.transaction_dependencies().clone(),
         )
+    }
+
+    /// Applies `changes` to the published snapshot in `slot`. A reader that
+    /// holds the previous one keeps it as it was. See
+    /// [`PoolSnapshot::apply_changes`].
+    pub(crate) fn update_snapshot(
+        &self,
+        slot: &mut Option<Arc<PoolSnapshot>>,
+        changes: &[Change],
+        last_change: ChangeSeq,
+    ) {
+        if !self.active {
+            *slot = Some(Arc::new(PoolSnapshot::inactive(self.tip, last_change)));
+            return;
+        }
+        match slot {
+            Some(existing) if existing.active => {
+                Arc::make_mut(existing).apply_changes(
+                    self.tip,
+                    last_change,
+                    changes,
+                    |id| self.storage.transactions().get(id),
+                    self.storage.transaction_dependencies().clone(),
+                );
+            }
+            _ => {
+                let empty = PoolSnapshot::inactive(self.tip, ChangeSeq(0));
+                let previous = slot.as_deref().unwrap_or(&empty);
+                *slot = Some(Arc::new(self.next_snapshot(previous, changes, last_change)));
+            }
+        }
     }
 
     /// What storage holds, for the pool's metrics.
@@ -947,7 +1052,9 @@ impl<E: VerifyError> MempoolState<E> {
         if self.active {
             assert!(
                 snapshot
-                    .transactions()
+                    .transactions_by_mining_priority()
+                    .into_iter()
+                    .map(|tx| &**tx)
                     .eq(self.storage.mining_transactions()),
                 "a snapshot holds the storage's mining transactions, in mining order, with their stamps"
             );
@@ -1579,6 +1686,19 @@ impl<E: VerifyError> MempoolState<E> {
 
     /// Starts a verification of an admission that holds its body.
     fn start_admission(&mut self, key: u64) {
+        let tx = self
+            .admission_at(key)
+            .body
+            .clone()
+            .expect("an admission is verified only once it holds its body");
+        if self.storage.reject_below_eviction_cost_before_verify(&tx) {
+            self.reject(
+                key,
+                ExactTipRejectionError::BelowEvictionCost.into(),
+                Charge::None,
+            );
+            return;
+        }
         let job = JobId(self.fresh());
         let now = self.now;
         let mut deadline = now + T_VERIFY;
@@ -1596,10 +1716,6 @@ impl<E: VerifyError> MempoolState<E> {
         let after_reset = admission.after_reset;
         // `end_tx_lease` ends the same lease.
         let tx_lease = admission.relayed.and(admission.owner);
-        let tx = admission
-            .body
-            .clone()
-            .expect("an admission is verified only once it holds its body");
         self.jobs
             .insert(job, (tx_id, job.0, self.storage.insertions()));
         self.step.effects.push(Effect::Start {

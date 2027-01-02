@@ -34,7 +34,6 @@ use proptest_derive::Arbitrary;
 #[cfg(test)]
 pub mod tests;
 
-mod eviction_cost;
 mod eviction_list;
 #[cfg(any(test, feature = "mempool-bench"))]
 mod fixtures;
@@ -254,7 +253,7 @@ impl Storage {
     /// If the transaction does not fit under the mempool cost limit, the mempool evicts its
     /// cheapest packages first. See [`VerifiedSet::select_eviction_victims`]. The mempool admits
     /// the transaction only if its own eviction cost is at least the highest victim's plus an
-    /// increment. See [`exceeds_by_increment`](eviction_cost::EvictionCost::exceeds_by_increment).
+    /// increment. See [`zakura_node_services::mempool::EvictionCost::exceeds_by_increment`].
     /// Otherwise it rejects the transaction as
     /// [`ExactTipRejectionError::BelowEvictionCost`], and the mempool does not change.
     ///

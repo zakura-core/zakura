@@ -1619,6 +1619,108 @@ fn the_pool_verified_again_leaves_room_for_new_transactions() {
     assert_eq!(started(&step).len(), 1, "the next one waiting starts");
 }
 
+/// A non-coinbase v7 transaction whose stated fee cannot beat the cheapest
+/// pooled eviction candidate is rejected with `BelowEvictionCost` before
+/// spawning verification, avoiding Rayon PQ work during full-pool floods.
+#[test]
+fn full_pool_rejects_low_fee_v7_before_verification() {
+    use zakura_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime, UnminedTx, MEMPOOL_TRANSACTION_COST_THRESHOLD,
+        },
+        transparent,
+    };
+
+    let make_v7 = |tag: u8, fee_delta: i64| {
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: vec![transparent::Input::PrevOut {
+                outpoint: coin(tag),
+                unlock_script: transparent::Script::new(&[]),
+                sequence: u32::MAX,
+            }],
+            outputs: vec![transparent::Output {
+                value: Amount::try_from(100_000).expect("valid amount"),
+                lock_script: transparent::Script::new(&[]),
+            }],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(1_000),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: (-fee_delta).try_into().expect("valid delta"),
+                    fee: fee_delta.try_into().expect("valid fee delta"),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
+                ..V7Fields::default()
+            }),
+        };
+        UnminedTx::from(tx)
+    };
+
+    let mut runner = TestRunner::deterministic();
+    let pooled = paying(&build(&mut runner, &[], 1, None), 10_000);
+    // Cost limit holds just the one pooled transaction.
+    let mut bench = Bench::with(
+        Config {
+            tx_cost_limit: MEMPOOL_TRANSACTION_COST_THRESHOLD,
+            ..Config::default()
+        },
+        Limits::default(),
+    );
+    bench.admit(&pooled);
+    let now = bench.base + bench.now;
+
+    // Same fee (10_000) cannot exceed the cheapest pooled tx by MARGINAL_FEE.
+    let low_fee = make_v7(0x11, -10_000);
+    let (res, _) = bench.machine.reserve_relayed(low_fee.id(), now);
+    let res = res.expect("slot is free");
+    let (waiter, step) = bench.machine.submit(res, low_fee, None, Some(10_000), now);
+    assert!(super::ends_tx_lease(&step, res));
+    assert!(
+        started(&step).is_empty(),
+        "below-floor v7 transaction must not start verification"
+    );
+    let rej = rejection(&step, waiter);
+    assert_eq!(rej.charge, Charge::None);
+    assert_eq!(rej.scope, RejectionScope::ExactTip);
+    assert_eq!(
+        bench.machine.storage_stats().below_eviction_cost,
+        1,
+        "rejection updates below_eviction_cost metric"
+    );
+
+    // Paying at least cheapest + MARGINAL_FEE (15_000) proceeds to verification.
+    let high_fee = make_v7(0x12, -15_000);
+    let (res, _) = bench.machine.reserve(high_fee.id(), now);
+    let res = res.expect("slot is free");
+    let (_waiter, step) = bench.machine.submit(res, high_fee, None, None, now);
+    assert_eq!(
+        started(&step).len(),
+        1,
+        "above-floor v7 transaction proceeds to verification"
+    );
+
+    // A malformed positive fee delta still proceeds to verification so it gets
+    // its consensus rejection and misbehavior charge.
+    let malformed = make_v7(0x13, 10_000);
+    let (res, _) = bench.machine.reserve(malformed.id(), now);
+    let res = res.expect("slot is free");
+    let (_waiter, step) = bench.machine.submit(res, malformed, None, None, now);
+    assert_eq!(
+        started(&step).len(),
+        1,
+        "malformed positive fee delta must not bypass verification"
+    );
+}
+
 #[test]
 fn parked_relay_bodies_share_one_byte_limit() {
     let mut runner = TestRunner::deterministic();

@@ -220,7 +220,13 @@ impl Default for Config {
             allow_unauthenticated_admin: false,
 
             // 50 MiB
-            max_response_body_size: 52_428_800,
+            // A hex block needs twice its binary size plus JSON overhead.
+            max_response_body_size: match zakura_chain::block::MAX_BLOCK_BYTES {
+                32_000_000 => 80 << 20,
+                128_000_000 => 320 << 20,
+                256_000_000 => 640 << 20,
+                _ => 50 << 20,
+            },
 
             // Serve plain HTTP unless a caller wires TLS explicitly.
             tls: None,

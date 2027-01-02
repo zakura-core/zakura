@@ -800,7 +800,7 @@ impl SharedNode {
             .as_ref()
             .filter(|_| self.compact_reuse.load(Ordering::Acquire))
             .and_then(|pool| pool.snapshot())
-            .filter(|snapshot| snapshot.active && snapshot.transactions().len() != 0);
+            .filter(|snapshot| snapshot.active && !snapshot.is_empty());
         let Some((snapshot, lease)) = snapshot.and_then(|snapshot| {
             self.memory
                 .lease(super::memory::COMPACT_WORK_BYTES)

@@ -36,8 +36,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use chrono::{DateTime, Utc};
 use zakura_chain::transaction::UnminedTx;
 use zakura_node_services::mempool::port::{
-    ChainEvent, ChainTip, ChangeSeq, LocalFault, PoolCommand, PoolInbox, PoolSnapshot,
-    ReservationId, TxLeaseHold, Verdict,
+    ChainEvent, ChainTip, LocalFault, PoolCommand, PoolInbox, ReservationId, TxLeaseHold, Verdict,
 };
 use zakura_rt::{
     collections::HashMap,
@@ -116,7 +115,7 @@ struct Published {
 pub struct MempoolIO<E, V> {
     machine: MempoolState<E>,
     inbox: PoolInbox,
-    chain: Box<dyn ChainFeed>,
+    chain: Option<Box<dyn ChainFeed>>,
     verifier: V,
     /// Whether the node is near enough to the tip for the pool to be on.
     near_tip: watch::Receiver<bool>,
@@ -201,7 +200,7 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         Self {
             machine,
             inbox,
-            chain,
+            chain: Some(chain),
             verifier,
             near_tip,
             reports_tx,
@@ -226,47 +225,63 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         // it, and the first snapshot says so.
         self.near_tip();
         self.flush();
-        loop {
-            let deadline = self.machine.next_deadline();
-            let sleep = async move {
-                match deadline {
-                    Some(deadline) => time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
+        let mut chain = self.chain.take().expect("MempoolIO::run runs once");
+        zakura_rt::pin! {
+            let sleep = time::sleep(std::time::Duration::ZERO);
+        }
+        let mut armed_deadline: Option<time::Instant> = None;
+        'outer: loop {
+            let mut next_chain = chain.next();
+            loop {
+                let deadline = self.machine.next_deadline();
+                if deadline != armed_deadline {
+                    armed_deadline = deadline;
+                    if let Some(d) = deadline {
+                        sleep.as_mut().reset(d);
+                    }
                 }
-            };
-            zakura_rt::select! {
-                biased;
-                event = self.chain.next() => match event {
-                    Some(event) => self.chain_event(event),
-                    None => break,
-                },
-                Some(report) = self.reports.recv() => self.report(report),
-                changed = self.near_tip.changed() => {
-                    if changed.is_err() {
+                let mut chain_done = false;
+                zakura_rt::select! {
+                    biased;
+                    event = &mut next_chain => match event {
+                        Some(event) => {
+                            self.chain_event(event);
+                            chain_done = true;
+                        }
+                        None => break 'outer,
+                    },
+                    Some(report) = self.reports.recv() => self.report(report),
+                    changed = self.near_tip.changed() => {
+                        if changed.is_err() {
+                            break 'outer;
+                        }
+                        self.near_tip();
+                    }
+                    command = self.inbox.next() => match command {
+                        Some(command) => self.command(command),
+                        None => break 'outer,
+                    },
+                    () = &mut sleep, if armed_deadline.is_some() => {
+                        armed_deadline = None;
+                        let step = self.machine.tick(time::Instant::now());
+                        self.finish(step);
+                    }
+                }
+                // Take what else is already waiting, then carry it all out.
+                for _ in 1..MAX_INPUTS_PER_PUBLISH {
+                    if let Ok(report) = self.reports.try_recv() {
+                        self.report(report);
+                    } else if let Some(command) = self.inbox.try_next() {
+                        self.command(command);
+                    } else {
                         break;
                     }
-                    self.near_tip();
                 }
-                command = self.inbox.next() => match command {
-                    Some(command) => self.command(command),
-                    None => break,
-                },
-                () = sleep => {
-                    let step = self.machine.tick(time::Instant::now());
-                    self.finish(step);
+                self.flush();
+                if chain_done {
+                    continue 'outer;
                 }
             }
-            // Take what else is already waiting, then carry it all out.
-            for _ in 1..MAX_INPUTS_PER_PUBLISH {
-                if let Ok(report) = self.reports.try_recv() {
-                    self.report(report);
-                } else if let Some(command) = self.inbox.try_next() {
-                    self.command(command);
-                } else {
-                    break;
-                }
-            }
-            self.flush();
         }
     }
 
@@ -378,6 +393,10 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
             .saturating_add(self.machine.queued_count());
         let (step, reset) = match event {
             ChainEvent::Grow(block) => (self.machine.grow(block, now), false),
+            ChainEvent::Reorg {
+                disconnected,
+                connected,
+            } => self.machine.replace_tip(disconnected, connected, now),
             ChainEvent::Reset(tip) => (self.machine.reset(tip, now), true),
         };
         // Today's pool writes its trace row only for a tip it applies, and it
@@ -545,9 +564,8 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
     }
 
     /// Publishes the batches, and one snapshot after them, when a batch
-    /// changed anything or the snapshot's tip or state would differ. A
-    /// snapshot copies the pool's indexes, so steps that changed
-    /// nothing a reader sees publish nothing.
+    /// changed anything or the snapshot's tip or state would differ. Steps
+    /// that changed nothing a reader sees publish nothing.
     ///
     /// Batches with no changes are published too when anything is, so the
     /// log's batch numbers stay one per input.
@@ -562,15 +580,12 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
         self.published = Some(now);
         let machine = &self.machine;
         // Every change to what the pool holds is logged, so the last snapshot
-        // plus these changes is the pool now. The first snapshot starts from
-        // the empty pool the core starts with.
-        let previous = self.inbox.published();
-        let empty = PoolSnapshot::inactive(now.tip, ChangeSeq(0));
-        let previous = previous.as_deref().unwrap_or(&empty);
+        // with these changes matches the pool now.
         let changes: Vec<_> = batches.iter().flatten().copied().collect();
-        self.inbox.publish_batches(batches, |last_change| {
-            machine.next_snapshot(previous, &changes, last_change)
-        });
+        self.inbox
+            .publish_batches_in_place(batches, |slot, last_change| {
+                machine.update_snapshot(slot, &changes, last_change);
+            });
     }
 
     /// Starts a verification task for `job`, which keeps `tx_lease`. See

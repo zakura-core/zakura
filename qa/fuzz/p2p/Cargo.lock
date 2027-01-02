@@ -2320,6 +2320,7 @@ dependencies = [
 name = "zakura-node-services"
 version = "9.0.0"
 dependencies = [
+ "blake3",
  "serde",
  "tokio",
  "tower",

@@ -133,7 +133,7 @@ impl Default for Config {
             // > which SHOULD default to 60 [minutes].
             //
             // [ZIP-401]: https://zips.z.cash/zip-0401#specification
-            tx_cost_limit: 80_000_000,
+            tx_cost_limit: zakura_mempool::config::DEFAULT_TX_COST_LIMIT,
             max_transaction_bytes: DEFAULT_MAX_TRANSACTION_BYTES,
             eviction_memory_time: Duration::from_secs(60 * 60),
 
@@ -156,7 +156,8 @@ pub const DEFAULT_MAX_TRANSACTION_BYTES: u64 = 320_000;
 ///
 /// Equivalent to zcashd's `MAX_OP_RETURN_RELAY`:
 /// <https://github.com/zcash/zcash/blob/v6.10.0/src/script/standard.h#L22-L26>
-pub const DEFAULT_MAX_DATACARRIER_BYTES: u32 = 83;
+pub const DEFAULT_MAX_DATACARRIER_BYTES: u32 =
+    zakura_mempool::config::DEFAULT_MAX_DATACARRIER_BYTES;
 
 #[cfg(test)]
 mod tests {

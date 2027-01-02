@@ -325,6 +325,31 @@ impl SpeculationBreaker {
     }
 }
 
+/// A server template waiting for proposal validation.
+///
+/// It holds the template's proposal block, which shares its transactions with the mempool, and
+/// not the template, whose serialized transactions fill a block.
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedTemplate {
+    pub(crate) work_id: String,
+    pub(crate) previous_block_hash: block::Hash,
+    /// The proposal block, or `None` if the template cannot form one.
+    pub(crate) block: Option<Arc<Block>>,
+}
+
+impl QueuedTemplate {
+    /// Builds the proposal block of `template` on `network`.
+    pub(crate) fn new(template: &BlockTemplateResponse, network: &Network) -> Self {
+        Self {
+            work_id: template.work_id.clone(),
+            previous_block_hash: template.previous_block_hash,
+            block: proposal::proposal_block_from_template(template, None, network)
+                .ok()
+                .map(Arc::new),
+        }
+    }
+}
+
 /// The most JSON bytes a [`TransactionTemplate`] takes beside its hex data: its field names, two
 /// hashes and four small values.
 const TRANSACTION_JSON_OVERHEAD: usize = 260;
@@ -411,6 +436,24 @@ pub struct BlockTemplateResponse {
     #[serde(serialize_with = "serialize_transactions")]
     #[getset(get = "pub")]
     pub(crate) transactions: Vec<TransactionTemplate<amount::NonNegative>>,
+
+    /// Non-coinbase transaction count for compact mining work.
+    #[serde(
+        rename = "worktxcount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[getset(get_copy = "pub")]
+    pub(crate) work_tx_count: Option<usize>,
+
+    /// Serialized non-coinbase bytes for compact mining work.
+    #[serde(
+        rename = "worktxbytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[getset(get_copy = "pub")]
+    pub(crate) work_tx_bytes: Option<usize>,
 
     /// The coinbase transaction generated from `transactions` and `height`.
     #[serde(rename = "coinbasetxn")]
@@ -590,8 +633,10 @@ impl BlockTemplateResponse {
 
         // Convert transactions into TransactionTemplates.
         #[cfg(not(test))]
-        let (mempool_tx_templates, mempool_txs): (Vec<_>, Vec<_>) =
-            mempool_txs.into_iter().map(|tx| ((&tx).into(), tx)).unzip();
+        let (mempool_tx_templates, mempool_txs): (Vec<_>, Vec<_>) = mempool_txs
+            .into_iter()
+            .map(|tx| ((&*tx).into(), tx))
+            .unzip();
 
         // Production keeps the selection order, which is deterministic and puts
         // parents before children. Tests re-sort by dependency depth, then hash,
@@ -606,10 +651,10 @@ impl BlockTemplateResponse {
             let mut mempool_txs_with_templates: Vec<(
                 InBlockTxDependenciesDepth,
                 TransactionTemplate<amount::NonNegative>,
-                VerifiedUnminedTx,
+                Arc<VerifiedUnminedTx>,
             )> = mempool_txs
                 .into_iter()
-                .map(|(min_tx_index, tx)| (min_tx_index, (&tx).into(), tx))
+                .map(|(min_tx_index, tx)| (min_tx_index, (&*tx).into(), tx))
                 .collect();
 
             // `zcashd` sorts in serialized data order, excluding the length byte.
@@ -645,11 +690,12 @@ impl BlockTemplateResponse {
                 // Selection already reserved the commitment output, so the block stays within
                 // `MAX_BLOCK_BYTES` whatever the proposer returns.
                 let bpv1_commitment = bpv1_proposer.and_then(|proposer| {
-                    bpv1_template_commitment(
+                    bpv1_template_commitment_from_templates(
                         proposer.as_ref(),
                         chain_info.chain_history_root,
                         height,
                         &mempool_txs,
+                        &mempool_tx_templates,
                     )
                 });
                 // ZIP 234 derives the subsidy from the money reserve after the parent, which
@@ -703,6 +749,8 @@ impl BlockTemplateResponse {
             default_roots,
 
             transactions: mempool_tx_templates,
+            work_tx_count: None,
+            work_tx_bytes: None,
 
             coinbase_txn,
 
@@ -745,6 +793,35 @@ pub(crate) struct PrecomputedCoinbase {
         Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]>,
 }
 
+/// Prepares the BPv1 commitment payload using already-serialized [`TransactionTemplate`] bytes
+/// so large templates avoid re-serializing every transaction a second time.
+pub(crate) fn bpv1_template_commitment_from_templates(
+    proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
+    light_client_root: Option<block::ChainHistoryMmrRootHash>,
+    height: block::Height,
+    body: &[Arc<VerifiedUnminedTx>],
+    templates: &[TransactionTemplate<amount::NonNegative>],
+) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
+    debug_assert_eq!(body.len(), templates.len());
+    let light_client_root: [u8; 32] = light_client_root?.into();
+    let total_bytes: usize = templates.iter().map(|t| t.data.as_ref().len()).sum();
+    let mut after_coinbase = Vec::with_capacity(body.len());
+    let mut body_after_coinbase = Vec::with_capacity(total_bytes);
+    let mut lengths = Vec::with_capacity(body.len());
+    for (tx, template) in body.iter().zip(templates) {
+        lengths.push(u32::try_from(template.data.as_ref().len()).ok()?);
+        after_coinbase.push(tx.transaction.id());
+        body_after_coinbase.extend_from_slice(template.data.as_ref());
+    }
+    proposer.prepare_template_with_lengths(
+        light_client_root,
+        height,
+        &after_coinbase,
+        &lengths,
+        &body_after_coinbase,
+    )
+}
+
 /// Prepares the BPv1 commitment payload for a template at `height` whose transactions after
 /// the coinbase are `body`, on a parent whose light-client root is `light_client_root`.
 ///
@@ -754,7 +831,7 @@ pub(crate) fn bpv1_template_commitment(
     proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
     light_client_root: Option<block::ChainHistoryMmrRootHash>,
     height: block::Height,
-    body: &[VerifiedUnminedTx],
+    body: &[Arc<VerifiedUnminedTx>],
 ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
     use zakura_chain::serialization::ZcashSerialize;
 
@@ -798,6 +875,26 @@ pub enum GetBlockTemplateResponse {
 }
 
 impl GetBlockTemplateResponse {
+    /// Strip only the outgoing copy after the server has retained the complete candidate.
+    pub(crate) fn for_miner(mut self, compact: bool, resolver: &PreparedCandidateResolver) -> Self {
+        if compact {
+            if let Self::TemplateMode(template) = &mut self {
+                if !template.work_id.is_empty() && resolver.retains_template(&template.work_id) {
+                    template.work_tx_count = Some(template.transactions.len());
+                    template.work_tx_bytes = Some(
+                        template
+                            .transactions
+                            .iter()
+                            .map(|tx| tx.data.as_ref().len())
+                            .sum(),
+                    );
+                    template.transactions.clear();
+                }
+            }
+        }
+        self
+    }
+
     /// Returns the inner template, if the response is in template mode.
     pub fn try_into_template(self) -> Option<BlockTemplateResponse> {
         match self {
@@ -1017,7 +1114,7 @@ where
     optimistic_block_inventory: bool,
 
     /// Coalesces detached template preparation work to the newest template.
-    template_preparation_queue: TemplatePreparationQueue<BlockTemplateResponse>,
+    template_preparation_queue: TemplatePreparationQueue<QueuedTemplate>,
 
     /// Shared by foreground construction and long-poll coinbase precomputation.
     template_build_slots: Arc<Semaphore>,
@@ -1210,11 +1307,8 @@ where
     /// Queues a server template, and returns it with the worker slot for a new loop.
     pub(crate) fn queue_template_preparation(
         &self,
-        template: BlockTemplateResponse,
-    ) -> Option<(
-        BlockTemplateResponse,
-        PreparationWorker<BlockTemplateResponse>,
-    )> {
+        template: QueuedTemplate,
+    ) -> Option<(QueuedTemplate, PreparationWorker<QueuedTemplate>)> {
         self.template_preparation_queue.enqueue(template)
     }
 
@@ -1515,7 +1609,7 @@ where
 pub async fn fetch_mempool_transactions<Mempool>(
     mempool: Mempool,
     chain_tip_hash: block::Hash,
-) -> RpcResult<Option<(Vec<VerifiedUnminedTx>, TransactionDependencies)>>
+) -> RpcResult<Option<(Vec<Arc<VerifiedUnminedTx>>, TransactionDependencies)>>
 where
     Mempool: Service<
             mempool::Request,

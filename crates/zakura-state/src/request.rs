@@ -22,7 +22,10 @@ use zakura_chain::{
         merkle::{AuthDataRoot, AUTH_DIGEST_PLACEHOLDER},
         Block, HeightDiff,
     },
-    diagnostic::{task::WaitForPanics, CodeTimer},
+    diagnostic::{
+        task::{CheckForPanics, WaitForPanics},
+        CodeTimer,
+    },
     history_tree::HistoryTree,
     ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
@@ -2712,6 +2715,7 @@ impl TryFrom<Request> for ReadRequest {
 #[derive(Clone, Debug)]
 pub struct ReadWorkerPool {
     pub(crate) slots: Arc<tokio::sync::Semaphore>,
+    kind: &'static str,
 }
 
 impl ReadWorkerPool {
@@ -2719,7 +2723,27 @@ impl ReadWorkerPool {
     pub fn new(slots: usize) -> Self {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            kind: "other",
         }
+    }
+
+    pub(crate) fn for_request(mut self, kind: &'static str) -> Self {
+        self.kind = kind;
+        self
+    }
+}
+
+/// The work of a read that waits for a slot. Dropping it discards work that has not started.
+struct QueuedRead<F>(Arc<std::sync::Mutex<Option<F>>>);
+
+impl<F> Drop for QueuedRead<F> {
+    fn drop(&mut self) {
+        let work = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(work);
     }
 }
 
@@ -2749,11 +2773,21 @@ impl TimedSpan {
         f: impl FnOnce() -> Result<T, BoxError> + Send + 'static,
     ) -> Pin<Box<dyn futures::Future<Output = Result<T, BoxError>> + Send>> {
         let location = std::panic::Location::caller();
+        let queued_at = std::time::Instant::now();
+        let kind = workers.kind;
         let spawn = move |slot: tokio::sync::OwnedSemaphorePermit| {
+            let granted = std::time::Instant::now();
+            metrics::histogram!("state.read.permit.seconds", "request" => kind)
+                .record(granted.duration_since(queued_at).as_secs_f64());
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
+                let started = std::time::Instant::now();
+                metrics::histogram!("state.read.executor.seconds", "request" => kind)
+                    .record(started.duration_since(granted).as_secs_f64());
                 self.span.in_scope(move || {
                     let result = f();
+                    metrics::histogram!("state.read.service.seconds", "request" => kind)
+                        .record(started.elapsed().as_secs_f64());
                     self.timer
                         .finish_inner(Some(location.file()), Some(location.line()), "");
                     result
@@ -2763,10 +2797,32 @@ impl TimedSpan {
         };
         match workers.slots.clone().try_acquire_owned() {
             Ok(slot) => spawn(slot),
-            Err(_) => Box::pin(async move {
-                let slot = workers.slots.clone().acquire_owned().await?;
-                spawn(slot).await
-            }),
+            // The semaphore grants a free slot to the first waiter, even if its caller polls
+            // nothing for a while. A task of its own takes the slot and starts the read, so a
+            // slot never waits for a caller.
+            Err(_) => {
+                let queued = QueuedRead(Arc::new(std::sync::Mutex::new(Some(spawn))));
+                let work = queued.0.clone();
+                let mut read = tokio::task::JoinSet::new();
+                read.spawn(async move {
+                    let slot = workers.slots.clone().acquire_owned().await?;
+                    let spawn = work
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    match spawn {
+                        Some(spawn) => spawn(slot).await,
+                        None => Err("the caller dropped this read".into()),
+                    }
+                });
+                Box::pin(async move {
+                    let _queued = queued;
+                    read.join_next()
+                        .await
+                        .expect("the set holds one task")
+                        .panic_if_task_has_panicked()?
+                })
+            }
         }
     }
 }

@@ -2988,7 +2988,8 @@ impl Service<ReadRequest> for ReadStateService {
             | ReadRequest::Depth(_)
             | ReadRequest::BestChainNextMedianTimePast => self.db.control_read_worker_capacity(),
             _ => self.db.read_worker_capacity(),
-        };
+        }
+        .for_request(req.variant_name());
 
         if let ReadRequest::AcquireRetainedHeaderPath {
             peer,

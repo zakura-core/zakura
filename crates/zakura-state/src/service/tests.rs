@@ -5172,3 +5172,68 @@ async fn local_sibling_commits_survive_a_delayed_announcement_consumer() {
     }
     assert!(futures::poll!(Box::pin(announcements.recv(true))).is_pending());
 }
+
+/// A read whose caller stopped polling it must not keep the slot that its turn grants.
+///
+/// The block-sync driver queues one read per input of a waiting block, then awaits a read of
+/// its own without polling them. A slot granted to a future that nobody polls stops every
+/// other read until the caller polls it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpolled_read_does_not_keep_a_slot() {
+    use crate::request::{ReadWorkerPool, TimedSpan};
+    use zakura_chain::diagnostic::CodeTimer;
+
+    for slots in [1_u32, 2, 64] {
+        let workers = ReadWorkerPool::new(slots as usize);
+        let read = || {
+            TimedSpan::new(CodeTimer::start_desc("read"), tracing::Span::none())
+                .spawn_blocking(workers.clone(), || Ok(()))
+        };
+        let busy = workers
+            .slots
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        let mut unpolled = Vec::new();
+        for _ in 0..slots {
+            let mut earlier = read();
+            assert!(futures::poll!(&mut earlier).is_pending());
+            unpolled.push(earlier);
+        }
+        let mut polled = read();
+        assert!(futures::poll!(&mut polled).is_pending());
+        drop(busy);
+        timeout(Duration::from_secs(2), polled)
+            .await
+            .expect("a later read must make progress while earlier callers poll nothing")
+            .unwrap();
+        for earlier in unpolled {
+            earlier.await.unwrap();
+        }
+
+        // A caller that leaves while it waits gives up its turn.
+        let busy = workers
+            .slots
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        let mut cancelled = read();
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        drop(busy);
+        timeout(Duration::from_secs(2), read())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            workers.slots.clone().acquire_many_owned(slots),
+        )
+        .await
+        .expect("cancellation must release all read slots")
+        .map(drop)
+        .unwrap();
+    }
+}

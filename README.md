@@ -57,7 +57,7 @@ This command will run our latest release and sync it to the tip:
 docker run -d \
   --name zakura \
   -p 8233:8233 \
-  -v zakurad-cache:/home/zakura/.cache/zakura \
+  -v zakurad-cache:/home/zebra/.cache/zakura \
   zakuracore/zakura:latest
 ```
 

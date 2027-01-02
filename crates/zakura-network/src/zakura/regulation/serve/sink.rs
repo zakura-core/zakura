@@ -7,6 +7,7 @@ use zakura_rt::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 
 use super::{Commitment, ResponseGrants};
 use crate::zakura::{
+    transport::{OutboundFrame, PreEncodedFrame},
     wire_codec::{encode_frame, WireMessage},
     FrameGuard, MessageRole, MessageRule, FRAME_HEADER_BYTES,
 };
@@ -96,7 +97,7 @@ pub(crate) enum SinkError {
 /// One frame of a response, handed to the session's ordered output.
 #[derive(Debug)]
 pub(super) struct ResponseFrame {
-    pub(super) frame: crate::zakura::Frame,
+    pub(super) frame: OutboundFrame,
     /// Holds the response's output grants until the frame's write finishes.
     pub(super) guard: FrameGuard,
     pub(super) ends: bool,
@@ -167,12 +168,15 @@ impl SinkCore {
         M::Error: fmt::Display,
     {
         check_role(self.rules, self.request, message.message_type(), ends)?;
+        let frame = encode_frame(message).map_err(|error| SinkError::Encode(error.to_string()))?;
+        self.queue(OutboundFrame::Frame(frame), ends)
+    }
+
+    fn queue(&mut self, frame: OutboundFrame, ends: bool) -> Result<(), SinkError> {
         let Some(frames) = &self.frames else {
             return Err(SinkError::Closed);
         };
-        let frame = encode_frame(message).map_err(|error| SinkError::Encode(error.to_string()))?;
-        // Widening usize to u64 is lossless on supported targets.
-        let len = frame.payload.len() as u64;
+        let len = frame.payload_len() as u64;
         let progress = self.bound.admit(len, ends)?;
         let publish = || {
             frames.send(ResponseFrame {
@@ -355,6 +359,13 @@ where
     /// `produce` started. The sink keeps room for the largest ending.
     pub(crate) fn send(&mut self, message: &M) -> Result<(), SinkError> {
         self.core().push(message, false)
+    }
+
+    /// Share immutable wire bytes while charging each request its full output.
+    pub(crate) fn send_shared(&mut self, frame: PreEncodedFrame) -> Result<(), SinkError> {
+        let mut core = self.core();
+        check_role(core.rules, core.request, frame.message_type, false)?;
+        core.queue(OutboundFrame::PreEncoded(frame), false)
     }
 
     /// Encode and queue the ending, consuming the sink.

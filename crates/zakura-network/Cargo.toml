@@ -37,6 +37,9 @@ exclude = [
 ]
 
 [features]
+# Allow the compile-time size selector for private Regtest builds.
+private-block-size = ["zakura-quic/private-block-size"]
+
 default = []
 
 # Legacy flags accepted for build compatibility; the progress display is removed.

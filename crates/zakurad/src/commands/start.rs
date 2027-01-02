@@ -793,6 +793,28 @@ impl StartCmd {
         )
     }
 
+    fn check_block_profile(config: &ZakuradConfig, block_cap: u64) -> Result<(), Report> {
+        if block_cap > 2_000_000 {
+            if !config.network.network.is_regtest() {
+                return Err(eyre!("the {block_cap}-byte build requires Regtest"));
+            }
+            if config.network.p2p_stack != zakura_network::P2pStack::Zakura {
+                return Err(eyre!(
+                    "the {block_cap}-byte build requires the Zakura P2P stack"
+                ));
+            }
+            if config
+                .rpc
+                .listen_addr
+                .is_some_and(|address| !address.ip().is_loopback())
+            {
+                return Err(eyre!("the large-block experiment requires loopback RPC"));
+            }
+        }
+
+        Ok(())
+    }
+
     pub(crate) async fn start(
         &self,
         config: Arc<ZakuradConfig>,
@@ -802,6 +824,8 @@ impl StartCmd {
         shutdown_cleanup_required: CancellationToken,
     ) -> Result<(), Report> {
         check_tcp_slow_start_after_idle();
+
+        Self::check_block_profile(&config, zakura_chain::block::MAX_BLOCK_BYTES)?;
 
         let is_regtest = config.network.network.is_regtest();
 

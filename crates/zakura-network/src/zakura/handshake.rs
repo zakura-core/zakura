@@ -130,7 +130,12 @@ pub const MAX_IROH_RELAY_HINT_BYTES: usize = 512;
 pub const LOCAL_MAX_CONTROL_FRAME_BYTES: u32 = 1024 * 1024;
 
 /// Maximum locally accepted application message size advertised in control hello.
-pub const LOCAL_MAX_MESSAGE_BYTES: u32 = 4 * 1024 * 1024;
+pub const LOCAL_MAX_MESSAGE_BYTES: u32 = if zakura_chain::block::MAX_BLOCK_BYTES > 2_000_000 {
+    // The private experiment's largest block and frame overhead fit in u32.
+    zakura_chain::block::MAX_BLOCK_BYTES as u32 + 2 * 1024 * 1024
+} else {
+    4 * 1024 * 1024
+};
 
 /// Maximum locally accepted open streams advertised in control hello.
 pub const LOCAL_MAX_OPEN_STREAMS: u16 = 1024;

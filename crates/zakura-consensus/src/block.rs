@@ -444,7 +444,14 @@ fn map_commit_error(source: BoxError, hash: block::Hash) -> VerifyBlockError {
 /// [20_000]: <https://github.com/zcash/zcash/blob/bad7f7eadbbb3466bebe3354266c7f69f607fcfd/src/consensus/consensus.h#L30>
 /// [`zcash/zips#568`]: <https://github.com/zcash/zips/issues/568>
 /// [§7.6]: <https://zips.z.cash/protocol/protocol.pdf#blockheader>
-pub const MAX_BLOCK_SIGOPS: u32 = 20_000;
+///
+/// Only the private 256 MB Regtest profile raises the limit to fit the
+/// 32,039 signature operations in the large-block workload.
+pub const MAX_BLOCK_SIGOPS: u32 = if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+    32_768
+} else {
+    20_000
+};
 
 impl<S, V> SemanticBlockVerifier<S, V>
 where

@@ -1347,14 +1347,14 @@ fn legacy_sigop_script(count: u32) -> transparent::Script {
     transparent::Script::new(&bytes)
 }
 
-/// Exercises the 20,000 block sigop limit end-to-end through `SemanticBlockVerifier`
+/// Exercises the configured block sigop limit end-to-end through `SemanticBlockVerifier`
 /// (`Request::CheckProposal`) and the real `transaction::Verifier` with real signed Bonsai PQ
-/// inputs: 1-of-1, 2-of-2, and 3-of-3 spends crossing 19,999 / 20,000 / 20,001; a 1-of-3
+/// inputs: 1-of-1, 2-of-2, and 3-of-3 spends crossing the limit; a 1-of-3
 /// threshold input (budget 1 -> count 1); and a 25-opcode PQ script capped at 20 checks.
 ///
 /// Properties: N-T4, PP-91, PP-92.
 #[tokio::test]
-async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_20001() {
+async fn block_proposal_sigop_limit_counts_real_pq_inputs() {
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
 
     let _init_guard = zakura_test::init();
@@ -1439,6 +1439,14 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
 
     const LIMIT: u32 = crate::block::MAX_BLOCK_SIGOPS;
     const OVER: u32 = LIMIT + 1;
+    if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+        assert_eq!(LIMIT, 32_768);
+        check_case(single_body.clone(), 1, 0, 32_038, 1)
+            .await
+            .expect("the private 256 MB profile accepts 32,039 signature operations");
+    } else {
+        assert_eq!(LIMIT, 20_000);
+    }
     let pk_push = push(&key.public_key());
     let mut body_2_of_2 = pk_push.clone();
     body_2_of_2.push(OP_CHECKPQSIGVERIFY);

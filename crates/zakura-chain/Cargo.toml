@@ -15,6 +15,9 @@ keywords.workspace = true
 categories = ["asynchronous", "cryptography::cryptocurrencies", "encoding"]
 
 [features]
+# Allow the compile-time size selector for private Regtest builds.
+private-block-size = []
+
 default = []
 
 # Verify Sapling withdrawals, key switches and Bonsai payments without enabling wallet construction or admission.

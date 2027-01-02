@@ -60,8 +60,8 @@ pub use io::{framed_channel, FramedRecv, FramedSend};
 #[allow(unused_imports)] // guarded producers are activated by the next chunks
 pub(crate) use io::{
     worker_framed_channel, AdmittedFrame, FrameGuard, FrameWriteClaim, FramedWorkerRecv,
-    GuardedFrameSlot, GuardedReserveError, OrderedStreamFailure, OrderedStreamFailureCause, Queued,
-    QueuedFrame, ResponseFrameSlot,
+    GuardedFrameSlot, GuardedReserveError, OrderedStreamFailure, OrderedStreamFailureCause,
+    OutboundFrame, PreEncodedFrame, Queued, QueuedFrame, ResponseFrameSlot,
 };
 #[cfg(test)]
 pub(crate) use lifetime::OwnerCounts;

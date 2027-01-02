@@ -53,20 +53,56 @@ impl GenerateCmd {
 /// `ZakuradConfig::default()`.
 const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("default_config.toml");
 
-/// Fill the template's platform-dependent default paths.
+/// Fill in the build profile before inserting paths that may contain placeholders.
 fn default_config_toml(config: &ZakuradConfig) -> String {
+    let quic = &config.network.zakura.quic;
+    let template = DEFAULT_CONFIG_TEMPLATE
+        .replace(
+            "@MAX_DATACARRIER_BYTES@",
+            &config
+                .mempool
+                .max_datacarrier_bytes
+                .expect("default data output limit")
+                .to_string(),
+        )
+        .replace("@TX_COST_LIMIT@", &config.mempool.tx_cost_limit.to_string())
+        .replace(
+            "@INITIAL_WINDOW_BYTES@",
+            &quic
+                .initial_window_bytes
+                .expect("default initial window")
+                .to_string(),
+        )
+        .replace("@RECV_BUFFER_BYTES@", &quic.recv_buffer_bytes.to_string())
+        .replace("@SEND_WINDOW_BYTES@", &quic.send_window_bytes.to_string())
+        .replace(
+            "@STREAM_RECEIVE_WINDOW_BYTES@",
+            &quic.stream_receive_window_bytes.to_string(),
+        )
+        .replace(
+            "@WATERMARK@",
+            &quic
+                .unsent_low_watermark_bytes
+                .map(|bytes| format!("\nunsent_low_watermark_bytes = {bytes}"))
+                .unwrap_or_default(),
+        )
+        .replace(
+            "@MAX_RESPONSE_BODY_SIZE@",
+            &config.rpc.max_response_body_size.to_string(),
+        )
+        .replace(
+            "@READ_CONCURRENCY_LIMIT@",
+            &config.state.read_concurrency_limit.to_string(),
+        );
     [
         ("\"@NETWORK_IDENTITY_DIR@\"", &config.network.identity_dir),
         ("\"@RPC_COOKIE_DIR@\"", &config.rpc.cookie_dir),
         ("\"@STATE_CACHE_DIR@\"", &config.state.cache_dir),
     ]
     .into_iter()
-    .fold(
-        DEFAULT_CONFIG_TEMPLATE.to_owned(),
-        |toml, (placeholder, path)| {
-            toml.replace(placeholder, &toml_basic_string(&path.to_string_lossy()))
-        },
-    )
+    .fold(template, |toml, (placeholder, path)| {
+        toml.replace(placeholder, &toml_basic_string(&path.to_string_lossy()))
+    })
 }
 
 /// Quote `value` as a TOML basic string.

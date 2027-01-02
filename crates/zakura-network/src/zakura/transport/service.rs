@@ -447,6 +447,38 @@ impl Peer {
         )
     }
 
+    /// Connect all streams in one simulated session with a common version.
+    #[cfg(zakura_sim)]
+    pub fn simulated_session(
+        conn: ZakuraConnId,
+        id: ZakuraPeerId,
+        negotiated: u64,
+        direction: ServicePeerDirection,
+        version: u16,
+        streams: impl IntoIterator<Item = (u16, (FramedRecv, FramedSend))>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let streams = streams
+            .into_iter()
+            .map(|(kind, (recv, send))| {
+                (
+                    kind,
+                    ServiceStream::new(conn, version, recv, send, cancel.child_token()),
+                )
+            })
+            .collect();
+        Self::new_with_service_streams(
+            conn,
+            id,
+            None,
+            negotiated,
+            direction,
+            streams,
+            cancel,
+            CloseCause::new(),
+        )
+    }
+
     /// Build a peer from transport streams, connection id, and direction.
     pub(crate) fn new_with_conn_id_and_direction(
         conn_id: ZakuraConnId,

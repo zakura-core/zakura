@@ -1316,3 +1316,25 @@ fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
         );
     }
 }
+
+#[test]
+fn private_block_profiles_require_isolated_regtest() {
+    use zakura_chain::parameters::Network;
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Zakura;
+    config.rpc.listen_addr = Some("127.0.0.1:8232".parse().unwrap());
+    for network in [Network::Mainnet, Network::new_default_testnet()] {
+        config.network.network = network;
+        StartCmd::check_block_profile(&config, 2_000_000).unwrap();
+        for mb in [8, 32, 128, 256] {
+            assert!(StartCmd::check_block_profile(&config, mb * 1_000_000).is_err());
+        }
+    }
+    config.network.network = Network::new_regtest(Default::default());
+    StartCmd::check_block_profile(&config, 256_000_000).unwrap();
+    config.rpc.listen_addr = Some("0.0.0.0:8232".parse().unwrap());
+    assert!(StartCmd::check_block_profile(&config, 256_000_000).is_err());
+    config.rpc.listen_addr = None;
+    config.network.p2p_stack = P2pStack::Legacy;
+    assert!(StartCmd::check_block_profile(&config, 256_000_000).is_err());
+}

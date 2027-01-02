@@ -85,12 +85,14 @@ audit-as-crates-io = false
 audit-as-crates-io = false
 
 [policy.zakura-scheduler]
+audit-as-crates-io = false
 criteria = "safe-to-run"
 
 [policy.zakura-script]
 audit-as-crates-io = false
 
 [policy.zakura-sim]
+audit-as-crates-io = false
 criteria = "safe-to-run"
 
 [policy.zakura-state]

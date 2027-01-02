@@ -236,6 +236,8 @@ struct Inner {
     sockets: Vec<SocketHandle>,
 }
 
+pub(crate) use zakura_rt::DedicatedReactor as EndpointReactor;
+
 struct SocketHandle {
     cmds: mpsc::UnboundedSender<EndpointCmd>,
     slot: Arc<SocketSlot>,
@@ -317,9 +319,23 @@ impl QuicEndpoint {
             network_changes: counter::AtomicU64::new(0),
             inputs,
         });
+        let reactor = if std::any::TypeId::of::<F>() == std::any::TypeId::of::<UdpFactory>()
+            && !cfg!(zakura_sim)
+        {
+            Some(
+                EndpointReactor::start("quic-endpoint").map_err(|source| BindError::Socket {
+                    addr: bind.addrs[0],
+                    source,
+                })?,
+            )
+        } else {
+            None
+        };
         let factory = Arc::new(factory);
         let mut bound = Vec::with_capacity(bind.addrs.len());
         for addr in &bind.addrs {
+            // Register UDP readiness with the same driver that polls receive.
+            let _guard = reactor.as_ref().map(|r| r.io.enter());
             let socket = factory.bind(*addr).map_err(|source| BindError::Socket {
                 addr: *addr,
                 source,
@@ -361,17 +377,18 @@ impl QuicEndpoint {
                 stopped: AtomicBool::new(false),
             });
             let (cmds, cmds_rx) = mpsc::unbounded_channel();
-            let task = spawn_named(
-                "quic.endpoint",
-                EndpointTask::new(
-                    shared.clone(),
-                    slot.clone(),
-                    factory.clone(),
-                    socket.io,
-                    cmds_rx,
-                )
-                .run(),
+            let mut endpoint = EndpointTask::new(
+                shared.clone(),
+                slot.clone(),
+                factory.clone(),
+                socket.io,
+                cmds_rx,
             );
+            endpoint.reactor = reactor.clone();
+            let task = {
+                let _guard = reactor.as_ref().map(|r| r.io.enter());
+                spawn_named("quic.endpoint", endpoint.run())
+            };
             // SOCK-7: an injected socket has no inode to poll.
             #[cfg(target_os = "linux")]
             if socket.inode.is_some() {
@@ -1551,6 +1568,42 @@ impl Drop for ConnectionSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(zakura_sim))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn isolated_reactor_receives_while_the_application_thread_is_busy() {
+        let reactor = EndpointReactor::start("quic-endpoint").unwrap();
+        let app = std::thread::current().id();
+        let (result, received) = std::sync::mpsc::channel();
+        let (addr, task) = {
+            let _guard = reactor.io.enter();
+            let socket = tokio::net::UdpSocket::from_std({
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_nonblocking(true).unwrap();
+                socket
+            })
+            .unwrap();
+            let addr = socket.local_addr().unwrap();
+            let task = spawn_named("quic.test", async move {
+                let mut buf = [0; 1];
+                socket.recv_from(&mut buf).await.unwrap();
+                result.send((std::thread::current().id(), buf)).unwrap();
+                std::future::pending::<()>().await;
+            });
+            (addr, task)
+        };
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(&[7], addr)
+            .unwrap();
+        // Deliberately withhold the application runtime until the reactor receives.
+        let (thread, buf) = received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(thread, app);
+        assert_eq!(buf, [7]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::net::UdpSocket::bind(addr).unwrap();
+    }
 
     #[test]
     fn dropping_transport_owner_releases_application_reservation() {

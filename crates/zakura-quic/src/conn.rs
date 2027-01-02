@@ -217,6 +217,8 @@ pub struct ConnLoad {
     pub rate_out: Option<u64>,
     /// Current congestion window in bytes (`quinn_proto::PathStats::cwnd`).
     pub cwnd: u64,
+    /// Bytes in flight after the last ACK batch.
+    pub bytes_in_flight: u64,
     /// Stream bytes accepted into quinn-proto's send buffer.
     pub accepted_send_bytes: u64,
     /// The sequence number of the last [`Conn::set_limits`] call the
@@ -260,6 +262,7 @@ impl ConnLoad {
             rate_in: None,
             rate_out: None,
             cwnd: 0,
+            bytes_in_flight: 0,
             accepted_send_bytes: 0,
             limits_applied: 0,
             receive_credit_excess: 0,

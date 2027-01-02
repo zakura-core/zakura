@@ -16,8 +16,33 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+// Private builds scale per-peer credit with the largest body. Keep the
+// stock floors for smaller profiles. Sweep E used 256 and 352 MiB.
+const WINDOW_MIB: (u32, u64) = match option_env!("ZAKURA_PRIVATE_BLOCK_MB") {
+    Some(_) if !cfg!(feature = "private-block-size") => {
+        panic!("ZAKURA_PRIVATE_BLOCK_MB requires --features private-block-size")
+    }
+    Some(size) => match size.as_bytes() {
+        b"8" => (16, 32),
+        b"32" => (32, 44),
+        b"128" => (128, 176),
+        b"256" => (256, 352),
+        _ => panic!("unsupported private block size"),
+    },
+    None => (16, 32),
+};
+
+/// Per-stream receive credit in bytes before service-specific sizing.
+pub const DEFAULT_STREAM_RECEIVE_WINDOW_BYTES: u32 = WINDOW_MIB.0 << 20;
+/// Per-connection send credit in bytes after admission.
+pub const DEFAULT_SEND_WINDOW_BYTES: u64 = WINDOW_MIB.1 << 20;
+
 /// Default initial congestion window in bytes (CTRL-4).
-pub const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 512 * KIB;
+pub const DEFAULT_INITIAL_WINDOW_BYTES: u64 = if WINDOW_MIB.0 >= 128 {
+    2 * MIB
+} else {
+    512 * KIB
+};
 
 /// `quinn-proto`'s default initial window, RFC 9002's
 /// `min(10 × 1200, max(2 × 1200, 14,720))`, which CUBIC keeps when
@@ -57,7 +82,11 @@ pub const SOCKET_DATAGRAM_QUEUE_BYTES: u64 = SOCKET_QUEUE_BYTES as u64;
 pub const DEFAULT_RECEIVE_WINDOW_BYTES: u32 = 32 * MIB as u32;
 
 /// The largest `stream_receive_window_bytes` the QUIC config accepts.
-pub const MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = 256 * MIB;
+pub const MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = if WINDOW_MIB.0 == 256 {
+    512 * MIB
+} else {
+    256 * MIB
+};
 
 /// Congestion controller choice (CTRL-3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,15 +183,15 @@ fn deserialize_receive_window<'de, D: serde::Deserializer<'de>>(
 impl Default for QuicConfig {
     fn default() -> Self {
         Self {
-            recv_buffer_bytes: 7 * MIB as u32,
+            recv_buffer_bytes: if WINDOW_MIB.0 >= 128 { 32 } else { 7 } * MIB as u32,
             send_buffer_bytes: 7 * MIB as u32,
             congestion_controller: CongestionController::Cubic,
             initial_window_bytes: Some(DEFAULT_INITIAL_WINDOW_BYTES),
             min_window_bytes: None,
-            stream_receive_window_bytes: 16 * MIB as u32,
+            stream_receive_window_bytes: DEFAULT_STREAM_RECEIVE_WINDOW_BYTES,
             receive_window_bytes: None,
-            send_window_bytes: 32 * MIB,
-            unsent_low_watermark_bytes: None,
+            send_window_bytes: DEFAULT_SEND_WINDOW_BYTES,
+            unsent_low_watermark_bytes: (WINDOW_MIB.0 >= 128).then_some(2 * MIB),
             ack_frequency: false,
             idle_timeout_secs: 150,
             keep_alive_interval_secs: 10,

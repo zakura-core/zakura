@@ -35,7 +35,7 @@ use crate::{
 pub const WRITE_AHEAD_BYTES: usize = 64 * 1024;
 
 /// The largest write-ahead [`SendStream::set_write_ahead`] accepts (DRV-4).
-pub const MAX_WRITE_AHEAD_BYTES: usize = 256 * 1024;
+pub const MAX_WRITE_AHEAD_BYTES: usize = 1024 * 1024;
 
 /// The least `read` and `read_exact` ask the connection task for (DRV-6).
 /// Every small frame that fits costs no request of its own, and a stream pins
@@ -418,14 +418,46 @@ impl RecvStream {
         }
     }
 
+    /// Read exactly `len` bytes if the next batch contains them all.
+    /// A short batch or EOF returns `None` and leaves all bytes available.
+    /// Only allocate a full frame once its bytes have arrived.
+    pub async fn try_read_batch_exact(&mut self, len: usize) -> Result<Option<Vec<u8>>, ReadError> {
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if !self.fill(len).await? {
+            return Ok(None);
+        }
+        let mut remaining = len;
+        for chunk in &self.buffered {
+            remaining = remaining.saturating_sub(chunk.len());
+            if remaining == 0 {
+                let mut bytes = Vec::with_capacity(len);
+                self.drain_buffered(len, |_, chunk| bytes.extend_from_slice(chunk));
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
     fn copy_out(&mut self, buf: &mut [u8]) -> Option<usize> {
+        self.drain_buffered(buf.len(), |offset, bytes| {
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+        })
+    }
+
+    fn drain_buffered(
+        &mut self,
+        max: usize,
+        mut append: impl FnMut(usize, &[u8]),
+    ) -> Option<usize> {
         let mut read = 0;
-        while read < buf.len() {
+        while read < max {
             let Some(front) = self.buffered.front_mut() else {
                 break;
             };
-            let take = front.len().min(buf.len() - read);
-            buf[read..read + take].copy_from_slice(&front[..take]);
+            let take = front.len().min(max - read);
+            append(read, &front[..take]);
             front.advance(take);
             read += take;
             if front.is_empty() {

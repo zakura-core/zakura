@@ -18,6 +18,51 @@
 
 pub mod windowed;
 
+/// A dedicated I/O thread keeps polling sockets when application workers are busy.
+/// The last endpoint task releases the sender on return, panic or abort.
+/// The reactor thread then drops its runtime outside any async context.
+pub struct DedicatedReactor {
+    /// Enter this runtime when binding sockets or starting their receive loops.
+    pub io: tokio::runtime::Handle,
+    /// Enter the original runtime for application work.
+    pub application: tokio::runtime::Handle,
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+impl DedicatedReactor {
+    /// Start a current-thread runtime on a named thread and wait until it is ready.
+    pub fn start(name: &str) -> std::io::Result<std::sync::Arc<Self>> {
+        let application = tokio::runtime::Handle::current();
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(runtime.handle().clone())).is_ok() {
+                    let _ = runtime.block_on(stopped);
+                }
+            })?;
+        let io = started
+            .recv()
+            .map_err(|_| std::io::Error::other("I/O reactor exited during startup"))??;
+        Ok(std::sync::Arc::new(Self {
+            io,
+            application,
+            _shutdown: shutdown,
+        }))
+    }
+}
+
 #[cfg(not(zakura_sim))]
 pub use tokio::{pin, select};
 

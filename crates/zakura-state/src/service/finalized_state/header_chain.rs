@@ -2434,6 +2434,9 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
+                serving_snapshot::RetainedAncestry::NoLocator { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked })
+                }
                 serving_snapshot::RetainedAncestry::Pruned { walked } => {
                     return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
@@ -2454,7 +2457,7 @@ impl HeaderChainReader {
         path.reverse();
         let finalized_end = target.height.min(snapshot.frontiers.finalized.height);
         // The downward walk stops at the nearest retained locator. Finalized locators
-        // cannot improve that intersection, so they need no database reads.
+        // cannot improve that intersection, so only a walk that reaches the root needs them.
         let mut common_ancestor = path
             .first()
             .copied()
@@ -3170,7 +3173,7 @@ impl HeaderChainRuntime {
         context: &TransitionContext<'_>,
         engine: &HeaderChainEngine,
     ) -> Result<TransitionInput, HeaderChainStoreError> {
-        let retained_checkpoint = retained_checkpoint_headers(engine, &request.event);
+        let headers_are_retained = retained_verified_headers(engine, context, &request.event);
         let expected_version = request.expected_version;
         Ok(match request.event {
             TransitionEvent::InsertHeaders(event) => {
@@ -3232,7 +3235,7 @@ impl HeaderChainRuntime {
                     expected_version,
                     event,
                     facts: HeaderValidationFacts {
-                        validation_leases: if retained_checkpoint {
+                        validation_leases: if headers_are_retained {
                             Vec::new()
                         } else {
                             self.validation_lease_if_needed(engine, parent.hash, context)?
@@ -3247,14 +3250,17 @@ impl HeaderChainRuntime {
                     expected_version,
                     event,
                     facts: HeaderValidationFacts {
-                        validation_leases: self
-                            .validation_lease_if_needed(
+                        validation_leases: if headers_are_retained {
+                            Vec::new()
+                        } else {
+                            self.validation_lease_if_needed(
                                 engine,
                                 before.frontiers.finalized.hash,
                                 context,
                             )?
                             .into_iter()
-                            .collect(),
+                            .collect()
+                        },
                     },
                 }
             }
@@ -6692,6 +6698,36 @@ fn retained_checkpoint_headers(engine: &HeaderChainEngine, event: &TransitionEve
     matches!(event, TransitionEvent::VerifiedChainChanged(event)
         if event.cause == VerifiedChangeCause::CheckpointFinalizedGrow
             && event.new_path.iter().all(|header| engine.graph().header_node(header.hash).is_some()))
+}
+
+// Verified headers already retained in the graph already carry contextual validation,
+// so `project_verified_chain_change` and `project_verified_block_acceptance` never call
+// `validate_full_state_header` and never read a validation lease. We still skip the
+// lease only when no retention reference in `context` needs a lease for authentication.
+fn retained_verified_headers(
+    engine: &HeaderChainEngine,
+    context: &TransitionContext<'_>,
+    event: &TransitionEvent,
+) -> bool {
+    let retention_reference_needs_lease = context.retention_references.iter().any(|reference| {
+        !context
+            .full_state_authority
+            .is_some_and(|authority| authority.authorizes_retention_reference(*reference))
+    });
+    if retention_reference_needs_lease {
+        return false;
+    }
+    match event {
+        TransitionEvent::VerifiedChainChanged(event) => event
+            .new_path
+            .iter()
+            .all(|header| engine.graph().header_node(header.hash).is_some()),
+        TransitionEvent::VerifiedBlockAccepted(event) => event
+            .path
+            .iter()
+            .all(|header| engine.graph().header_node(header.hash).is_some()),
+        _ => false,
+    }
 }
 
 fn authenticated_context_headers(

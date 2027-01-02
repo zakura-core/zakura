@@ -38,14 +38,28 @@ use crate::{
     response::{AnyTx, MinedTx, ParentInputs, ParentUtxos},
     service::{
         finalized_state::ZakuraDb,
-        non_finalized_state::{Chain, NonFinalizedState},
+        non_finalized_state::{Chain, NonFinalizedState, StoredBlockBody},
         read::tip_height,
     },
-    HashOrHeight,
+    ContextuallyVerifiedBlock, HashOrHeight,
 };
 
 #[cfg(feature = "indexer")]
 use crate::request::Spend;
+
+/// Returns the block of `contextual`, and reserves read memory for it if its body is on disk.
+fn chain_block(
+    contextual: &ContextuallyVerifiedBlock,
+    db: &ZakuraDb,
+) -> Result<BlockHandle, AdmissionFailure> {
+    match contextual.body.snapshot() {
+        StoredBlockBody::InMemory(handle) => Ok(handle),
+        // `usize` fits in `u64` on every supported platform.
+        StoredBlockBody::Spilled(spilled) => {
+            db.admit_decoded_block(contextual.serialized_size() as u64, || spilled.load_block())
+        }
+    }
+}
 
 /// Returns the [`Block`] with [`block::Hash`] or
 /// [`Height`], if it exists in the non-finalized `chains` or finalized `db`.
@@ -60,7 +74,7 @@ pub fn any_block<'a, C: AsRef<Chain> + 'a>(
     // check the most efficient alternative first. (`chain` is always in memory,
     // but `db` stores blocks on disk, with a memory cache.)
     if let Some(contextual) = chains.find_map(|c| c.as_ref().block(hash_or_height)) {
-        return Ok(Some(contextual.block.clone()));
+        return chain_block(contextual, db).map(Some);
     }
     db.block(hash_or_height)
 }
@@ -97,8 +111,8 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        let size = contextual.block.zcash_serialized_size();
-        return Ok(Some((contextual.block.clone(), size)));
+        let block = chain_block(contextual, db)?;
+        return Ok(Some((block, contextual.serialized_size())));
     }
     db.block_and_size(hash_or_height)
 }
@@ -128,10 +142,7 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        let bytes = contextual
-            .block
-            .zcash_serialize_to_vec()
-            .expect("serializing a block to a vec cannot fail");
+        let bytes = contextual.load_raw_block();
         return db.retain_serialized_bytes(bytes).map(Some);
     }
     db.raw_block_result(hash_or_height)
@@ -158,7 +169,10 @@ where
     chain
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
-        .map(|contextual| contextual.block.retained_header())
+        .map(|contextual| match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => handle.retained_header(),
+            StoredBlockBody::Spilled(_) => Arc::clone(&contextual.header).into(),
+        })
         .or_else(|| db.block_header(hash_or_height).map(Into::into))
 }
 
@@ -176,7 +190,11 @@ where
         .as_ref()
         .and_then(|chain| chain.as_ref().block(hash_or_height))
     {
-        return Ok(Some(contextual.block.retained_header()));
+        let header = match contextual.body.snapshot() {
+            StoredBlockBody::InMemory(handle) => handle.retained_header(),
+            StoredBlockBody::Spilled(_) => Arc::clone(&contextual.header).into(),
+        };
+        return Ok(Some(header));
     }
     db.block_header_result(hash_or_height)
 }
@@ -425,21 +443,54 @@ fn unspent_ordered_utxo<C>(
 where
     C: AsRef<Chain>,
 {
-    match chain {
-        Some(chain) if chain.as_ref().spent_utxo(&outpoint).is_some() => None,
-        chain => chain
-            .and_then(|chain| chain.as_ref().created_ordered_utxo(&outpoint).cloned())
-            .or_else(|| db.utxo(&outpoint)),
+    match chain.map_or(ChainOutput::Unknown, |chain| {
+        chain_output(chain.as_ref(), &outpoint)
+    }) {
+        ChainOutput::Unspent(utxo) => Some(utxo),
+        ChainOutput::Spent => None,
+        ChainOutput::Unknown => db.utxo(&outpoint),
     }
 }
 
-/// The smallest number of parent inputs read in parallel.
+/// What a non-finalized chain knows about an output.
+enum ChainOutput {
+    /// A block of the chain created the output, and no block of the chain spent it.
+    Unspent(OrderedUtxo),
+    /// A block of the chain spent the output.
+    Spent,
+    /// No block of the chain created or spent the output, so only the database can have it.
+    Unknown,
+}
+
+/// Returns what `chain` knows about `outpoint`.
+fn chain_output(chain: &Chain, outpoint: &transparent::OutPoint) -> ChainOutput {
+    if chain.spent_utxo(outpoint).is_some() {
+        return ChainOutput::Spent;
+    }
+    chain
+        .created_ordered_utxo(outpoint)
+        .map_or(ChainOutput::Unknown, |utxo| {
+            ChainOutput::Unspent(utxo.clone())
+        })
+}
+
+/// The smallest number of parent inputs read from the database in parallel.
 ///
 /// Measured on Mainnet replays: below this, Rayon's overhead outweighs overlapping the reads,
 /// and at 32 a block with 29 transparent inputs was still about 1.3 ms slower than Zebra.
 const MIN_PARALLEL_PARENT_INPUT_READS: usize = 8;
 
-/// The smallest number of parent inputs read on [`PARENT_INPUT_READ_POOL`].
+/// The smallest number of parent inputs looked up in parallel when a non-finalized chain can
+/// answer them. One lookup takes about a microsecond, so fewer do not repay waking the workers.
+const MIN_PARALLEL_CHAIN_INPUT_READS: usize = 1025;
+
+/// Four streaming batches can already run concurrently. Keep their in-memory
+/// scans on the state reader so each batch does not wake the global pool.
+fn parallel_chain_reads(count: usize) -> bool {
+    count >= MIN_PARALLEL_CHAIN_INPUT_READS
+}
+
+/// The smallest number of parent inputs read from the database on [`PARENT_INPUT_READ_POOL`].
 ///
 /// Measured on cold-cache Mainnet replays: from 128 inputs the deeper I/O queue made blocks 2-7%
 /// faster, while sending every parallel read through the wide pool made smaller blocks 1-3%
@@ -481,11 +532,18 @@ enum ParentInputRead {
     Dropped,
     /// The output is not unspent at the parent.
     Missing,
+    /// No non-finalized block created or spent the output, so the database must answer.
+    InDatabase,
     /// Not read, because an earlier input is already known to be missing.
     Skipped,
 }
 
-/// Reads `outpoints` with `lookup`, which returns an output if it is unspent at `parent`.
+/// Reads the outputs at `outpoints` that are unspent at `parent`, from `in_chain` and then, for
+/// the outputs that the non-finalized chain does not know, from `in_database`.
+///
+/// Only the database reads can wait on disk, so their number decides which pool they overlap on.
+/// An outpoint that a non-finalized chain answers costs a map lookup, so those lookups overlap
+/// only when a block has [`MIN_PARALLEL_CHAIN_INPUT_READS`] inputs.
 ///
 /// Returns [`ParentInputs::Missing`] with the first missing input in `outpoints` order, or
 /// [`ParentInputs::Unspent`] if every input was found, retaining only outputs whose locking
@@ -496,8 +554,11 @@ fn read_parent_inputs(
     parent: block::Hash,
     outpoints: &[transparent::OutPoint],
     max_kept_bytes: usize,
-    lookup: impl Fn(&transparent::OutPoint) -> Option<OrderedUtxo> + Sync,
+    in_chain: impl Fn(&transparent::OutPoint) -> ChainOutput + Sync,
+    in_database: impl Fn(&transparent::OutPoint) -> Option<OrderedUtxo> + Sync,
 ) -> ParentInputs {
+    use rayon::prelude::*;
+
     let mut seen = HashSet::with_capacity(outpoints.len());
     let outpoints: Vec<transparent::OutPoint> = outpoints
         .iter()
@@ -509,13 +570,14 @@ fn read_parent_inputs(
     // before the first missing one is still read and the reported input stays first in order.
     let first_missing = AtomicUsize::new(usize::MAX);
     let kept_bytes = AtomicUsize::new(0);
-    let read = |(index, outpoint): (usize, &transparent::OutPoint)| {
-        if index > first_missing.load(Ordering::Relaxed) {
-            return ParentInputRead::Skipped;
-        }
-        let Some(utxo) = lookup(outpoint) else {
-            first_missing.fetch_min(index, Ordering::Relaxed);
-            return ParentInputRead::Missing;
+    let read = |index: usize, output: ChainOutput| {
+        let utxo = match output {
+            ChainOutput::Unspent(utxo) => utxo,
+            ChainOutput::Spent => {
+                first_missing.fetch_min(index, Ordering::Relaxed);
+                return ParentInputRead::Missing;
+            }
+            ChainOutput::Unknown => return ParentInputRead::InDatabase,
         };
         let size = utxo.utxo.output.lock_script.as_raw_bytes().len();
         let fits = kept_bytes
@@ -530,10 +592,39 @@ fn read_parent_inputs(
             ParentInputRead::Dropped
         }
     };
-    let reads: Vec<ParentInputRead> = if outpoints.len() >= MIN_PARALLEL_PARENT_INPUT_READS {
-        use rayon::prelude::*;
-        let read_all = || outpoints.par_iter().enumerate().map(read).collect();
-        let wide_pool = (outpoints.len() >= MIN_WIDE_PARENT_INPUT_READS)
+    let is_skipped = |index: usize| index > first_missing.load(Ordering::Relaxed);
+
+    let read_chain = |(index, outpoint)| {
+        if is_skipped(index) {
+            return ParentInputRead::Skipped;
+        }
+        read(index, in_chain(outpoint))
+    };
+    let mut reads: Vec<ParentInputRead> = if parallel_chain_reads(outpoints.len()) {
+        outpoints.par_iter().enumerate().map(read_chain).collect()
+    } else {
+        outpoints.iter().enumerate().map(read_chain).collect()
+    };
+
+    let unread: Vec<usize> = reads
+        .iter()
+        .enumerate()
+        .filter(|(_, read)| matches!(read, ParentInputRead::InDatabase))
+        .map(|(index, _)| index)
+        .collect();
+    let read_database = |&index: &usize| {
+        if is_skipped(index) {
+            return ParentInputRead::Skipped;
+        }
+        let output = in_database(&outpoints[index]);
+        read(
+            index,
+            output.map_or(ChainOutput::Spent, ChainOutput::Unspent),
+        )
+    };
+    let database_reads: Vec<ParentInputRead> = if unread.len() >= MIN_PARALLEL_PARENT_INPUT_READS {
+        let read_all = || unread.par_iter().map(read_database).collect();
+        let wide_pool = (unread.len() >= MIN_WIDE_PARENT_INPUT_READS)
             .then(|| PARENT_INPUT_READ_POOL.as_ref())
             .flatten();
         match wide_pool {
@@ -541,8 +632,11 @@ fn read_parent_inputs(
             None => read_all(),
         }
     } else {
-        outpoints.iter().enumerate().map(read).collect()
+        unread.iter().map(read_database).collect()
     };
+    for (index, read) in unread.into_iter().zip(database_reads) {
+        reads[index] = read;
+    }
 
     // The map outlives these reads. Reserve buckets only for retained outputs.
     let retained = reads
@@ -558,6 +652,9 @@ fn read_parent_inputs(
             ParentInputRead::Missing => return ParentInputs::Missing(*outpoint),
             // Skipped inputs only follow a missing one, which returns above.
             ParentInputRead::Dropped | ParentInputRead::Skipped => {}
+            ParentInputRead::InDatabase => {
+                unreachable!("the database read replaced every unknown output")
+            }
         }
     }
     ParentInputs::Unspent(Arc::new(ParentUtxos::new(parent, utxos)))
@@ -594,9 +691,13 @@ fn parent_inputs_at_tip(
     outpoints: &[transparent::OutPoint],
 ) -> ParentInputs {
     let read_inputs = |chain: Option<&Arc<Chain>>| {
-        read_parent_inputs(parent, outpoints, MAX_KEPT_PARENT_INPUT_BYTES, |outpoint| {
-            unspent_ordered_utxo(chain, db, *outpoint)
-        })
+        read_parent_inputs(
+            parent,
+            outpoints,
+            MAX_KEPT_PARENT_INPUT_BYTES,
+            |outpoint| chain.map_or(ChainOutput::Unknown, |chain| chain_output(chain, outpoint)),
+            |outpoint| db.utxo(outpoint),
+        )
     };
 
     // The database holds exactly the finalized tip's UTXO set.
@@ -629,7 +730,7 @@ fn parent_inputs_at_tip(
             .blocks
             .values()
             .next()
-            .map(|root| root.block.header().previous_block_hash)
+            .map(|root| root.header.previous_block_hash)
             == Some(finalized_hash)
     } else {
         root_height <= finalized_height
@@ -782,24 +883,59 @@ mod tests {
         )
     }
 
+    #[test]
+    fn stream_batch_scan_keeps_the_first_missing_input_and_limits_parallelism() {
+        for count in [511, 512, 1024, 1025] {
+            let caller = std::thread::current().id();
+            let inputs = outpoints(count);
+            let parallel = count > 1024;
+            assert_eq!(parallel_chain_reads(count), parallel);
+            let result = read_parent_inputs(
+                PARENT,
+                &inputs,
+                usize::MAX,
+                |point| {
+                    if !parallel {
+                        assert_eq!(std::thread::current().id(), caller);
+                    }
+                    match point.index {
+                        70 => ChainOutput::Unknown,
+                        122 => ChainOutput::Spent,
+                        _ => ChainOutput::Unspent(utxo(1)),
+                    }
+                },
+                |_| None,
+            );
+            assert!(matches!(result, ParentInputs::Missing(op) if op == inputs[70]));
+        }
+    }
+
     /// Both parallel paths return every output, and report the first missing input in order.
     #[test]
     fn parallel_reads_keep_outputs_and_input_order() {
         for count in [MIN_PARALLEL_PARENT_INPUT_READS, MIN_WIDE_PARENT_INPUT_READS] {
             let inputs = outpoints(count);
 
-            let ParentInputs::Unspent(utxos) =
-                read_parent_inputs(PARENT, &inputs, usize::MAX, |_| Some(utxo(1)))
-            else {
+            let ParentInputs::Unspent(utxos) = read_parent_inputs(
+                PARENT,
+                &inputs,
+                usize::MAX,
+                |_| ChainOutput::Unknown,
+                |_| Some(utxo(1)),
+            ) else {
                 panic!("every input exists, so {count} inputs are unspent");
             };
             assert_eq!(utxos.len(), count);
 
             let (first, second) = (inputs[count / 2], inputs[count - 1]);
             assert_eq!(
-                read_parent_inputs(PARENT, &inputs, usize::MAX, |outpoint| {
-                    (*outpoint != first && *outpoint != second).then(|| utxo(1))
-                }),
+                read_parent_inputs(
+                    PARENT,
+                    &inputs,
+                    usize::MAX,
+                    |_| ChainOutput::Unknown,
+                    |outpoint| { (*outpoint != first && *outpoint != second).then(|| utxo(1)) }
+                ),
                 ParentInputs::Missing(first),
                 "{count} inputs"
             );
@@ -813,12 +949,22 @@ mod tests {
         let total = inputs.len() * 10;
 
         assert!(matches!(
-            read_parent_inputs(PARENT, &inputs, total, |_| Some(utxo(10))),
+            read_parent_inputs(
+                PARENT,
+                &inputs,
+                total,
+                |_| ChainOutput::Unknown,
+                |_| Some(utxo(10))
+            ),
             ParentInputs::Unspent(_)
         ));
-        let ParentInputs::Unspent(kept) =
-            read_parent_inputs(PARENT, &inputs, total - 1, |_| Some(utxo(10)))
-        else {
+        let ParentInputs::Unspent(kept) = read_parent_inputs(
+            PARENT,
+            &inputs,
+            total - 1,
+            |_| ChainOutput::Unknown,
+            |_| Some(utxo(10)),
+        ) else {
             panic!("all inputs exist even when their scripts exceed the retention budget");
         };
         assert_eq!(kept.len(), inputs.len() - 1);
@@ -831,17 +977,26 @@ mod tests {
                 < total
         );
 
-        let ParentInputs::Unspent(kept) =
-            read_parent_inputs(PARENT, &inputs, 0, |_| Some(utxo(10)))
-        else {
+        let ParentInputs::Unspent(kept) = read_parent_inputs(
+            PARENT,
+            &inputs,
+            0,
+            |_| ChainOutput::Unknown,
+            |_| Some(utxo(10)),
+        ) else {
             panic!("a zero retention budget still checks every input");
         };
         assert!(kept.is_empty());
 
         let missing = inputs[inputs.len() - 1];
         assert_eq!(
-            read_parent_inputs(PARENT, &inputs, 0, |outpoint| (*outpoint != missing)
-                .then(|| utxo(10))),
+            read_parent_inputs(
+                PARENT,
+                &inputs,
+                0,
+                |_| ChainOutput::Unknown,
+                |outpoint| (*outpoint != missing).then(|| utxo(10))
+            ),
             ParentInputs::Missing(missing)
         );
     }
@@ -854,12 +1009,16 @@ mod tests {
         for count in [fitting, fitting + 1] {
             let inputs = outpoints(count);
             let lookups = AtomicUsize::new(0);
-            let ParentInputs::Unspent(kept) =
-                read_parent_inputs(PARENT, &inputs, MAX_KEPT_PARENT_INPUT_BYTES, |_| {
+            let ParentInputs::Unspent(kept) = read_parent_inputs(
+                PARENT,
+                &inputs,
+                MAX_KEPT_PARENT_INPUT_BYTES,
+                |_| ChainOutput::Unknown,
+                |_| {
                     lookups.fetch_add(1, Ordering::Relaxed);
                     Some(utxo(script_len))
-                })
-            else {
+                },
+            ) else {
                 panic!("every parent exists");
             };
             assert_eq!(lookups.load(Ordering::Relaxed), count);
@@ -873,21 +1032,112 @@ mod tests {
     fn repeated_and_later_inputs_are_not_read() {
         let lookups = AtomicUsize::new(0);
         let repeated = vec![outpoints(1)[0]; MIN_WIDE_PARENT_INPUT_READS];
-        read_parent_inputs(PARENT, &repeated, usize::MAX, |_| {
-            lookups.fetch_add(1, Ordering::Relaxed);
-            Some(utxo(1))
-        });
+        read_parent_inputs(
+            PARENT,
+            &repeated,
+            usize::MAX,
+            |_| ChainOutput::Unknown,
+            |_| {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                Some(utxo(1))
+            },
+        );
         assert_eq!(lookups.load(Ordering::Relaxed), 1);
 
         let lookups = AtomicUsize::new(0);
         let inputs = outpoints(MIN_PARALLEL_PARENT_INPUT_READS - 1);
         assert_eq!(
-            read_parent_inputs(PARENT, &inputs, usize::MAX, |_| {
-                lookups.fetch_add(1, Ordering::Relaxed);
-                None
-            }),
+            read_parent_inputs(
+                PARENT,
+                &inputs,
+                usize::MAX,
+                |_| ChainOutput::Unknown,
+                |_| {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            ),
             ParentInputs::Missing(inputs[0])
         );
         assert_eq!(lookups.load(Ordering::Relaxed), 1);
+    }
+
+    /// Reads that a non-finalized chain answers stay on the calling thread. Database reads
+    /// overlap on a pool.
+    #[test]
+    fn only_database_reads_use_a_pool() {
+        let caller = std::thread::current().id();
+        let inputs = outpoints(MIN_WIDE_PARENT_INPUT_READS);
+        let on_caller = |in_database: bool| {
+            let off_caller = AtomicUsize::new(0);
+            let found = || {
+                if std::thread::current().id() != caller {
+                    off_caller.fetch_add(1, Ordering::Relaxed);
+                }
+                utxo(1)
+            };
+            let read = read_parent_inputs(
+                PARENT,
+                &inputs,
+                usize::MAX,
+                |_| {
+                    if in_database {
+                        ChainOutput::Unknown
+                    } else {
+                        ChainOutput::Unspent(found())
+                    }
+                },
+                |_| Some(found()),
+            );
+            assert!(matches!(read, ParentInputs::Unspent(utxos) if utxos.len() == inputs.len()));
+            off_caller.load(Ordering::Relaxed) == 0
+        };
+
+        assert!(on_caller(false));
+        assert!(!on_caller(true));
+    }
+
+    /// The chain and the database each answer their own outputs, and the first missing input in
+    /// order wins, whichever of the two misses it.
+    #[test]
+    fn chain_and_database_reads_combine_in_input_order() {
+        for count in [
+            MIN_PARALLEL_PARENT_INPUT_READS,
+            MIN_PARALLEL_CHAIN_INPUT_READS,
+        ] {
+            let inputs = outpoints(count);
+            let in_chain = |outpoint: &transparent::OutPoint| outpoint.index % 2 == 0;
+            let read = |missing: &[usize]| {
+                let is_missing = |outpoint: &transparent::OutPoint| {
+                    missing.iter().any(|&index| inputs[index] == *outpoint)
+                };
+                read_parent_inputs(
+                    PARENT,
+                    &inputs,
+                    usize::MAX,
+                    |outpoint| match (in_chain(outpoint), is_missing(outpoint)) {
+                        (true, true) => ChainOutput::Spent,
+                        (true, false) => ChainOutput::Unspent(utxo(1)),
+                        (false, _) => ChainOutput::Unknown,
+                    },
+                    |outpoint| {
+                        assert!(!in_chain(outpoint), "the chain answered this output");
+                        (!is_missing(outpoint)).then(|| utxo(2))
+                    },
+                )
+            };
+
+            let ParentInputs::Unspent(utxos) = read(&[]) else {
+                panic!("every input exists");
+            };
+            assert_eq!(utxos.len(), count);
+            for outpoint in &inputs {
+                let script = &utxos.get(outpoint).expect("every input is kept").output;
+                let expected = if in_chain(outpoint) { 1 } else { 2 };
+                assert_eq!(script.lock_script.as_raw_bytes().len(), expected);
+            }
+            assert_eq!(read(&[2, 5]), ParentInputs::Missing(inputs[2]));
+            assert_eq!(read(&[3, 4]), ParentInputs::Missing(inputs[3]));
+        }
     }
 }

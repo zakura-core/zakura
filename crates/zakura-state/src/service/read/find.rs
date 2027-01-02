@@ -83,7 +83,7 @@ where
     // where the finalized tip is above the non-finalized tip,
     // Zebra is receiving a lot of blocks, or this request has been delayed for a long time,
     // so it is acceptable to return either tip.
-    if let Some(block) = chain.and_then(|chain| chain.as_ref().tip_block().map(|b| b.block.clone()))
+    if let Some(block) = chain.and_then(|chain| chain.as_ref().tip_block().map(|b| b.load_block()))
     {
         return Ok(Some(block));
     }

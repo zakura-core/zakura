@@ -63,13 +63,16 @@ const MIB: u64 = 1024 * 1024;
 /// Default mempool cost limit (`80_000_000 B`, matching `zakurad`'s `[mempool] tx_cost_limit`).
 pub const DEFAULT_MEMPOOL_TX_COST_LIMIT_BYTES: u64 = 80_000_000;
 
-/// Default state read parser allowance: `zakura-state`'s 64 data and 4
-/// control read workers plus its 4 chain-tip blocks, each parsing one
-/// maximum-size block (`2 × MAX_BLOCK_BYTES` of raw rows and its decoded
-/// result). `zakurad` passes the state's own value
-/// (`zakura_state::Config::read_parser_bytes`).
+/// State funds the default data workers, four control workers, four block workers,
+/// serving reads and four chain-tip blocks. Each needs raw rows and a decoded block.
+/// The daemon passes the configured value from `zakura_state::Config::read_parser_bytes`.
 pub const DEFAULT_STATE_READ_PARSER_BYTES: u64 =
-    (64 + 4 + 4) * (2 * MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES);
+    (zakura_node_services::block_memory::DEFAULT_DATA_READ_WORKERS as u64
+        + 4
+        + 4
+        + zakura_node_services::block_memory::SERVING_READ_WORKERS as u64
+        + 4)
+        * (2 * MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES);
 
 /// The default `[state] read_result_byte_limit` on the v2 stack, derived from
 /// read concurrency rather than peer count (`02 §4`, decision-10):

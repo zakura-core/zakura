@@ -342,6 +342,24 @@ impl ZakuraDb {
         Ok(block.map(|block| (block.into(), size)))
     }
 
+    /// Reserves read-memory capacity for `serialized_bytes` and admits a decoded block
+    /// returned by `decode` (used by lock-free `pread` of spilled non-finalized blocks).
+    pub(crate) fn admit_decoded_block(
+        &self,
+        serialized_bytes: u64,
+        decode: impl FnOnce() -> Block,
+    ) -> Result<BlockHandle, AdmissionFailure> {
+        let reservation = self
+            .read_capacity
+            .memory
+            .try_reserve(serialized_bytes.saturating_mul(MAX_DECODED_BYTES_PER_WIRE_BYTE))?;
+        let block = self
+            .read_capacity
+            .blocks
+            .try_decode_reserved(reservation, || Some(decode()))?;
+        Ok(block.expect("`decode` returns a block").into())
+    }
+
     /// The block's recorded serialized size, or the largest legal size when the
     /// database has no record for it. Reads reserve memory from this bound.
     fn stored_block_size(&self, height: Height) -> u64 {

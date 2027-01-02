@@ -97,6 +97,7 @@ mod vct;
 pub mod vct_treestate_audit;
 mod zakura_db;
 
+pub(crate) use zakura_db::chain::serialized_block_size;
 pub(crate) use zakura_db::shielded::{update_note_commitment_trees, MAINTAINS_SPROUT_TREE};
 
 pub(crate) use vct::embedded_last_checkpoint_leaf_counts;

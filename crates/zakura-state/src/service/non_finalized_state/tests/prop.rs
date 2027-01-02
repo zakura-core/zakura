@@ -209,7 +209,7 @@ fn forked_equals_pushed_genesis() -> Result<()> {
             if block.height == block::Height(0) {
                 prop_assert_eq!(
                     block
-                        .block
+                        .load_block()
                         .view()
                         .transactions()
                         .flat_map(|t| t.inputs())

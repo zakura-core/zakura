@@ -122,8 +122,9 @@ impl ChainTipBlock {
 
 impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
     fn from(contextually_valid: ContextuallyVerifiedBlock) -> Self {
+        let block = contextually_valid.load_block();
         let ContextuallyVerifiedBlock {
-            block,
+            header,
             hash,
             height,
             transaction_hashes,
@@ -133,10 +134,10 @@ impl From<ContextuallyVerifiedBlock> for ChainTipBlock {
         Self {
             hash,
             height,
-            time: block.header().time,
+            time: header.time,
             transactions: block.transactions().collect(),
             transaction_hashes,
-            previous_block_hash: block.header().previous_block_hash,
+            previous_block_hash: header.previous_block_hash,
         }
     }
 }
@@ -582,10 +583,11 @@ impl ChainTipChange {
     /// If a lot of blocks are committed at the same time,
     /// the change will skip some blocks, and return a [`Reset`].
     #[instrument(
+        level = "trace",
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub async fn wait_for_tip_change(&mut self) -> Result<TipAction, watch::error::RecvError> {
         let block = self.tip_block_change().await?;
@@ -610,7 +612,7 @@ impl ChainTipChange {
         skip(self),
         fields(
             last_change_hash = ?self.last_change_hash,
-            network = ?self.network,
+            network = %self.network,
         ))]
     pub fn last_tip_change(&mut self) -> Option<TipAction> {
         let block = self.latest_chain_tip.with_chain_tip_block(|block| {
@@ -671,6 +673,19 @@ impl ChainTipChange {
     ) -> Option<(block::HeightDiff, block::Height)> {
         self.latest_chain_tip
             .estimate_distance_to_network_chain_tip(&self.network)
+    }
+
+    /// A sibling replacement must not skip a change to the next block's rules.
+    pub fn rules_change_after(&self, height: block::Height) -> bool {
+        let Ok(next) = height.next() else { return true };
+        NetworkUpgrade::is_activation_height(&self.network, next)
+            || self
+                .network
+                .is_temporary_orchard_disabling_soft_fork_activation_height(next)
+            || self.network.recovery_active(height) != self.network.recovery_active(next)
+            || self.network.orchard_closed_by_recovery(height)
+                != self.network.orchard_closed_by_recovery(next)
+            || self.shielded_pool_freezes.is_freeze_height(next)
     }
 
     /// Return an action based on `block` and the last change we returned.

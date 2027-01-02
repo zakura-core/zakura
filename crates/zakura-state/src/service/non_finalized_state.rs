@@ -31,9 +31,14 @@ use crate::{
 };
 
 mod backup;
+mod body_spill;
+pub(crate) use body_spill::{
+    BlockShieldedNullifiers, SpillStore, StoredBlockBody, StoredBlockBodyCell,
+    NON_FINALIZED_IN_MEMORY_BODY_DEPTH,
+};
+
 mod chain;
 mod proposal_results;
-mod shared_map;
 
 #[cfg(test)]
 pub(crate) use backup::MIN_DURATION_BETWEEN_BACKUP_UPDATES;
@@ -52,7 +57,7 @@ pub use chain::{
 };
 pub(crate) use chain::{Chain, SpendingTransactionId};
 use proposal_results::{NotPrepared, PreparedProposal, ProposalResults};
-pub(crate) use shared_map::SharedMap;
+pub(crate) use zakura_node_services::shared_map::SharedMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContextualMetrics {
@@ -222,8 +227,7 @@ impl NonFinalizedState {
     ///
     /// This method performs blocking I/O and should only be called from a blocking context.
     pub(crate) fn write_to_backup(&self, backup_dir_path: &Path) {
-        let backup_blocks: HashMap<block::Hash, PathBuf> =
-            backup::list_backup_dir_entries(backup_dir_path).collect();
+        let backup_blocks = backup::list_backup_dir_entries(backup_dir_path);
         backup::update_non_finalized_state_backup(backup_dir_path, self, backup_blocks);
     }
 
@@ -342,6 +346,15 @@ impl NonFinalizedState {
                 .zip(other.chain_set.iter())
                 .all(|(self_chain, other_chain)| self_chain.eq_internal_state(other_chain))
             && self.network == other.network
+    }
+
+    /// Builds the read indexes that committing blocks to the chains deferred.
+    ///
+    /// Published snapshots share these indexes, so this also builds them for current readers.
+    pub(crate) fn build_deferred_indexes(&self) {
+        for chain in self.chain_iter() {
+            chain.build_deferred_indexes();
+        }
     }
 
     /// Returns an iterator over the non-finalized chains, with the best chain first.
@@ -784,7 +797,7 @@ impl NonFinalizedState {
             .first()
             .ok_or(ReconsiderError::InvalidatedBlocksEmpty)?;
 
-        let root_parent_hash = invalidated_root.block.header().previous_block_hash;
+        let root_parent_hash = invalidated_root.header.previous_block_hash;
 
         // If the parent is the tip of the finalized_state we create a new chain and insert it
         // into the non finalized state
@@ -802,6 +815,7 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
+            .with_body_spill_dir(finalized_state.path().to_owned())
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
             .building_recovery_trees(finalized_state, finalized_tip_height);
             Arc::new(chain)
@@ -889,6 +903,7 @@ impl NonFinalizedState {
                 finalized_state.history_tree(),
                 finalized_state.finalized_value_pool(),
             )
+            .with_body_spill_dir(finalized_state.path().to_owned())
             .skipping_transparent_address_index(finalized_state.skips_transparent_indexes())
             .building_recovery_trees(finalized_state, finalized_tip_height))
         })();
@@ -967,46 +982,74 @@ impl NonFinalizedState {
             )?;
         }
 
-        let transparent_spend_start = Instant::now();
-        let spent_utxos = match cached_spends {
-            Some(spent_utxos) => Ok(spent_utxos),
-            None => check::utxo::transparent_spend(&prepared, Some(&new_chain), finalized_state)
-                .map(Arc::new),
+        let check_spends = || {
+            let start = Instant::now();
+            let spends = match cached_spends {
+                Some(spent_utxos) => {
+                    let value_balances = check::utxo::transaction_value_balances(
+                        prepared.block.view(),
+                        &spent_utxos,
+                    );
+                    Ok((spent_utxos, value_balances))
+                }
+                None => check::utxo::transparent_spend_and_value_balances(
+                    &prepared,
+                    Some(&new_chain),
+                    finalized_state,
+                ),
+            };
+            (spends, start.elapsed())
         };
-        contextual_metrics.record_duration(
-            "state.contextual.transparent_spend.duration_seconds",
-            "state.contextual.mined.transparent_spend.duration_seconds",
-            transparent_spend_start.elapsed(),
-        );
-        let spent_utxos = spent_utxos?;
-
         // Reads from disk
-        let shielded_anchor_start = Instant::now();
-        let shielded_anchors =
-            check::anchors::block_sapling_orchard_ironwood_anchors_refer_to_final_treestates(
+        let check_shielded_anchors = || {
+            let start = Instant::now();
+            let result =
+                check::anchors::block_sapling_orchard_ironwood_anchors_refer_to_final_treestates(
+                    finalized_state,
+                    &new_chain,
+                    &prepared,
+                );
+            (result, start.elapsed())
+        };
+        // Reads from disk
+        let fetch_sprout_treestates = || {
+            let start = Instant::now();
+            let treestates = check::anchors::block_fetch_sprout_final_treestates(
                 finalized_state,
                 &new_chain,
                 &prepared,
             );
+            (treestates, start.elapsed())
+        };
+
+        // Each of these visits every transaction and only reads the parent chain, so run them in
+        // parallel. An invalid spend still takes precedence over an invalid anchor.
+        let (
+            (spends, spends_duration),
+            (
+                (shielded_anchors, shielded_anchors_duration),
+                (sprout_final_treestates, sprout_fetch_duration),
+            ),
+        ) = rayon::join(check_spends, || {
+            rayon::join(check_shielded_anchors, fetch_sprout_treestates)
+        });
+        contextual_metrics.record_duration(
+            "state.contextual.transparent_spend.duration_seconds",
+            "state.contextual.mined.transparent_spend.duration_seconds",
+            spends_duration,
+        );
         contextual_metrics.record_duration(
             "state.contextual.shielded_anchors.duration_seconds",
             "state.contextual.mined.shielded_anchors.duration_seconds",
-            shielded_anchor_start.elapsed(),
-        );
-        shielded_anchors?;
-
-        // Reads from disk
-        let sprout_anchor_fetch_start = Instant::now();
-        let sprout_final_treestates = check::anchors::block_fetch_sprout_final_treestates(
-            finalized_state,
-            &new_chain,
-            &prepared,
+            shielded_anchors_duration,
         );
         contextual_metrics.record_duration(
             "state.contextual.sprout_anchor_fetch.duration_seconds",
             "state.contextual.mined.sprout_anchor_fetch.duration_seconds",
-            sprout_anchor_fetch_start.elapsed(),
+            sprout_fetch_duration,
         );
+        let (spent_utxos, transaction_value_balances) = spends?;
+        shielded_anchors?;
 
         // Quick check that doesn't read from disk
         let contextual_block_start = Instant::now();
@@ -1015,20 +1058,29 @@ impl NonFinalizedState {
         let auth_data_root = prepared.auth_data_root;
         let transaction_count = prepared.block.view().transactions().len();
         let spent_utxo_count = spent_utxos.len();
-        let contextual = ContextuallyVerifiedBlock::with_block_and_shared_spent_utxos(
-            &self.network,
-            prepared,
-            spent_utxos,
-        )
-        .map_err(|value_balance_error| {
-            ValidateContextError::CalculateBlockChainValueChange {
-                value_balance_error,
-                height,
-                block_hash,
-                transaction_count,
-                spent_utxo_count,
-            }
-        });
+        let contextual = prepared
+            .block
+            .chain_value_pool_change_from_transaction_balances(
+                &self.network,
+                transaction_value_balances,
+                prepared.deferred_pool_balance_change,
+            )
+            .map(|chain_value_pool_change| {
+                ContextuallyVerifiedBlock::with_chain_value_pool_change(
+                    prepared,
+                    spent_utxos,
+                    chain_value_pool_change,
+                )
+            })
+            .map_err(
+                |value_balance_error| ValidateContextError::CalculateBlockChainValueChange {
+                    value_balance_error,
+                    height,
+                    block_hash,
+                    transaction_count,
+                    spent_utxo_count,
+                },
+            );
         contextual_metrics.record_duration(
             "state.contextual.block_construction.duration_seconds",
             "state.contextual.mined.block_construction.duration_seconds",
@@ -1117,12 +1169,13 @@ impl NonFinalizedState {
 
             // The header commits to its body's authorizing data and to its parent's chain
             // history, and the proposal's header committed to a different block, so this is
-            // checked again for the solved one.
+            // checked again for the solved one. The solved block's verifier supplies the root of its
+            // own authorizing data, as on the ordinary path.
             check::block_commitment_is_valid_for_chain_history(
                 solved.block.clone(),
                 &self.network,
                 &parent_history_tree,
-                None,
+                solved.auth_data_root,
             )?;
 
             let proposal = prepared_chain
@@ -1201,11 +1254,11 @@ impl NonFinalizedState {
         let mut chain_push_result = None;
 
         // Clone function arguments for different threads
-        let block = contextual.block.clone();
+        let block = contextual.load_block();
         let network = new_chain.network();
         let history_tree = new_chain.history_block_commitment_tree();
 
-        let block2 = contextual.block.clone();
+        let block2 = block.clone();
         let height = contextual.height;
         let transaction_hashes = contextual.transaction_hashes.clone();
 
@@ -1317,7 +1370,7 @@ impl NonFinalizedState {
         hash: block::Hash,
     ) -> Option<zakura_node_services::block_memory::BlockHandle> {
         self.chain_iter()
-            .find_map(|chain| chain.block(hash.into()).map(|block| block.block.clone()))
+            .find_map(|chain| chain.block(hash.into()).map(|block| block.load_block()))
     }
 
     /// Returns the first chain satisfying the given predicate.
@@ -1345,6 +1398,21 @@ impl NonFinalizedState {
             .iter()
             .rev()
             .find_map(|chain| chain.created_utxo(outpoint))
+    }
+
+    /// Returns the outputs that each block in `hashes` created, for the blocks in any chain.
+    pub(crate) fn block_outputs(
+        &self,
+        hashes: &[block::Hash],
+    ) -> Vec<Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>> {
+        hashes
+            .iter()
+            .filter_map(|hash| {
+                self.chain_iter()
+                    .find_map(|chain| chain.block((*hash).into()))
+            })
+            .map(|block| block.new_outputs.clone())
+            .collect()
     }
 
     /// Returns the tip of the best chain.

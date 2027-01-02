@@ -1323,8 +1323,7 @@ fn precious_block_follows_the_preferred_tip() {
         .unwrap()
         .block(root_hash.into())
         .unwrap()
-        .block
-        .clone();
+        .load_block();
     for commitment in [3, 4, 5] {
         let sibling = root
             .make_fake_child()
@@ -1434,8 +1433,7 @@ fn precious_block_preference_is_dropped_with_an_evicted_tip() {
         .unwrap()
         .block(root_hash.into())
         .unwrap()
-        .block
-        .clone();
+        .load_block();
     let branch = root
         .make_fake_child()
         .set_work(1)

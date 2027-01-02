@@ -333,9 +333,9 @@ async fn wait_for_decoded_payload_release(
     );
 }
 
-/// Cloned service reads and native range reads share the database's live worker cap.
+/// An occupied data worker blocks ordinary reads while range and control reads continue.
 #[tokio::test(flavor = "multi_thread")]
-async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
+async fn range_and_control_reads_progress_after_a_data_caller_drops() {
     use crate::{request::TimedSpan, ReadRequest, ReadResponse};
     use std::sync::atomic::{AtomicBool, Ordering};
     use zakura_chain::{diagnostic::CodeTimer, serialization::ZcashSerialize};
@@ -402,6 +402,15 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
         panic!("the control read returns the stored tip")
     };
     assert_eq!((height, hash), (Height(0), genesis.hash()));
+    let frontier = timeout(
+        Duration::from_secs(1),
+        read.clone()
+            .oneshot(ReadRequest::RetainedHeaderFrontier { hash }),
+    )
+    .await
+    .expect("header admission must progress while the data worker stays occupied")
+    .unwrap();
+    assert!(matches!(frontier, ReadResponse::RetainedHeaderFrontier(_)));
     assert!(active.load(Ordering::SeqCst));
     assert_eq!(workers.slots.available_permits(), 0);
 
@@ -420,12 +429,9 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
     let mut range_reader = read.clone();
     let range_read = range_reader.read_owned_block_range(Height(0), 1, u32::MAX, (), |_| false);
     tokio::pin!(range_read);
-    assert!(
-        timeout(Duration::from_millis(100), &mut range_read)
-            .await
-            .is_err(),
-        "owned range reads must wait for the shared worker slot"
-    );
+    let early = timeout(limit, &mut range_read)
+        .await
+        .expect("range workers are independent");
     assert!(active.load(Ordering::SeqCst));
     assert_eq!(workers.slots.available_permits(), 0);
 
@@ -435,11 +441,7 @@ async fn read_workers_are_shared_with_owned_ranges_after_caller_drop() {
         panic!("the admitted read returns the stored genesis block")
     };
     assert_eq!(block.hash(), genesis.hash());
-    let (blocks, ()) = timeout(limit, range_read)
-        .await
-        .unwrap()
-        .unwrap()
-        .into_parts();
+    let (blocks, ()) = early.unwrap().into_parts();
     assert_eq!(
         blocks,
         vec![(Height(0), genesis.zcash_serialize_to_vec().unwrap())]
@@ -1003,8 +1005,7 @@ fn prepared_relay_preflight_authorizes_a_selected_tip_child() {
         .non_finalized
         .best_tip_block()
         .expect("the test state has a best tip")
-        .block
-        .clone();
+        .load_block();
     let child = best
         .make_fake_child()
         .set_block_commitment(fixture.best_chain_commitment());
@@ -4534,6 +4535,38 @@ async fn assert_precious_block_request(header_runtime: bool) {
     wait_for_idle_writer(&state, limit).await;
 }
 
+/// Publishing a block releases its outputs from the sent-block cache, because the published
+/// state then answers `AwaitUtxo` for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn published_blocks_answer_await_utxo_without_the_sent_block_cache() {
+    let _init_guard = zakura_test::init();
+    let limit = Duration::from_secs(10);
+    let network = Network::new_regtest(Default::default());
+    let crate::InitializedState { mut state, .. } =
+        StateService::new(Config::ephemeral(), &network, Height::MAX, 0)
+            .await
+            .unwrap();
+    let block = commit_precious_siblings(&mut state, limit)
+        .await
+        .swap_remove(0)
+        .prepare();
+    state.drain_non_finalized_write_updates();
+
+    let sent = &state.non_finalized_block_write_sent_hashes;
+    assert!(sent.contains(&block.hash));
+    let (outpoint, output) = block
+        .new_outputs
+        .iter()
+        .next()
+        .expect("the block creates outputs");
+    assert_eq!(sent.utxo(outpoint), None);
+    let response = timeout(limit, state.call(Request::AwaitUtxo(*outpoint)))
+        .await
+        .expect("the published state has the output")
+        .unwrap();
+    assert_eq!(response, Response::Utxo(output.utxo.clone()));
+}
+
 /// Commits a regtest genesis block and its child to the finalized state, then two equal-work
 /// children of that child to the non-finalized state.
 ///
@@ -5171,6 +5204,64 @@ async fn local_sibling_commits_survive_a_delayed_announcement_consumer() {
         ));
     }
     assert!(futures::poll!(Box::pin(announcements.recv(true))).is_pending());
+}
+
+/// Review only: a request for an output of an invalidated block, made before the block is
+/// reconsidered. 0751032042 answers it at once from the sent-block cache.
+/// A block that waits for an output of an invalidated block verifies when the operator
+/// reconsiders that block.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconsidered_block_answers_waiting_utxo_requests() {
+    let _init_guard = zakura_test::init();
+    let limit = Duration::from_secs(10);
+    let chain = v4_coinbase_mainnet_chain();
+    let mut state = state_with_finalized_parent(&chain).await;
+    let block = chain[2].clone().prepare();
+    let (outpoint, output) = block
+        .new_outputs
+        .iter()
+        .next()
+        .expect("a coinbase transaction has an output");
+    let (outpoint, output, hash) = (*outpoint, output.utxo.clone(), block.hash);
+    timeout(
+        limit,
+        state.queue_and_commit_to_non_finalized_state(block, None),
+    )
+    .await
+    .expect("the block commits in time")
+    .expect("the write task answers")
+    .expect("the block is valid");
+
+    let state = Buffer::new(BoxService::new(state), 10);
+    timeout(limit, state.clone().oneshot(Request::InvalidateBlock(hash)))
+        .await
+        .expect("the invalidation ends in time")
+        .expect("the block is in the chain");
+    let mut waiting = tokio::spawn(state.clone().oneshot(Request::AwaitUtxo(outpoint)));
+    assert!(
+        timeout(Duration::from_secs(1), &mut waiting).await.is_err(),
+        "no block has the output"
+    );
+
+    timeout(limit, state.clone().oneshot(Request::ReconsiderBlock(hash)))
+        .await
+        .expect("the reconsideration ends in time")
+        .expect("the block was invalidated");
+    // The service reads the write task's updates when it gets its next request.
+    state
+        .clone()
+        .ready()
+        .await
+        .expect("the state runs")
+        .call(Request::Tip)
+        .await
+        .expect("the state has a tip");
+    let response = timeout(limit, waiting)
+        .await
+        .expect("the reconsidered block answers the request")
+        .expect("the request does not panic")
+        .expect("the request succeeds");
+    assert_eq!(response, Response::Utxo(output));
 }
 
 /// A read whose caller stopped polling it must not keep the slot that its turn grants.

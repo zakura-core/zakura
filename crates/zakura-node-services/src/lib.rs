@@ -9,6 +9,7 @@ pub mod header_chain;
 pub mod mempool;
 pub mod prune_cadence;
 pub mod service_traits;
+pub mod shared_map;
 pub mod sync_lifecycle;
 pub mod task;
 

@@ -1,16 +1,17 @@
-//! Hash indexes shared between independent chain snapshots.
+//! Hash indexes shared between independent snapshots.
 
 use std::{
-    collections::{hash_map::RandomState, HashMap},
     hash::{BuildHasher, Hash},
     sync::Arc,
 };
+
+use zakura_rt::collections::{hash_map::RandomState, HashMap};
 
 #[cfg(test)]
 mod tests;
 
 /// The number of hash partitions in a [`SharedMap`]. Writes copy only touched partitions.
-pub(super) const PARTITIONS: usize = 256;
+pub const PARTITIONS: usize = 256;
 
 /// The number of partition groups. A snapshot shares all of them through one pointer, and a
 /// write copies the group list and the touched group: two lists of 16 pointers, instead of
@@ -32,7 +33,7 @@ type Group<K, V> = Arc<[Partition<K, V>; PARTITIONS_PER_GROUP]>;
 /// Insertions replace existing values and return the previous value.
 /// Equality compares contents; iteration order is unspecified.
 #[derive(Clone, Debug)]
-pub(crate) struct SharedMap<K, V> {
+pub struct SharedMap<K, V> {
     // Clones must keep this seed so each key stays in the same partition.
     partition_hasher: RandomState,
     /// The partitions, in groups of consecutive partition indexes.
@@ -82,40 +83,44 @@ impl<K: Eq + Hash, V> SharedMap<K, V> {
             .expect("a partition index fits in usize")
     }
 
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+    /// The value stored for `key`.
+    pub fn get(&self, key: &K) -> Option<&V> {
         self.partition(self.partition_index(key)).get(key)
     }
 
-    pub(crate) fn contains_key(&self, key: &K) -> bool {
+    /// Whether `key` has a value.
+    pub fn contains_key(&self, key: &K) -> bool {
         self.get(key).is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    /// How many entries the map holds.
+    pub fn len(&self) -> usize {
         self.len
     }
 
     /// Returns how many partitions `self` and `other` share without a copy.
-    #[cfg(test)]
-    pub(crate) fn shared_partitions(&self, other: &Self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shared_partitions(&self, other: &Self) -> usize {
         self.partitions()
             .zip(other.partitions())
             .filter(|(mine, theirs)| Arc::ptr_eq(mine, theirs))
             .count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether the map holds no entry.
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    /// Every entry, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.partitions().flat_map(|partition| partition.iter())
     }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> SharedMap<K, V> {
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    /// Stores `value` for `key`, and returns the value it replaces.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let partition = self.partition_index(&key);
         let previous = self.partition_mut(partition).insert(key, value);
         if previous.is_none() {
@@ -124,29 +129,31 @@ impl<K: Eq + Hash + Clone, V: Clone> SharedMap<K, V> {
         previous
     }
 
-    /// Removes the entries in partition `partition` that `keep` rejects.
-    ///
-    /// Copies a shared partition only if it has an entry to remove.
-    pub(crate) fn retain_partition(
-        &mut self,
-        partition: usize,
-        mut keep: impl FnMut(&K, &V) -> bool,
-    ) {
-        if self
-            .partition(partition)
-            .iter()
-            .all(|(key, value)| keep(key, value))
-        {
-            return;
+    /// The value stored for `key`, for a write.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let partition = self.partition_index(key);
+        // Avoid copying a shared partition when the key is absent.
+        if !self.partition(partition).contains_key(key) {
+            return None;
         }
-        let entries = self.partition_mut(partition);
-        let before = entries.len();
-        entries.retain(|key, value| keep(key, value));
-        let removed = before - entries.len();
-        self.len -= removed;
+        self.partition_mut(partition).get_mut(key)
     }
 
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+    /// The value stored for `key`, for a write, after storing the default
+    /// one if there was none.
+    pub fn get_mut_or_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if !self.contains_key(&key) {
+            self.insert(key.clone(), V::default());
+        }
+        self.get_mut(&key)
+            .expect("the line above stores a value if there was none")
+    }
+
+    /// Removes `key`, and returns its value.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         let partition = self.partition_index(key);
         // Avoid copying a shared partition when the key is absent.
         if !self.partition(partition).contains_key(key) {
@@ -182,7 +189,7 @@ impl<K: Eq + Hash + Clone, V: Clone> FromIterator<(K, V)> for SharedMap<K, V> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl<K: Eq + Hash, V> std::ops::Index<&K> for SharedMap<K, V> {
     type Output = V;
 

@@ -14,6 +14,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     block::{self, ChainHistoryMmrRootHash},
     block_info::BlockInfo,
+    diagnostic::task::WaitForPanics,
     ironwood, orchard, sapling,
     serialization::DateTime32,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
@@ -30,9 +31,11 @@ use zakura_chain::work::difficulty::{CompactDifficulty, U256};
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos, RecoveryTreeState},
+    service::{
+        non_finalized_state::NON_FINALIZED_IN_MEMORY_BODY_DEPTH,
+        read::{AddressUtxos, ChainTipInfo, PqKeyUtxos, RecoveryTreeState},
+    },
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
-    MAX_BLOCK_REORG_HEIGHT,
 };
 
 #[cfg(test)]
@@ -215,7 +218,9 @@ pub struct ParentUtxos {
     /// The default value has an all-zero hash and no outputs, so it never answers a lookup.
     parent: block::Hash,
     /// The retained outputs, with the index of the transaction that created each one.
-    utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    ///
+    /// A committed block that spends exactly these outputs keeps this map.
+    utxos: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
 }
 
 impl Default for ParentUtxos {
@@ -233,7 +238,10 @@ impl ParentUtxos {
         parent: block::Hash,
         utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     ) -> Self {
-        Self { parent, utxos }
+        Self {
+            parent,
+            utxos: Arc::new(utxos),
+        }
     }
 
     /// Creates outputs for a mocked parent input check.
@@ -264,6 +272,11 @@ impl ParentUtxos {
         self.utxos.get(outpoint)
     }
 
+    /// Returns every retained output, without copying them.
+    pub(crate) fn shared(&self) -> &Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>> {
+        &self.utxos
+    }
+
     /// Returns the number of retained outputs.
     pub fn len(&self) -> usize {
         self.utxos.len()
@@ -272,6 +285,57 @@ impl ParentUtxos {
     /// Returns `true` if no outputs were retained.
     pub fn is_empty(&self) -> bool {
         self.utxos.is_empty()
+    }
+
+    /// Combines multiple [`ParentUtxos`] maps that the state verified unspent at the
+    /// exact same `parent` hash. Returns `None` if `parts` is empty or any map names a
+    /// different parent.
+    pub fn merge_same_parent(parent: block::Hash, parts: &[Arc<Self>]) -> Option<Arc<Self>> {
+        if parts.is_empty() || parts.iter().any(|p| p.parent != parent) {
+            return None;
+        }
+        let cap: usize = parts.iter().map(|p| p.utxos.len()).sum();
+        let mut merged = HashMap::with_capacity(cap);
+        for part in parts {
+            for (&outpoint, ordered) in part.utxos.iter() {
+                merged.insert(outpoint, ordered.clone());
+            }
+        }
+        Some(Arc::new(Self::new(parent, merged)))
+    }
+}
+
+/// Incremental builder that combines multiple [`ParentUtxos`] maps verified by `zakura-state`
+/// against the exact same `parent` hash, avoiding a final-stripe merge spike.
+#[derive(Debug)]
+pub struct ParentUtxosMerger {
+    parent: block::Hash,
+    utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+}
+
+impl ParentUtxosMerger {
+    /// Starts an empty merger bound strictly to `parent`.
+    pub fn new(parent: block::Hash, capacity: usize) -> Self {
+        Self {
+            parent,
+            utxos: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Absorbs every UTXO from a state-verified `part` if its parent matches `self.parent`.
+    pub fn extend_same_parent(&mut self, part: &ParentUtxos) -> bool {
+        if part.parent != self.parent {
+            return false;
+        }
+        for (&outpoint, ordered) in part.utxos.iter() {
+            self.utxos.insert(outpoint, ordered.clone());
+        }
+        true
+    }
+
+    /// Consumes the merger into a shared [`ParentUtxos`], or `None` if empty.
+    pub fn finish(self) -> Option<Arc<ParentUtxos>> {
+        (!self.utxos.is_empty()).then(|| Arc::new(ParentUtxos::new(self.parent, self.utxos)))
     }
 }
 
@@ -358,22 +422,20 @@ impl MinedTx {
     }
 }
 
-/// How many non-finalized block references to buffer in
-/// [`NonFinalizedBlocksListener`] before blocking sends.
+/// How many non-finalized blocks to buffer in [`NonFinalizedBlocksListener`]
+/// before blocking sends.
+///
+/// The chains share the bodies of this many of their newest blocks. The buffer
+/// has its own copy of an older body, which was read from disk, so a larger
+/// buffer could hold most of a full non-finalized state in memory.
 ///
 /// # Correctness
 ///
-/// This should be large enough to typically avoid blocking the sender when the
-/// non-finalized state is full so that the [`NonFinalizedBlocksListener`]
-/// reliably receives updates whenever the non-finalized state changes.
-///
-/// If the buffer does fill, sends apply backpressure (the sender awaits a free
+/// If the buffer fills, sends apply backpressure (the sender awaits a free
 /// slot) rather than dropping blocks, so the listener still receives every
 /// block once the consumer catches up.
-// `MAX_BLOCK_REORG_HEIGHT` is a small `u32` constant (the reorg limit), so
-// widening it to `usize` and doubling it cannot overflow on any supported
-// platform.
-const NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE: usize = 2 * MAX_BLOCK_REORG_HEIGHT as usize;
+// This small constant fits in `usize` on every supported platform.
+const NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE: usize = NON_FINALIZED_IN_MEMORY_BODY_DEPTH as usize;
 
 /// A listener for changes in the non-finalized state.
 #[derive(Clone, Debug)]
@@ -405,30 +467,34 @@ impl NonFinalizedBlocksListener {
         non_finalized_state: &'a NonFinalizedState,
         take_cond: impl Fn(&&ContextuallyVerifiedBlock) -> bool + Copy + 'a,
     ) -> Result<(), tokio::sync::mpsc::error::SendError<NonFinalizedBlock>> {
-        let new_blocks = non_finalized_state
-            .chain_iter()
-            .flat_map(move |chain| {
-                // Take blocks from the chain in reverse height order until we
-                // reach a block the listener already has, then restore
-                // ascending height order.
-                let mut blocks: Vec<_> = chain
-                    .blocks
-                    .values()
-                    .rev()
-                    .map(Arc::as_ref)
-                    .take_while(take_cond)
-                    .collect();
-                blocks.reverse();
-                blocks
-            })
-            .map(|cv_block| NonFinalizedBlock {
-                hash: cv_block.hash,
-                block: cv_block.block.clone(),
-                receipt_order: cv_block.receipt_order,
-            });
+        let new_blocks = non_finalized_state.chain_iter().flat_map(move |chain| {
+            // Take blocks from the chain in reverse height order until we
+            // reach a block the listener already has, then restore
+            // ascending height order.
+            let mut blocks: Vec<_> = chain
+                .blocks
+                .values()
+                .rev()
+                .map(Arc::as_ref)
+                .take_while(take_cond)
+                .collect();
+            blocks.reverse();
+            blocks
+        });
 
-        for new_block_with_hash in new_blocks {
-            sender.send(new_block_with_hash).await?;
+        for cv_block in new_blocks {
+            // Reading a spilled body blocks the thread.
+            let body = cv_block.body_cell();
+            let block = tokio::task::spawn_blocking(move || body.load_block())
+                .wait_for_panics()
+                .await;
+            sender
+                .send(NonFinalizedBlock {
+                    hash: cv_block.hash,
+                    block,
+                    receipt_order: cv_block.receipt_order,
+                })
+                .await?;
         }
 
         Ok(())

@@ -16,7 +16,12 @@ use zakura_state::SemanticallyVerifiedBlock;
 use super::PreparedCandidateSource;
 
 const SERVER_MAX_ENTRIES: usize = 24;
-const SERVER_MAX_BYTES: usize = 48 * 1024 * 1024;
+// Retained size charges two serialized copies plus indexes for each template.
+const SERVER_MAX_BYTES: usize = if zakura_chain::block::MAX_BLOCK_BYTES >= 32_000_000 {
+    1024 * 1024 * 1024
+} else {
+    48 * 1024 * 1024
+};
 const PROPOSAL_MAX_ENTRIES: usize = 8;
 const PROPOSAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -269,14 +274,14 @@ impl PreparedCandidateSource {
     /// This source's partition index, which is also the lookup order.
     fn index(self) -> usize {
         match self {
-            Self::ServerTemplate => 0,
+            Self::ServerTemplate | Self::SpeculativeTemplate => 0,
             Self::ClientProposal => 1,
         }
     }
 
     fn metric_label(self) -> &'static str {
         match self {
-            Self::ServerTemplate => "server_template",
+            Self::ServerTemplate | Self::SpeculativeTemplate => "server_template",
             Self::ClientProposal => "client_proposal",
         }
     }
@@ -457,7 +462,10 @@ mod tests {
         let network = Network::Mainnet;
         let cache = PreparedCandidateCache::default();
         let other = match filled {
-            PreparedCandidateSource::ServerTemplate => PreparedCandidateSource::ClientProposal,
+            PreparedCandidateSource::ServerTemplate
+            | PreparedCandidateSource::SpeculativeTemplate => {
+                PreparedCandidateSource::ClientProposal
+            }
             PreparedCandidateSource::ClientProposal => PreparedCandidateSource::ServerTemplate,
         };
         let max_entries = cache.lock()[filled.index()].max_entries;

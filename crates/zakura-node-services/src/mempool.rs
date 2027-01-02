@@ -2,7 +2,7 @@
 //!
 //! A service that manages known unmined Zcash transactions.
 
-use std::{collections::HashSet, fmt, net::SocketAddr};
+use std::{collections::HashSet, fmt, net::SocketAddr, sync::Arc};
 
 use tokio::sync::oneshot;
 use zakura_chain::{
@@ -13,6 +13,7 @@ use zakura_chain::{
 
 use crate::BoxError;
 
+mod eviction_cost;
 mod gossip;
 mod mempool_change;
 pub mod port;
@@ -20,6 +21,7 @@ mod service_trait;
 mod transaction_dependencies;
 
 pub use self::{
+    eviction_cost::EvictionCost,
     gossip::Gossip,
     mempool_change::{MempoolChange, MempoolChangeKind, MempoolTxSubscriber},
     service_trait::MempoolService,
@@ -218,8 +220,9 @@ pub enum Response {
     // TODO: make the Transactions response return VerifiedUnminedTx,
     //       and remove the FullTransactions variant
     FullTransactions {
-        /// All [`VerifiedUnminedTx`]s in the mempool
-        transactions: Vec<VerifiedUnminedTx>,
+        /// All [`VerifiedUnminedTx`]s in the mempool, in the order block templates consider them.
+        /// Each is shared with the mempool, so an answer copies no transaction.
+        transactions: Vec<Arc<VerifiedUnminedTx>>,
 
         /// All transaction dependencies in the mempool
         transaction_dependencies: TransactionDependencies,

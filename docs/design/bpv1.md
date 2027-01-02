@@ -1,4 +1,7 @@
-# BPv1: block propagation for Zcash
+# Earlier BPv1 design
+
+The v2 node uses [stream version 6](../specs/bpv1-v6.md). This page records
+the previous delivery algorithm and its historical settings.
 
 BPv1 aims to deliver blocks quickly from any proof-of-work proposer across
 peers with unequal bandwidth. The proposer splits a block body into

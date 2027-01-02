@@ -179,7 +179,7 @@ async fn three_inputs_signed_once_verify_with_one_script_check() {
         )
     });
     let block = block.expect("a shared spend signed once is valid under NU9");
-    assert_eq!(block_jobs, [1, 1, 1]);
+    assert_eq!(block_jobs, [1, 1]);
     assert_eq!(block.sigops(), 1);
     let Response::Block { miner_fee, .. } = block else {
         panic!("block requests get block responses")

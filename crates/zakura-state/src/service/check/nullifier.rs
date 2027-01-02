@@ -38,28 +38,51 @@ pub(crate) fn no_duplicates_in_finalized_chain(
     semantically_verified: &SemanticallyVerifiedBlock,
     finalized_state: &ZakuraDb,
 ) -> Result<(), ValidateContextError> {
-    for nullifier in semantically_verified.block.sprout_nullifiers() {
-        if finalized_state.contains_sprout_nullifier(nullifier) {
-            Err(nullifier.duplicate_nullifier_error(true))?;
-        }
-    }
+    let block = &semantically_verified.block;
+    // Each pass reads every transaction, so run the passes in parallel. The result is the first
+    // duplicate in this order, whichever pass finishes first.
+    let ((sprout, sapling), (orchard, ironwood)) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    let mut nullifiers = block.sprout_nullifiers();
+                    nullifiers
+                        .find(|nullifier| finalized_state.contains_sprout_nullifier(nullifier))
+                },
+                || {
+                    let mut nullifiers = block.sapling_nullifiers();
+                    nullifiers
+                        .find(|nullifier| finalized_state.contains_sapling_nullifier(nullifier))
+                },
+            )
+        },
+        || {
+            rayon::join(
+                || {
+                    let mut nullifiers = block.orchard_nullifiers();
+                    nullifiers
+                        .find(|nullifier| finalized_state.contains_orchard_nullifier(nullifier))
+                },
+                || {
+                    let mut nullifiers = block.ironwood_nullifiers();
+                    nullifiers
+                        .find(|nullifier| finalized_state.contains_ironwood_nullifier(nullifier))
+                },
+            )
+        },
+    );
 
-    for nullifier in semantically_verified.block.sapling_nullifiers() {
-        if finalized_state.contains_sapling_nullifier(nullifier) {
-            Err(nullifier.duplicate_nullifier_error(true))?;
-        }
+    if let Some(nullifier) = sprout {
+        return Err(nullifier.duplicate_nullifier_error(true));
     }
-
-    for nullifier in semantically_verified.block.orchard_nullifiers() {
-        if finalized_state.contains_orchard_nullifier(nullifier) {
-            Err(nullifier.duplicate_nullifier_error(true))?;
-        }
+    if let Some(nullifier) = sapling {
+        return Err(nullifier.duplicate_nullifier_error(true));
     }
-
-    for nullifier in semantically_verified.block.ironwood_nullifiers() {
-        if finalized_state.contains_ironwood_nullifier(nullifier) {
-            Err(duplicate_ironwood_nullifier_error(nullifier, true))?;
-        }
+    if let Some(nullifier) = orchard {
+        return Err(nullifier.duplicate_nullifier_error(true));
+    }
+    if let Some(nullifier) = ironwood {
+        return Err(duplicate_ironwood_nullifier_error(nullifier, true));
     }
 
     Ok(())

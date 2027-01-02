@@ -510,7 +510,7 @@ impl Harness {
     }
 
     /// The `FullTransactions` answer: the transactions and the tip hash.
-    async fn full(&mut self) -> (Vec<VerifiedUnminedTx>, zakura_chain::block::Hash) {
+    async fn full(&mut self) -> (Vec<Arc<VerifiedUnminedTx>>, zakura_chain::block::Hash) {
         let Response::FullTransactions {
             transactions,
             last_seen_tip_hash,
@@ -1261,17 +1261,17 @@ async fn full_queue_is_refused_at_the_first_stage(mode: Mode) {
     let mut harness = pool(Config::default(), Peers::Silent, mode).await;
     harness.activate().await;
 
+    let limit = match mode {
+        Mode::Classic => MAX_INBOUND_CONCURRENCY,
+        Mode::Core => zakura_node_services::mempool::port::MAX_PENDING,
+    };
     let answers = harness
-        .queue(
-            (0..MAX_INBOUND_CONCURRENCY)
-                .map(|i| unknown_id(i).into())
-                .collect(),
-        )
+        .queue((0..limit).map(|i| unknown_id(i).into()).collect())
         .await;
-    assert_eq!(answers.len(), MAX_INBOUND_CONCURRENCY);
-    assert!(answers.iter().all(Result::is_ok), "500 fetches fit");
+    assert_eq!(answers.len(), limit);
+    assert!(answers.iter().all(Result::is_ok), "{limit} fetches fit");
 
-    let extra = MAX_INBOUND_CONCURRENCY;
+    let extra = limit;
     for item in [
         Gossip::from(unknown_id(extra)),
         samples(1).remove(0).transaction.into(),

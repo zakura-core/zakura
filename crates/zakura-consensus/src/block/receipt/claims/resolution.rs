@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use zakura_chain::block;
+use zakura_chain::{
+    block::{self, BlockRef},
+    serialization::ZcashSerialize,
+};
 
 use super::super::order::BodyArrival;
 use super::{in_claim_window, AnnouncementClaims, CLAIM_BODY_DEADLINE};
@@ -143,6 +146,23 @@ impl ClaimOutcome {
     }
 }
 
+/// The smallest size in the largest class that [`size_label`] tells apart.
+const LARGEST_CLASS: usize = 1_000_000;
+
+/// The serialized size of `block`'s header and transactions, or a size in the largest class.
+///
+/// Verification waits for this count, so it stops once the class is known.
+pub(in crate::block::receipt) fn size_within_classes(block: &BlockRef) -> usize {
+    let mut size = block.header().zcash_serialized_size();
+    for transaction in block.transactions() {
+        if size >= LARGEST_CLASS {
+            break;
+        }
+        size += transaction.zcash_serialized_size();
+    }
+    size
+}
+
 /// The metric label for a block of `bytes` serialized bytes.
 ///
 /// Transfer time grows with size, so the claim metrics are split by it.
@@ -150,7 +170,7 @@ pub(in crate::block::receipt) fn size_label(bytes: usize) -> &'static str {
     match bytes {
         0..100_000 => "under_100kB",
         100_000..500_000 => "under_500kB",
-        500_000..1_000_000 => "under_1MB",
+        500_000..LARGEST_CLASS => "under_1MB",
         _ => "1MB_or_more",
     }
 }

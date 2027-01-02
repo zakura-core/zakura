@@ -44,9 +44,14 @@ const MAX_TRANSMITS_PER_WAKEUP: usize = 20;
 const MAX_INPUTS_PER_WAKEUP: usize = 64;
 /// The shortest gap between two warnings about failed sends.
 const SEND_WARNING_INTERVAL: Duration = Duration::from_secs(60);
-/// The longest a small receive-window grow waits for others to join it
-/// (API-10).
-const CREDIT_FLUSH_DELAY: Duration = Duration::from_millis(10);
+/// How long before the pacer's deadline the task wakes to send.
+///
+/// quinn-proto's pacer refills a bucket that holds about 2 ms of sending, and
+/// its deadline is the moment the bucket is full. Tokio rounds a deadline up
+/// to its next millisecond, and the task may then wait for a worker. The
+/// bucket gains nothing in that time, so the sender falls short of the rate
+/// RFC 9002 §7.7 allows. A task that wakes early sends what the bucket holds.
+const PACING_LEAD: Duration = Duration::from_millis(1);
 /// The largest receive-window floor ([`ConnTask::receive_window_floor`]):
 /// the stream read-ahead (DRV-6), which API-10 already lets one stream
 /// over-grant.
@@ -226,8 +231,7 @@ struct ConnTask<S: UdpIo> {
     limits: CurrentLimits,
     /// The receive window last applied to `quinn_proto::Connection`, and the
     /// unpaid shrink debt `quinn-proto` accumulated from shrinks below it.
-    /// The window trails the target while a small grow waits for
-    /// `credit_flush_at` (API-10).
+    /// The window trails the target while a small grow waits (API-10).
     ///
     /// `quinn-proto 0.11`'s `set_receive_window` adds `new - old` directly to
     /// `local_max_data` without first offsetting `receive_window_shrink_debt`,
@@ -252,8 +256,6 @@ struct ConnTask<S: UdpIo> {
     /// a release that arrives before its hold from being lost.
     credit_held: u64,
     credit_released: u64,
-    /// When a waiting grow goes to quinn-proto even if it stays small.
-    credit_flush_at: Option<Instant>,
     /// The send window quinn-proto last got (CTRL-7, CTRL-42).
     applied_send_window: u64,
     /// Streams quinn-proto reported writable and that wait to be served in
@@ -298,6 +300,8 @@ struct ConnTask<S: UdpIo> {
     blocked: Option<(Transmit, Vec<u8>)>,
     send_allowance: Option<HandshakeAllowance>,
     more_to_send: bool,
+    /// The last deadline that quinn-proto's pacer set ([`PACING_LEAD`]).
+    paced_until: Option<Instant>,
     /// A dialer's hello whose padding (DIAL-8) is still undecided.
     hello_pad_pending: bool,
     counters: Counters,
@@ -354,7 +358,6 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         limits,
         credit_held: 0,
         credit_released: 0,
-        credit_flush_at: None,
         applied_send_window: limits.send_window,
         writable: Vec::new(),
         load_published: None,
@@ -377,6 +380,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         blocked: None,
         send_allowance,
         more_to_send: false,
+        paced_until: None,
         hello_pad_pending: false,
         counters: Counters::default(),
         exported: Exported::default(),
@@ -506,8 +510,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             Ok(()) = task.socket_generation.changed() => {
                 task.cached_socket = task.socket.get();
             }
-            // The next drive adds the released credit back, at once or by
-            // `credit_flush_at` (API-10).
+            // The next drive adds the released credit back (API-10).
             () = credit.credit_released() => {}
             _ = sampler.tick() => task.sample(),
             () = &mut publish, if publish_deadline.is_some() => publish_deadline = None,
@@ -624,6 +627,7 @@ impl<S: UdpIo> ConnTask<S> {
             .sample(now(), load.delivered_bytes, load.udp_rx.bytes);
         load.rate_out = self.probe.rate_out();
         load.cwnd = stats.path.cwnd;
+        load.bytes_in_flight = self.probe.in_flight();
         load.accepted_send_bytes = self.counters.accepted_send_bytes;
         load.limits_applied = self.limits_applied;
         load.receive_credit_excess = self.receive_credit_excess();
@@ -796,10 +800,16 @@ impl<S: UdpIo> ConnTask<S> {
         };
         for _ in 0..MAX_TRANSMITS_PER_WAKEUP {
             self.send_buf.clear();
+            let timeout = self.conn.poll_timeout();
             let Some(transmit) = self
                 .conn
                 .poll_transmit(now(), max_segments, &mut self.send_buf)
             else {
+                // Only the pacer moves a timer in a poll that sends nothing.
+                let after = self.conn.poll_timeout();
+                if after != timeout {
+                    self.paced_until = after;
+                }
                 return;
             };
             // Quinn accounts a datagram as sent when polled and may round its
@@ -1203,17 +1213,15 @@ impl<S: UdpIo> ConnTask<S> {
     ///
     /// quinn-proto counts a shrink as debt that later reads pay before they
     /// grant the peer more credit, so the bytes the reader takes next return
-    /// no credit until the hold drops. A grow grants the released credit, at
-    /// once or when `credit_flush_at` passes.
+    /// no credit until the hold drops. A grow grants the released credit.
     fn update_credit(&mut self, hold: u64) {
         let released = self.shared.take_released_credit();
-        let flush_due = self.credit_flush_at.is_some_and(|at| now() >= at);
-        if hold == 0 && released == 0 && !flush_due {
+        if hold == 0 && released == 0 {
             return;
         }
         self.credit_held = self.credit_held.saturating_add(hold);
         self.credit_released = self.credit_released.saturating_add(released);
-        self.apply_receive_window(flush_due);
+        self.apply_receive_window(false);
     }
 
     /// The credit that live holds keep from the peer.
@@ -1254,7 +1262,10 @@ impl<S: UdpIo> ConnTask<S> {
     /// packet per frame. A grow applies at once when `force` is set, when it
     /// reaches an eighth of the window (quinn-proto's own rule for read
     /// credit), or when the window quinn-proto has is down to half.
-    /// Otherwise it waits up to [`CREDIT_FLUSH_DELAY`] for more releases.
+    /// Otherwise it waits for more releases, with no time limit. The peer
+    /// can't stall on a waiting grow, because the window quinn-proto has is
+    /// above half. A peer that used all of that credit left bytes to read,
+    /// and those reads grant more.
     ///
     /// The window quinn-proto has never falls below
     /// [`Self::receive_window_floor`]. The debt mirror can count debt that
@@ -1271,8 +1282,6 @@ impl<S: UdpIo> ConnTask<S> {
             let grow = desired - current_credit;
             let grow_due = grow >= (window / 8).max(1) || self.quinn_receive_window <= window / 2;
             if !force && !grow_due {
-                self.credit_flush_at
-                    .get_or_insert_with(|| now() + CREDIT_FLUSH_DELAY);
                 return;
             }
             self.quinn_receive_window.saturating_add(grow)
@@ -1286,7 +1295,6 @@ impl<S: UdpIo> ConnTask<S> {
             self.quinn_receive_window
         };
         let next_window = owed_window.max(self.receive_window_floor());
-        self.credit_flush_at = None;
         if next_window == self.quinn_receive_window {
             return;
         }
@@ -1313,15 +1321,18 @@ impl<S: UdpIo> ConnTask<S> {
             .min(MAX_RECEIVE_WINDOW_FLOOR_BYTES)
     }
 
-    /// The task's next timer: quinn-proto's, the drain cap, or a waiting
-    /// receive-window grow.
+    /// The task's next timer: quinn-proto's or the drain cap. The pacer's
+    /// comes [`PACING_LEAD`] early, but leaves the bucket half that time to
+    /// fill.
     fn wakeup_deadline(&mut self, closing_deadline: Option<Instant>) -> Option<Instant> {
-        self.conn
-            .poll_timeout()
-            .into_iter()
-            .chain(closing_deadline)
-            .chain(self.credit_flush_at)
-            .min()
+        let timeout = self.conn.poll_timeout().map(|at| {
+            if self.paced_until == Some(at) {
+                at.min((at - PACING_LEAD).max(now() + PACING_LEAD / 2))
+            } else {
+                at
+            }
+        });
+        timeout.into_iter().chain(closing_deadline).min()
     }
 
     fn stop(&mut self, id: StreamId, code: VarInt) {
@@ -1793,7 +1804,6 @@ mod tests {
             limits,
             credit_held: 0,
             credit_released: 0,
-            credit_flush_at: None,
             applied_send_window: limits.send_window,
             writable: Vec::new(),
             load_published: None,
@@ -1818,6 +1828,7 @@ mod tests {
             blocked: None,
             send_allowance: None,
             more_to_send: false,
+            paced_until: None,
             hello_pad_pending: false,
             counters: Counters::default(),
             exported: Exported::default(),
@@ -2465,10 +2476,11 @@ mod tests {
     }
 
     /// API-10: a hold released once per frame read must not cost the peer
-    /// a MAX_DATA frame per release. Small grows wait for the flush timer,
-    /// which the task's wakeup deadline includes, and then go out together.
+    /// a MAX_DATA frame per release, however much time passes between them.
+    /// A peer that uses all its credit while a grow waits still gets more
+    /// from the reads of what it sent.
     #[tokio::test(start_paused = true)]
-    async fn small_credit_releases_coalesce_max_data_until_the_flush_timer() {
+    async fn small_credit_releases_wait_without_stalling_the_peer() {
         const FRAME: u64 = 256;
         let mut pair = CreditPair::connected();
         assert_eq!(pair.fill(), WINDOW);
@@ -2495,19 +2507,17 @@ mod tests {
         );
         assert_eq!(pair.task.outstanding_credit(), 0);
         assert!(pair.task.quinn_receive_window < WINDOW);
-        let flush_at = pair.task.credit_flush_at.expect("a small grow waits");
-        assert!(pair
-            .task
-            .wakeup_deadline(None)
-            .is_some_and(|at| at <= flush_at));
 
-        // The timer grants the rest in one frame.
-        zakura_rt::time::sleep(CREDIT_FLUSH_DELAY).await;
+        // Time alone sends nothing.
+        zakura_rt::time::sleep(Duration::from_secs(60)).await;
         pair.task.update_credit(0);
-        assert_eq!(pair.task.quinn_receive_window, WINDOW);
-        assert_eq!(pair.task.credit_flush_at, None);
         pair.pump();
-        assert!(max_data(&pair) - before > during);
+        assert_eq!(max_data(&pair) - before, during);
+
+        // The peer is out of credit, and reading its bytes lets it send.
+        assert_eq!(pair.fill(), 0);
+        assert!(pair.read_direct(WINDOW) > WINDOW / 2);
+        assert!(pair.fill() > WINDOW / 2);
     }
 
     /// API-10: a grow waits only while it is small and the peer keeps at
@@ -2535,11 +2545,9 @@ mod tests {
         task.shared.release_credit(127);
         task.update_credit(0);
         assert_eq!(task.quinn_receive_window, 562);
-        assert!(task.credit_flush_at.is_some());
         // A new limit applies at once, the waiting grow included.
         task.set_limits(ConnLimits::default().with_receive_window(2048));
         assert_eq!(task.quinn_receive_window, 2048 - 335);
-        assert_eq!(task.credit_flush_at, None);
     }
 
     /// A write far larger than a gated window, and within the peer's stream

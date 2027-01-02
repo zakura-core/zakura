@@ -31,10 +31,10 @@
 //! served per height.
 //!
 //! Each link is one connection between the node and a mirror: header
-//! sync's stream, block sync's stream, and BPv1's control and data streams,
+//! sync's stream, block sync's stream, and BPv1's control, metadata and data streams,
 //! over in-memory channels. A relay carries the mirror's BPv1 data stream
-//! to the node, and [`Mesh::hold`] makes it hold every frame but
-//! `HeaderMeta`, which withholds the parts of the block in flight.
+//! to the node. [`Mesh::hold`] delays recovery symbols while announcements,
+//! stripe roots and metadata reach the node.
 //!
 //! Nothing here touches production code: the harness builds every service
 //! through its public startup, and the ports are the production adapters
@@ -68,9 +68,10 @@ use zakura_header_chain::Frontier;
 use zakura_network::{
     zakura::{
         bpv1::{
-            wire::message_type, BlockPhase, BlockVerifierPort, HavePacing,
-            HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture, Profile, VerifierVerdict,
-            WorkId, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
+            wire::{message_type, BPV1_METADATA_KIND, BPV1_STREAM_VERSION},
+            BlockPhase, BlockVerifierPort, HavePacing, HeaderChainAdmissionAdapter,
+            MemoryBodyStore, PortFuture, Profile, VerifierVerdict, WorkId, BPV1_CONTROL_KIND,
+            BPV1_DATA_KIND,
         },
         framed_channel,
         memory::{MemoryPlan, MemoryPool},
@@ -143,8 +144,7 @@ pub struct MeshScenario {
     pub verify_delay: Duration,
     /// Every actor's BPv1 configuration.
     pub bpv1: ZakuraBpv1Config,
-    /// How long each mirror's link holds every BPv1 data frame but
-    /// `HeaderMeta` before it reaches the node, by mirror index. A missing
+    /// How long each mirror delays recovery symbols, by mirror index. A missing
     /// entry holds nothing. A long hold models a throttled host.
     pub data_delays: Vec<Duration>,
 }
@@ -649,13 +649,12 @@ impl Mesh {
         self.node.engine.view().frontiers.verified_best
     }
 
-    /// The node's BPv1 phase of `hash`, if its block table holds it.
+    /// The node's current or most recent BPv1 phase for `hash`.
     pub fn phase(&self, hash: block::Hash) -> Option<BlockPhase> {
         self.node.bpv1.block_phase(&hash)
     }
 
-    /// Holds, or releases, every BPv1 data frame but `HeaderMeta` from mirror
-    /// `index` to the node.
+    /// Holds or releases recovery symbols from mirror `index` to the node.
     pub fn hold(&self, index: usize, held: bool) {
         self.holds[index].send_replace(held);
     }
@@ -715,7 +714,13 @@ impl Mesh {
             .expect("a v6 transaction serializes");
         let payload = self.mirrors[0]
             .bpv1
-            .prepare_template_commitment(LIGHT_CLIENT_ROOT, height, &[tx.unmined_id()], &body)
+            .prepare_template_with_lengths(
+                LIGHT_CLIENT_ROOT,
+                height,
+                &[tx.unmined_id()],
+                &[u32::try_from(body.len()).unwrap()],
+                &body,
+            )
             .expect("mirror 0 prepares a commitment for a post-NU7 template");
         let mut commitment = vec![0x6a, u8::try_from(payload.len()).expect("a short push")];
         commitment.extend_from_slice(&payload);
@@ -990,8 +995,7 @@ fn spawn_actions(
 /// Links `mirror` to `node` as connection `conn`, the mirror dialing: a
 /// session of header sync, one of block sync, and one of BPv1, each side's
 /// sessions sharing its connection token. A relay carries the mirror's BPv1
-/// data stream to the node, holding every frame but `HeaderMeta` while
-/// `held` is set.
+/// data stream to the node and queues recovery symbols while `held` is set.
 /// Returns the mirror's token and the node's.
 fn link(
     sim: &mut Sim,
@@ -1013,6 +1017,8 @@ fn link(
     let (block_to_mirror, block_from_node) = framed_channel(LINK_DEPTH);
     let (control_to_node, control_from_mirror) = framed_channel(64);
     let (control_to_mirror, control_from_node) = framed_channel(64);
+    let (metadata_to_node, metadata_from_mirror) = framed_channel(4);
+    let (metadata_to_mirror, metadata_from_node) = framed_channel(4);
     let (data_to_relay, data_from_mirror) = framed_channel(256);
     let (data_to_node, data_from_relay) = framed_channel(256);
     let (data_to_mirror, data_from_node) = framed_channel(256);
@@ -1033,6 +1039,7 @@ fn link(
             (block_from_node, block_to_node),
             [
                 (BPV1_CONTROL_KIND, (control_from_node, control_to_node)),
+                (BPV1_METADATA_KIND, (metadata_from_node, metadata_to_node)),
                 (BPV1_DATA_KIND, (data_from_node, data_to_relay)),
             ],
             &tokens[0],
@@ -1045,6 +1052,10 @@ fn link(
             (block_from_mirror, block_to_mirror),
             [
                 (BPV1_CONTROL_KIND, (control_from_mirror, control_to_mirror)),
+                (
+                    BPV1_METADATA_KIND,
+                    (metadata_from_mirror, metadata_to_mirror),
+                ),
                 (BPV1_DATA_KIND, (data_from_relay, data_to_mirror)),
             ],
             &tokens[1],
@@ -1080,12 +1091,13 @@ fn link(
         // so the throttled proposer falls outside the 25 ms rescue radius.
         let load = ConnLoad::with_path(Duration::from_millis(10) + delay, 10_000_000, 10_000_000);
         local.bpv1_service.add_peer(
-            Peer::new_with_direction(
+            Peer::simulated_session(
+                conn,
                 remote.peer_id(),
-                None,
                 ZAKURA_CAP_BPV1,
                 direction,
-                HashMap::from(bpv1),
+                BPV1_STREAM_VERSION,
+                bpv1,
                 token.clone(),
             )
             .with_load(watch::channel(load).1),
@@ -1095,10 +1107,8 @@ fn link(
 }
 
 /// Carries frames from `from` to `to` in order, until `token` is cancelled
-/// or either end closes. While `held` is set, the relay queues every frame
-/// except `HeaderMeta`, which leads its block's traffic on the data stream, so
-/// the node admits a held block but receives none of its parts. Lifting the
-/// hold sends the queued frames in order.
+/// or either end closes. The relay only queues recovery symbols. Lifting the
+/// hold sends the queued symbols in order.
 fn relay(
     sim: &mut Sim,
     mut from: FramedRecv,
@@ -1108,47 +1118,41 @@ fn relay(
     token: CancellationToken,
 ) {
     sim.scheduler().spawn_root("bpv1-data-relay", async move {
-        let mut queued = VecDeque::new();
+        // Model propagation delay once per frame. A second frame can enter
+        // the link while the first is in flight. Preserve stream order.
+        let mut queued:VecDeque<(time::Instant,bool,_)>=VecDeque::new();
+        let mut available=time::Instant::now();
         loop {
-            if !*held.borrow_and_update() {
-                while let Some(frame) = queued.pop_front() {
-                    zakura_rt::select! {
-                        () = token.cancelled() => return,
-                        sent = to.send(frame) => if sent.is_err() {
-                            return;
-                        },
-                    }
+            let paused=*held.borrow_and_update();
+            let ready=queued.front().and_then(|(when,symbols,_)|(!paused||!*symbols).then_some(*when));
+            let frame=zakura_rt::select!{
+                biased;
+                ()=token.cancelled()=>return,
+                changed=held.changed()=>{
+                    if changed.is_err(){return;}
+                    continue;
                 }
-            }
-            let frame = zakura_rt::select! {
-                () = token.cancelled() => return,
-                changed = held.changed() => {
-                    if changed.is_err() {
-                        return;
+                ()=time::sleep_until(ready.unwrap_or(available)),if ready.is_some()=>{
+                    let (_,_,frame)=queued.pop_front().expect("the first frame reached its delivery time");
+                    zakura_rt::select!{
+                        ()=token.cancelled()=>return,
+                        sent=to.send(frame)=>if sent.is_err(){return;},
                     }
                     continue;
                 }
-                frame = from.recv() => match frame {
-                    Some(frame) => frame,
-                    None => return,
+                frame=from.recv(),if queued.len()<256=>match frame{
+                    Some(frame)=>frame,
+                    None=>return,
                 },
             };
-            if *held.borrow() && frame.message_type != message_type::HEADER_META {
-                queued.push_back(frame);
-                continue;
-            }
-            if !delay.is_zero() && frame.message_type != message_type::HEADER_META {
-                zakura_rt::select! {
-                    () = token.cancelled() => return,
-                    () = time::sleep(delay) => {}
-                }
-            }
-            zakura_rt::select! {
-                () = token.cancelled() => return,
-                sent = to.send(frame) => if sent.is_err() {
-                    return;
-                },
-            }
+            let symbols=frame.message_type==message_type::PARITY_DATA && frame.payload.get(32)==Some(&3);
+            let now=time::Instant::now();
+            let arrival=if symbols&&!delay.is_zero(){
+                // At the declared 10 MB/s each byte occupies the link for 100 ns.
+                available=available.max(now)+Duration::from_nanos(frame.payload.len() as u64*100);
+                available+delay
+            }else{now};
+            queued.push_back((arrival,symbols,frame));
         }
     });
 }

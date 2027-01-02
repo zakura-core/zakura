@@ -47,7 +47,7 @@ use std::{any::Any, fmt, io, num::NonZeroU64, ops::Deref, sync::Arc};
 use zakura_chain::{
     block::{Block, BlockRef, Header, MAX_BLOCK_BYTES},
     serialization::ZcashSerialize,
-    transaction::Transaction,
+    transaction::{Transaction, UnminedTx, UnminedTxId},
 };
 use zakura_rt::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -240,6 +240,7 @@ impl DecodedBlockPool {
         }
         Ok(Some(OwnedBlock(Arc::new(RetainedBlock {
             block,
+            transaction_ids: None,
             _retained: retained,
             bytes,
             charge,
@@ -307,6 +308,49 @@ impl DecodedBlockPool {
         };
         Ok(OwnedBlock(Arc::new(RetainedBlock {
             block,
+            transaction_ids: None,
+            _retained: None,
+            bytes,
+            charge,
+        })))
+    }
+
+    /// Admit a block built from transactions that the local mempool also holds.
+    ///
+    /// The block is charged its whole decoded size, and the mempool charges its
+    /// own entries. A transaction that both hold is charged twice, so whichever
+    /// holder drops last still has a charge for it. A caller that shares a payload
+    /// with a holder that has no charge must use [`Self::try_admit`].
+    ///
+    /// The block keeps the ID of each transaction, see [`BlockHandle::transaction_ids`].
+    pub fn try_admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+        admission: Admission,
+    ) -> Result<OwnedBlock, AdmissionFailure> {
+        let transaction_ids: Box<[_]> = transactions.iter().map(UnminedTx::id).collect();
+        // The mempool measured each transaction when it decoded it.
+        let transaction_bytes = transactions
+            .iter()
+            .map(UnminedTx::decoded_memory_size_bytes)
+            .fold(0, u64::saturating_add);
+        // `collect` would keep the larger allocation of `transactions` for the block's life.
+        let mut shared = Vec::with_capacity(transactions.len());
+        shared.extend(transactions.into_iter().map(UnminedTx::into_transaction));
+        let block = Block {
+            header: Arc::new(header),
+            transactions: shared,
+        };
+        // `usize` fits in `u64` on every supported platform.
+        let id_bytes = size_of_val(&*transaction_ids) as u64;
+        let bytes = block
+            .attributed_memory_size_with(std::iter::once(transaction_bytes))
+            .saturating_add(id_bytes);
+        let charge = self.reserve(bytes, admission)?;
+        Ok(OwnedBlock(Arc::new(RetainedBlock {
+            block,
+            transaction_ids: Some(transaction_ids),
             _retained: None,
             bytes,
             charge,
@@ -596,6 +640,8 @@ impl Drop for Charge {
 struct RetainedBlock {
     // Fields drop in declaration order: payload destruction precedes settlement.
     block: Block,
+    /// The IDs that the mempool computed from these transactions, in block order.
+    transaction_ids: Option<Box<[UnminedTxId]>>,
     _retained: Option<ByteLease>,
     bytes: u64,
     charge: Charge,
@@ -733,6 +779,14 @@ impl BlockHandle {
     /// shadows, and `BlockRef::header` where an extension trait's `header` shadows it.
     pub fn view(&self) -> &BlockRef {
         self.block()
+    }
+
+    /// The ID of each transaction in block order, if this block was built from the mempool.
+    ///
+    /// Each ID was computed from the transaction that the block holds, so a caller can use it
+    /// instead of hashing the transaction again.
+    pub fn transaction_ids(&self) -> Option<&[UnminedTxId]> {
+        self.owned()?.0.transaction_ids.as_deref()
     }
 
     /// Retain the header with its existing ownership.
@@ -954,6 +1008,31 @@ impl DecodedSize for Vec<u8> {
 /// Small transactions have the largest ratio. Consensus requires an input and an
 /// output, which take about 60 wire bytes and a few hundred decoded bytes.
 pub const MAX_DECODED_BYTES_PER_WIRE_BYTE: u64 = 12;
+
+/// Maximum number of concurrent block requests a node serves across all peers.
+pub const BLOCK_SERVING_CONCURRENCY: usize = 24;
+
+/// The 2 MB and 8 MB profiles split 64 slots among general reads, 24 serving
+/// reads and four block verification reads. Larger profiles keep at least
+/// eight general slots for six parent reads and two other requests.
+pub const DEFAULT_DATA_READ_WORKERS: u16 = match MAX_BLOCK_BYTES {
+    2_000_000 | 8_000_000 => 36,
+    32_000_000 => 16,
+    _ => 8,
+};
+
+/// Budget at most 256 MB of encoded blocks across simultaneous serving reads.
+/// All requests can read concurrently when their maximum blocks fit this budget.
+pub const SERVING_READ_WORKERS: usize = {
+    let slots = (256_000_000 / MAX_BLOCK_BYTES) as usize;
+    if slots == 0 {
+        1
+    } else if slots < BLOCK_SERVING_CONCURRENCY {
+        slots
+    } else {
+        BLOCK_SERVING_CONCURRENCY
+    }
+};
 
 /// The decoded memory of one maximum-size block.
 pub const MAX_DECODED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES * MAX_DECODED_BYTES_PER_WIRE_BYTE;
@@ -1638,6 +1717,35 @@ mod tests {
         drop(header);
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(actual.upgrade().is_none());
+    }
+
+    /// A block built from the mempool keeps its whole charge while the mempool still
+    /// holds a transaction, and settles it when the block drops.
+    #[test]
+    fn mempool_admission_charges_the_whole_block_while_payloads_are_shared() {
+        let pool = byte_pool(u64::MAX);
+        let original = block();
+        let ids: Vec<UnminedTxId> = original
+            .transactions
+            .iter()
+            .map(|transaction| transaction.unmined_id())
+            .collect();
+        // `usize` fits in `u64` on every supported platform.
+        let bytes = original.attributed_memory_size_bytes() + size_of_val(&*ids) as u64;
+        let pooled: Vec<UnminedTx> = original.transactions.iter().map(Into::into).collect();
+        let owner = pool
+            .try_admit_from_mempool(*original.header, pooled.clone(), Admission::WithinLimit)
+            .unwrap();
+        let handle = BlockHandle::from(owner);
+        assert_eq!(
+            handle.view().zcash_serialize_to_vec().unwrap(),
+            original.zcash_serialize_to_vec().unwrap()
+        );
+        assert_eq!(handle.decoded_bytes(), bytes);
+        assert_eq!(pool.reserved_bytes(), bytes);
+        assert_eq!(handle.transaction_ids(), Some(ids.as_slice()));
+        drop(handle);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 
     #[test]

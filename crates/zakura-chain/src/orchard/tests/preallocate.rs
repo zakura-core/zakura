@@ -1,12 +1,12 @@
 //! Tests for trusted preallocation during deserialization.
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     orchard::{
         shielded_data::{ACTION_SIZE, AUTHORIZED_ACTION_SIZE},
         AuthorizedAction,
     },
     serialization::{arbitrary::serialized_sizes_at_allocation_limit, ZcashSerialize},
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 use proptest::{prelude::*, proptest};
@@ -31,16 +31,16 @@ proptest! {
             serialized_sizes_at_allocation_limit(action);
 
         // Calculate the actual size of all required Action fields
-        prop_assert!((smallest_disallowed_serialized_len as u64)/ACTION_SIZE*AUTHORIZED_ACTION_SIZE >= MAX_BLOCK_BYTES);
-        prop_assert!((largest_allowed_serialized_len as u64)/ACTION_SIZE*AUTHORIZED_ACTION_SIZE <= MAX_BLOCK_BYTES);
+        prop_assert!((smallest_disallowed_serialized_len as u64)/ACTION_SIZE*AUTHORIZED_ACTION_SIZE >= MAX_TRANSACTION_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64)/ACTION_SIZE*AUTHORIZED_ACTION_SIZE <= MAX_TRANSACTION_BYTES);
 
         // Check the serialization limits for `Action`
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         let (_, largest_allowed_serialized_len) =
             serialized_sizes_at_allocation_limit(spend_auth_sig);
 
         // Check the serialization limits for `Signature::<SpendAuth>`
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
     }
 }

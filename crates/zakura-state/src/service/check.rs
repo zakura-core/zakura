@@ -126,7 +126,12 @@ pub(crate) fn difficulty_context<C: IntoIterator>(
 /// The relevant headers are the ancestors of `block`, starting with its parent at
 /// `parent_height`. Only headers are read, because the difficulty context spans
 /// up to `MAX_POW_ADJUSTMENT_BLOCK_SPAN` blocks and only needs their difficulty and time.
-#[tracing::instrument(skip(semantically_verified, finalized_tip_height, relevant_headers))]
+#[tracing::instrument(skip(
+    semantically_verified,
+    network,
+    finalized_tip_height,
+    relevant_headers
+))]
 pub(crate) fn block_is_valid_for_recent_chain<C>(
     semantically_verified: &SemanticallyVerifiedBlock,
     network: &Network,
@@ -322,7 +327,7 @@ pub(crate) fn auth_data_commitment(
 
 /// Check that `block` is contextually valid for `network`, using
 /// the `history_tree` up to and including the previous block.
-#[tracing::instrument(skip(block, history_tree))]
+#[tracing::instrument(skip(block, network, history_tree))]
 pub(crate) fn block_commitment_is_valid_for_chain_history(
     block: BlockHandle,
     network: &Network,

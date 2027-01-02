@@ -39,7 +39,7 @@ pub struct Config {
     /// its result, then settles to the measured bytes. Exhaustion returns a capacity
     /// error. One reader can exceed this limit by one result when no other result is
     /// retained, so one legal block always remains readable. This limit excludes the
-    /// transient parser memory that [`Self::read_concurrency_limit`] bounds, and all
+    /// transient parser memory that [`Self::read_worker_count`] bounds, and all
     /// disk usage.
     ///
     /// When unset, `zakurad` derives the limit. The legacy stack uses its inbound peer
@@ -49,19 +49,13 @@ pub struct Config {
     /// [`DEFAULT_READ_RESULT_PEERS`] peers and [`DEFAULT_READ_RESULT_CEILING_BYTES`].
     pub read_result_byte_limit: Option<NonZeroU64>,
 
-    /// Maximum blocking data-read jobs admitted by one database instance.
+    /// Data-read slots per database. The stock default of 64 covers 36 general
+    /// reads, 24 serving reads and four verification reads. Control queries use
+    /// four additional slots. Small limits always retain four verification
+    /// slots and at least one general slot and one serving slot.
     ///
-    /// The default is 64. Cloned read services share this limit. Excess reads wait
-    /// asynchronously before entering Tokio's blocking queue. Cancelling a caller
-    /// does not release a slot while its admitted job still runs. `zakurad` adds
-    /// [`Self::read_worker_count`] blocking threads to Tokio's default pool, so
-    /// admitted reads never take threads from other blocking work.
-    ///
-    /// This limit covers read-service jobs, including owned block-range reads and
-    /// retained header-path acquisition. A separate fixed pool admits bounded
-    /// chain-tip and depth queries. Each job parses one result at a time, so this limit
-    /// also bounds transient parser memory. It does not bound returned payloads,
-    /// startup migrations, offline tools, or the writer thread.
+    /// Clones share the pools. Excess reads wait before entering Tokio's blocking
+    /// queue. A cancelled caller holds its slot until the job finishes.
     pub read_concurrency_limit: NonZeroU16,
 
     /// The root directory for storing cached block data.
@@ -658,11 +652,35 @@ impl Config {
         })
     }
 
-    /// Blocking jobs one database admits at once: its data workers plus its control
-    /// workers. The runtime must reserve this many blocking threads beyond those that
-    /// other blocking work uses, or admitted jobs queue inside Tokio.
+    /// Reserve one general slot even when the dedicated pools exceed the limit.
+    pub(crate) fn general_read_worker_count(&self) -> usize {
+        usize::from(self.read_concurrency_limit.get())
+            .saturating_sub(
+                self.serving_read_worker_count() + crate::constants::CONTROL_READ_CONCURRENCY,
+            )
+            .max(1)
+    }
+
+    /// Scale serving reads with the configured budget. Leave room for six
+    /// parent reads and two other queries whenever nine slots remain.
+    pub(crate) fn serving_read_worker_count(&self) -> usize {
+        use zakura_node_services::block_memory::{DEFAULT_DATA_READ_WORKERS, SERVING_READ_WORKERS};
+
+        let available = usize::from(self.read_concurrency_limit.get())
+            .saturating_sub(crate::constants::CONTROL_READ_CONCURRENCY);
+        let share = available * SERVING_READ_WORKERS
+            / (usize::from(DEFAULT_DATA_READ_WORKERS) + SERVING_READ_WORKERS);
+        share
+            .min(SERVING_READ_WORKERS)
+            .min(available.saturating_sub(8))
+            .max(1)
+    }
+
+    /// The runtime reserves a blocking thread for each worker across all four pools.
     pub fn read_worker_count(&self) -> usize {
-        usize::from(self.read_concurrency_limit.get()) + crate::constants::CONTROL_READ_CONCURRENCY
+        self.general_read_worker_count()
+            + 2 * crate::constants::CONTROL_READ_CONCURRENCY
+            + self.serving_read_worker_count()
     }
 
     /// Check that the read limits fund their workers and one legal result, then
@@ -707,7 +725,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             read_result_byte_limit: None,
-            read_concurrency_limit: NonZeroU16::new(64).expect("the default limit is nonzero"),
+            read_concurrency_limit: NonZeroU16::new(
+                zakura_node_services::block_memory::DEFAULT_DATA_READ_WORKERS
+                    + zakura_node_services::block_memory::SERVING_READ_WORKERS as u16
+                    + crate::constants::CONTROL_READ_CONCURRENCY as u16,
+            )
+            .expect("the default limit is nonzero"),
             cache_dir: default_cache_dir(),
             ephemeral: false,
             should_backup_non_finalized_state: true,
@@ -738,7 +761,8 @@ mod tests {
         assert_eq!(
             Config::default().read_memory_bound(),
             Ok(DEFAULT_READ_RESULT_CEILING_BYTES
-                + 68 * (MAX_BLOCK_PARSER_BYTES + decoded_block)
+                + Config::default().read_worker_count() as u64
+                    * (MAX_BLOCK_PARSER_BYTES + decoded_block)
                 + crate::constants::CHAIN_TIP_BLOCK_RETENTION
                     * (decoded_block + MAX_BLOCK_PARSER_BYTES))
         );
@@ -791,14 +815,11 @@ mod tests {
             read_concurrency_limit: NonZeroU16::MAX,
             ..Config::default()
         };
-        assert_eq!(
-            workers.read_worker_count(),
-            usize::from(u16::MAX) + crate::constants::CONTROL_READ_CONCURRENCY
-        );
+        assert_eq!(workers.read_worker_count(), usize::from(u16::MAX) + 4);
         assert_eq!(
             workers.read_memory_bound(),
             Ok(DEFAULT_READ_RESULT_CEILING_BYTES
-                + (u64::from(u16::MAX) + 4) * (MAX_BLOCK_PARSER_BYTES + decoded_block)
+                + workers.read_worker_count() as u64 * (MAX_BLOCK_PARSER_BYTES + decoded_block)
                 + crate::constants::CHAIN_TIP_BLOCK_RETENTION
                     * (decoded_block + MAX_BLOCK_PARSER_BYTES))
         );
@@ -821,10 +842,47 @@ mod tests {
     }
 
     #[test]
+    fn read_limits_preserve_general_capacity() {
+        for limit in 1..=64 {
+            let config = Config {
+                read_concurrency_limit: NonZeroU16::new(limit).unwrap(),
+                ..Config::default()
+            };
+            let general = config.general_read_worker_count();
+            let serving = config.serving_read_worker_count();
+            assert_eq!(general + serving + 4, usize::from(limit.max(6)));
+            assert!(serving >= 1);
+            assert!(general >= usize::from(limit.saturating_sub(5)).clamp(1, 8));
+            if MAX_BLOCK_BYTES == 2_000_000 && limit == 32 {
+                assert_eq!((general, serving), (17, 11));
+            }
+        }
+    }
+
+    #[test]
     fn read_limits_have_their_documented_defaults() {
         let config = toml::from_str::<Config>("").unwrap();
-        assert_eq!(config.read_concurrency_limit.get(), 64);
-        assert_eq!(config.read_worker_count(), 68);
+        let data = match MAX_BLOCK_BYTES {
+            2_000_000 | 8_000_000 => 36,
+            32_000_000 => 16,
+            _ => 8,
+        };
+        assert_eq!(config.general_read_worker_count(), data);
+        let serving = match MAX_BLOCK_BYTES {
+            2_000_000 | 8_000_000 => 24,
+            32_000_000 => 8,
+            128_000_000 => 2,
+            256_000_000 => 1,
+            _ => panic!("unknown block profile"),
+        };
+        assert_eq!(config.serving_read_worker_count(), serving);
+        assert_eq!(config.read_worker_count(), data + 8 + serving);
+        // The stock parser budget covers 64 general, serving and block reads,
+        // four control reads and four retained chain-tip blocks.
+        if MAX_BLOCK_BYTES == 2_000_000 {
+            assert_eq!(config.read_concurrency_limit.get(), 64);
+            assert_eq!(config.read_parser_bytes(), Ok(2_016_000_000));
+        }
         assert_eq!(config.read_result_byte_limit, None);
         assert_eq!(
             config.read_result_byte_limit(),

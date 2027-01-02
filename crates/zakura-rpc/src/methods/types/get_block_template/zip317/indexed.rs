@@ -8,6 +8,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
 };
 
 use zakura_chain::transaction::{self, VerifiedUnminedTx};
@@ -66,7 +67,7 @@ impl PartialEq for Priority {
 impl Eq for Priority {}
 
 /// Unselected candidate transactions by ID.
-pub(super) type Pool = HashMap<transaction::Hash, VerifiedUnminedTx>;
+pub(super) type Pool = HashMap<transaction::Hash, Arc<VerifiedUnminedTx>>;
 
 /// Returns the direct mempool parents of `id`.
 pub(super) fn parents<'a>(
@@ -140,6 +141,45 @@ pub(super) fn priority(
     package_priority(&package(id, pool, selected, deps)?, pool)
 }
 
+/// Selects from `txs`, none of which depends on another, as [`IndexedSelector::select`] does.
+///
+/// `txs` should be in the mempool's mining order. Without dependencies, each transaction is its
+/// own package, and selecting one changes no other score. So the baseline order is the selection
+/// order, and this reads `txs` only until the template is full.
+pub(super) fn select_independent(
+    txs: impl Iterator<Item = Arc<VerifiedUnminedTx>>,
+    mut limits: BlockTemplateLimits,
+) -> Vec<SelectedMempoolTx> {
+    let mut selected = Vec::new();
+    let mut consecutive_misfits = 0;
+    for tx in txs {
+        if limits.remaining_bytes <= SELECTION_STOP_BYTES
+            || consecutive_misfits >= MAX_CONSECUTIVE_MISFITS
+        {
+            break;
+        }
+        if limits.try_add(&tx) {
+            consecutive_misfits = 0;
+            selected.push(selected_tx(0, tx));
+        } else {
+            consecutive_misfits += 1;
+        }
+    }
+    selected
+}
+
+/// Returns the selection entry of `tx`, whose dependency depth within the template is `depth`.
+#[cfg(test)]
+fn selected_tx(depth: usize, tx: Arc<VerifiedUnminedTx>) -> SelectedMempoolTx {
+    (depth, tx)
+}
+
+/// Returns the selection entry of `tx`.
+#[cfg(not(test))]
+fn selected_tx(_depth: usize, tx: Arc<VerifiedUnminedTx>) -> SelectedMempoolTx {
+    tx
+}
+
 /// Selects ancestor packages in priority order until the template is full.
 pub(super) struct IndexedSelector {
     pool: Pool,
@@ -163,7 +203,7 @@ impl IndexedSelector {
     /// order. Any order gives a deterministic result, but only the mining
     /// order gives the highest-priority packages first.
     pub(super) fn new(
-        txs: Vec<VerifiedUnminedTx>,
+        txs: Vec<Arc<VerifiedUnminedTx>>,
         deps: TransactionDependencies,
         limits: BlockTemplateLimits,
     ) -> Self {
@@ -328,10 +368,6 @@ impl IndexedSelector {
             .remove(&id)
             .expect("emitted transactions come from the unselected pool");
 
-        #[cfg(test)]
-        self.selected.push((depth, tx));
-
-        #[cfg(not(test))]
-        self.selected.push(tx);
+        self.selected.push(selected_tx(depth, tx));
     }
 }

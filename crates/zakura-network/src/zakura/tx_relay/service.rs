@@ -10,13 +10,24 @@
 //! those an effect reaches, which read their mail first at their next step,
 //! and all of them once the wanted table's ring moved or claims opened up.
 //! See [`Marks`] and [`NodeEffect::reach`](super::machine::NodeEffect::reach).
+//! The routines share the pool's change log through a [`Feed`] behind a lock
+//! of its own: the first to read a publication adds it, and each reads it
+//! from there without the node's lock.
 //! A session that ends hands its unanswered reserve calls and verdicts to
 //! the reactor task, which applies them to the shared state. So all the
 //! rules live in the machines, and this file only moves data.
 
-use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    net::IpAddr,
+    panic::{catch_unwind, AssertUnwindSafe},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use rand_10::Rng;
 use zakura_chain::{
     amount::{Amount, NonNegative},
@@ -39,9 +50,13 @@ use zakura_rt::{
 use super::sim::{Received, SimEffect, SimState, TxRelayEvent, TxRelayObserver};
 use super::{
     machine::{
-        body_lease, max_body_lease, peer::Hello, CallId, CloseReason, Granted, HaveRoom, Mail,
-        Marks, Paid, PeerKey, PeerMachine, PoolView, RelayConfig, RelayEffect, SessionId, Shared,
-        Time, Unfunded, Unreserved, Verdict, Violation, WaiterId, MAX_SERVES, RANK_INTERVAL,
+        body_lease,
+        feed::{Batch, Feed},
+        max_body_lease,
+        peer::Hello,
+        CallId, CloseReason, Granted, HaveRoom, Mail, Marks, Paid, PeerKey, PeerMachine, PoolView,
+        RelayConfig, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict,
+        Violation, WaiterId, MAX_SERVES, RANK_INTERVAL,
     },
     sessions::{LiveSession, TxRelaySessions},
     wire::{
@@ -317,7 +332,28 @@ enum WriterReport {
 }
 
 /// The `tx-relay` service.
+type Session = (Routine, FramedRecv, FramedRecv);
+
+// Keep one runnable future per session. The transport owns each bounded
+// receive queue. Yield after one event so a busy peer cannot drain its inbox
+// ahead of other ready peers.
+async fn coordinate(mut incoming: mpsc::Receiver<Session>) {
+    let mut sessions = FuturesUnordered::new();
+    let mut open = true;
+    while open || !sessions.is_empty() {
+        zakura_rt::select! {
+            next = incoming.recv(), if open => match next {
+                Some((routine, data, state)) => sessions.push(routine.run(data, state)),
+                None => open = false,
+            },
+            _ = sessions.next(), if !sessions.is_empty() => {}
+        }
+    }
+}
+
+/// Runs the peer routines for one node.
 pub struct TxRelayService {
+    coordinator: Option<mpsc::Sender<Session>>,
     /// What each session's routine is wired to.
     wiring: Wiring,
     /// Keys the hash that names peers to the machine, so no peer can choose
@@ -356,6 +392,8 @@ struct Handle {
     wake: Arc<Notify>,
     /// What other sessions' steps left for it.
     mail: Vec<Mail>,
+    /// Only sessions with pending ids need wakes for freed ids.
+    holds_pending: bool,
 }
 
 /// Pool calls in flight.
@@ -422,7 +460,7 @@ impl TxRelayService {
     /// bytes from `memory_pool`'s `Consumer::Tx` when it arrives. A body
     /// whose supplier's address is in `startup`'s unconditional peers when
     /// it arrives is never charged. Each session is published in `sessions` from when its routine
-    /// holds a view of the pool until the session ends or the pool stops.
+    /// has read the pool until the session ends or the pool stops.
     pub fn spawn(
         startup: TxRelayStartup,
         memory_pool: MemoryPool,
@@ -455,16 +493,20 @@ impl TxRelayService {
         } = startup;
         let mut key = [0; 8];
         zakura_rt::rand::rng().fill_bytes(&mut key);
-        let node = Node::new(
+        let mut node = Node::new(
             &pool,
             RelayConfig {
                 fan_out: config.fan_out(),
                 short_id_key: u64::from_le_bytes(key),
             },
         );
+        zakura_rt::rand::rng().fill_bytes(&mut key);
+        node.shared.reactor.random = u64::from_le_bytes(key);
         let (handoff, handed) = mpsc::unbounded_channel();
+        let feed = Feed::new(node.shared.short_ids.clone());
         let wiring = Wiring {
             node: Arc::new(Mutex::new(node)),
+            feed: Arc::new(Mutex::new(feed)),
             pool,
             peer_tx: PeerTxBytes::new(&memory_pool),
             memory_pool,
@@ -498,7 +540,16 @@ impl TxRelayService {
             .hash_length(8)
             .key(&key)
             .personal(b"Zakura_TxPeerKey");
-        Self { wiring, peer_key }
+        let coordinator = {
+            let (tx, rx) = mpsc::channel(128);
+            task::spawn_named("tx-relay-coordinator", coordinate(rx));
+            Some(tx)
+        };
+        Self {
+            wiring,
+            peer_key,
+            coordinator,
+        }
     }
 
     /// The machine's name for `peer`, the same for every connection to it: a
@@ -603,7 +654,16 @@ impl Service for TxRelayService {
             session_cancel,
             rtt,
         );
-        task::spawn_named("tx-relay-routine", routine.run(data_recv, state_recv));
+        if let Some(coordinator) = &self.coordinator {
+            if let Err(error) = coordinator.try_send((routine, data_recv, state_recv)) {
+                let (routine, _, _) = error.into_inner();
+                routine.cancel.cancel();
+                routine.finish();
+                metrics::counter!("zakura.p2p.tx_relay.coordinator_refused").increment(1);
+            }
+        } else {
+            task::spawn_named("tx-relay-routine", routine.run(data_recv, state_recv));
+        }
     }
 
     fn remove_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) {
@@ -643,9 +703,12 @@ fn spawn_writer(
 ) -> mpsc::Sender<Outgoing> {
     let (frames, mut queue) = mpsc::channel::<Outgoing>(depth);
     task::spawn_named("tx-relay-writer", async move {
+        zakura_rt::pin! {
+            let cancelled = cancel.cancelled();
+        }
         loop {
             let frame = zakura_rt::select! {
-                () = cancel.cancelled() => return,
+                () = &mut cancelled => return,
                 frame = queue.recv() => match frame {
                     Some(frame) => frame,
                     None => return,
@@ -762,7 +825,7 @@ struct SessionIo {
     /// The peer and connection the session runs on.
     connection: (ZakuraPeerId, ZakuraConnId),
     /// The session's entry in the live-session record, once the routine
-    /// holds a view of the pool. It is removed when this drops.
+    /// has read the pool. It is removed when this drops.
     live: Option<LiveSession>,
 }
 
@@ -889,6 +952,9 @@ impl PoolView for SnapshotView {
 #[derive(Clone)]
 struct Wiring {
     node: Arc<Mutex<Node>>,
+    /// The pool's change log, as every routine reads it. No routine takes
+    /// the node's lock while it holds this one.
+    feed: Arc<Mutex<Feed>>,
     pool: PoolHandle,
     /// The node's memory pool, whose `Consumer::Tx` funds each fetched body
     /// from its arrival (`02 §7` item 7).
@@ -909,6 +975,18 @@ struct Wiring {
     observer: Option<TxRelayObserver>,
 }
 
+/// What a routine reads of the pool at once.
+struct PoolRead {
+    /// The pool's newest publication.
+    snapshot: Arc<PoolSnapshot>,
+    /// The changes up to it since the routine's last read, or `None` if the
+    /// routine has no place in the log.
+    batches: Option<Vec<Arc<Batch>>>,
+    /// The refusals this read added to the feed, which it applies.
+    refused: Vec<UnminedTxId>,
+    mined: Vec<UnminedTxId>,
+}
+
 /// One session's routine. See the module docs.
 struct Routine {
     machine: PeerMachine,
@@ -925,9 +1003,11 @@ struct Routine {
     /// reports to the ranking once a [`RANK_INTERVAL`], from `rtt_due` on.
     rtt: Option<zakura_quic::RttReader>,
     rtt_due: Instant,
-    /// The pool as this routine last read it, and its place in the log, or
-    /// `None` before the first snapshot.
-    view: SnapshotView,
+    /// Whether the pool was on when it last read it.
+    pool_active: bool,
+    /// How far it read the pool's change log, once it has read the pool. It
+    /// holds no snapshot between steps, so the publisher can update the
+    /// indexes in place.
     cursor: Option<ChangeSeq>,
     /// Whether the core behind the pool is still running.
     pool_open: bool,
@@ -939,6 +1019,9 @@ struct Routine {
     /// Ends the wait on each held reservation's cancellation once the
     /// reservation leaves the routine.
     fetch_waits: HashMap<ReservationId, CancellationToken>,
+    /// Shared-state deadline (backoff/cooldown) cached at the end of the last
+    /// step so [`Self::next_wake`] needs no shared lock.
+    shared_deadline: Option<Time>,
 }
 
 impl Routine {
@@ -956,7 +1039,7 @@ impl Routine {
         let wake = Arc::new(Notify::new());
         let view = SnapshotView::empty();
         let now = Instant::now().saturating_duration_since(wiring.base);
-        let (machine, effects, wakes, max_tx_bytes) = {
+        let (mut machine, shared_deadline, effects, wakes, max_tx_bytes) = {
             let mut node = wiring.node.lock().expect("the node is never poisoned");
             let node = &mut *node;
             let marks = Marks::of(&node.shared);
@@ -977,16 +1060,24 @@ impl Routine {
                     close: io.close.clone(),
                     wake: wake.clone(),
                     mail: Vec::new(),
+                    holds_pending: machine.holds_pending(),
                 },
             );
             count_sessions(node);
+            let shared_deadline = machine.shared_deadline(&node.shared);
             let effects = std::mem::take(&mut node.shared.effects);
             let wakes = route(node, marks, Some(machine.session()));
-            (machine, effects, wakes, node.shared.max_tx_bytes)
+            (
+                machine,
+                shared_deadline,
+                effects,
+                wakes,
+                node.shared.max_tx_bytes,
+            )
         };
-        for wake in wakes {
-            wake.notify_one();
-        }
+        wakes.notify();
+        machine.pause = wiring.record.pause.clone();
+        machine.pause.register(&wake);
         let hello = TxRelayMessage::Hello {
             // `MAX_SERVES` is a small constant that fits a `u16`.
             serves: u16::try_from(MAX_SERVES).unwrap_or(u16::MAX),
@@ -1004,13 +1095,14 @@ impl Routine {
             cancel,
             rtt,
             rtt_due: Instant::now(),
-            view,
+            pool_active: false,
             cursor: None,
             pool_open: true,
             calls: FuturesUnordered::new(),
             reservations: HashMap::default(),
             tx_leases: HashMap::default(),
             fetch_waits: HashMap::default(),
+            shared_deadline,
         };
         for effect in effects {
             routine.effect(effect);
@@ -1033,15 +1125,54 @@ impl Routine {
 
     /// Runs the session until it ends: reads its frames, the pool's answers
     /// and publications, its wakes, and its deadlines.
-    async fn run(mut self, mut data: FramedRecv, mut state: FramedRecv) {
+    async fn run(mut self, data: FramedRecv, state: FramedRecv) {
+        // Each session shares the coordinator task. Isolate both polling
+        // and cleanup so a failed peer cannot drop the other futures.
+        let session = self.machine.session();
+        let cancel = self.cancel.clone();
+        if AssertUnwindSafe(self.drive(data, state))
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            cancel.cancel();
+            tracing::error!(?session, "tx-relay session panicked");
+        }
+        if catch_unwind(AssertUnwindSafe(|| self.finish())).is_err() {
+            cancel.cancel();
+            tracing::error!(?session, "tx-relay cleanup panicked");
+        }
+    }
+
+    async fn drive(&mut self, mut data: FramedRecv, mut state: FramedRecv) {
         let mut reader = self.wiring.pool.reader();
         self.read_pool();
         self.after_step();
+        let cancel = self.cancel.clone();
+        let wake = self.wake.clone();
+        let mut sleep_deadline = None;
+        zakura_rt::pin! {
+            let cancelled = cancel.cancelled();
+            let woken = wake.notified();
+            let sleep = time::sleep(Duration::ZERO);
+        }
+        let mut turn = 0;
         while !self.machine.is_ended() {
-            let wake = self.wake.clone();
-            let deadline = self.next_wake();
+            // Until then the pool's publications wait, and the next read
+            // takes them together.
+            let reads_from = Some(self.wiring.base + self.machine.reads_from())
+                .filter(|at| *at > Instant::now());
+            let reads_again = reads_from.filter(|_| self.pool_open);
+            match self.next_wake().into_iter().chain(reads_again).min() {
+                Some(deadline) if sleep_deadline != Some(deadline) => {
+                    sleep.as_mut().reset(deadline);
+                    sleep_deadline = Some(deadline);
+                }
+                Some(_) => {}
+                None => sleep_deadline = None,
+            }
             zakura_rt::select! {
-                () = self.cancel.cancelled() => break,
+                () = &mut cancelled => break,
                 frame = data.recv() => {
                     let Some(frame) = frame else { break };
                     if !self.data_frame(frame, &mut data).await {
@@ -1057,7 +1188,7 @@ impl Routine {
                 Some(result) = self.calls.next(), if !self.calls.is_empty() => {
                     self.pool_result(result);
                 }
-                changed = reader.snapshot_changed(), if self.pool_open => {
+                changed = reader.snapshot_changed(), if self.pool_open && reads_from.is_none() => {
                     if changed {
                         self.read_pool();
                     } else {
@@ -1065,10 +1196,38 @@ impl Routine {
                     }
                 }
                 Some(report) = self.io.reports.recv() => self.writer_report(report),
-                () = wake.notified() => self.tick(),
-                () = time::sleep_until(deadline) => self.tick(),
+                () = &mut woken => {
+                    woken.set(wake.notified());
+                    self.tick();
+                }
+                () = &mut sleep, if sleep_deadline.is_some() => {
+                    sleep_deadline = None;
+                    if self.next_wake().is_some_and(|at| at <= Instant::now()) {
+                        self.tick();
+                    }
+                }
             }
             self.after_step();
+            {
+                // Reclaim ready slots without letting one peer monopolize
+                // the coordinator or delaying a frame for a pending verdict.
+                for _ in 0..4 {
+                    if self.machine.is_ended() || self.calls.is_empty() {
+                        break;
+                    }
+                    let Some(Some(result)) = self.calls.next().now_or_never() else {
+                        break;
+                    };
+                    self.pool_result(result);
+                    self.after_step();
+                }
+                // Bound each turn even when a peer always has frames ready.
+                turn += 1;
+                if turn == 4 {
+                    turn = 0;
+                    task::yield_now().await;
+                }
+            }
         }
         // The transport retires a session it cannot write to by its write
         // deadline. That peer stopped reading, a stall as a full writer
@@ -1076,7 +1235,6 @@ impl Routine {
         if data.failure() == Some(OrderedStreamFailure::WriteTimeout) {
             self.step(stopped_reading);
         }
-        self.finish();
     }
 
     /// Hands what the data writer reported to the machine.
@@ -1099,8 +1257,16 @@ impl Routine {
         &mut self,
         input: impl FnOnce(&mut PeerMachine, &mut Shared, &dyn PoolView, Time) -> R,
     ) -> R {
+        let view = self.current_view();
+        self.step_with_view(view, input)
+    }
+
+    fn step_with_view<R>(
+        &mut self,
+        view: SnapshotView,
+        input: impl FnOnce(&mut PeerMachine, &mut Shared, &dyn PoolView, Time) -> R,
+    ) -> R {
         let now = self.now();
-        let view = self.view.clone();
         let session = self.machine.session();
         let (result, effects, closes, wakes) = {
             let mut node = self.wiring.node.lock().expect("the node is never poisoned");
@@ -1119,6 +1285,10 @@ impl Routine {
             if self.machine.part_full() && !self.wiring.peer_tx.wait_if_full(peer, &self.wake) {
                 self.machine.part_freed(&mut node.shared, &view, now);
             }
+            self.shared_deadline = self.machine.shared_deadline(&node.shared);
+            if let Some(handle) = node.sessions.get_mut(&session) {
+                handle.holds_pending = self.machine.holds_pending();
+            }
             let effects = std::mem::take(&mut node.shared.effects);
             #[cfg(zakura_sim)]
             self.report_step(&node.shared, &effects);
@@ -1126,15 +1296,15 @@ impl Routine {
             let wakes = route(node, marks, Some(session));
             (result, effects, closes, wakes)
         };
-        for wake in wakes {
-            wake.notify_one();
-        }
         for (close, reason) in closes {
             close.close(close_outcome(reason));
         }
         for effect in effects {
             self.effect(effect);
         }
+        // A session woken to use a slot this step gave back reserves it after
+        // the pool learns of it.
+        wakes.notify();
         self.stopped_reading();
         result
     }
@@ -1171,7 +1341,7 @@ impl Routine {
     }
 
     /// What this routine does after each input: sends announcements and
-    /// joins the live-session record once it holds a view of the pool.
+    /// joins the live-session record once it has read the pool.
     fn after_step(&mut self) {
         self.flush_adverts();
         let open = !self.machine.is_ended() && self.pool_open;
@@ -1187,16 +1357,16 @@ impl Routine {
 
     /// When this routine next has something due: the machine's deadline,
     /// which covers its next `Have` try, or its next round-trip time report.
-    fn next_wake(&self) -> Instant {
-        let far = Instant::now() + Duration::from_secs(3600);
-        let machine = {
-            let node = self.wiring.node.lock().expect("the node is never poisoned");
-            self.machine.next_deadline(&node.shared)
-        };
-        let machine = machine.map_or(far, |at| self.wiring.base + at);
-        match self.rtt {
-            Some(_) => machine.min(self.rtt_due),
-            None => machine,
+    fn next_wake(&self) -> Option<Instant> {
+        let machine = self
+            .machine
+            .next_deadline_with_shared(self.shared_deadline)
+            .map(|at| self.wiring.base + at);
+        match (machine, self.rtt.is_some()) {
+            (Some(machine), true) => Some(machine.min(self.rtt_due)),
+            (Some(machine), false) => Some(machine),
+            (None, true) => Some(self.rtt_due),
+            (None, false) => None,
         }
     }
 
@@ -1285,7 +1455,19 @@ impl Routine {
                     .into_iter()
                     .map(|(id, size, _fee)| (id, size))
                     .collect();
-                self.step(|machine, shared, pool, now| machine.have(shared, pool, &entries, now));
+                let view = self.current_view();
+                match self.machine.hear(&view, entries) {
+                    None => self.step(PeerMachine::credit_overrun),
+                    Some(wanted) if wanted.is_empty() => {
+                        if let Some(add) = self.machine.grant(self.now()) {
+                            let session = self.machine.session();
+                            self.effect(RelayEffect::Credit { session, add });
+                        }
+                    }
+                    Some(wanted) => self.step(|machine, shared, pool, now| {
+                        machine.have(shared, pool, &wanted, now);
+                    }),
+                }
             }
             TxRelayMessage::GetTxs(id) => {
                 // The writer reports an answer it started before handing it
@@ -1297,6 +1479,10 @@ impl Routine {
                 self.step(|machine, shared, pool, now| machine.get_txs(shared, pool, id, now));
             }
             TxRelayMessage::NotFound(id) => {
+                // The machine may announce the id now, and counts the advert
+                // delay from the admission, which this session may not have
+                // read yet.
+                self.read_pool();
                 self.step(|machine, shared, pool, now| machine.not_found(shared, pool, id, now));
             }
             TxRelayMessage::Tx { id, body } => {
@@ -1464,40 +1650,110 @@ impl Routine {
         }
     }
 
+    /// The pool's newest publication, for one step. This session's place in
+    /// the log can be behind it. A session that has not read the pool, or a
+    /// pool that turned on or off since, reads it first.
+    fn current_view(&mut self) -> SnapshotView {
+        match self.wiring.pool.snapshot() {
+            Some(snapshot) if self.cursor.is_some() && snapshot.active == self.pool_active => {
+                SnapshotView(snapshot)
+            }
+            _ => self.read_pool(),
+        }
+    }
+
     /// Reads the pool's newest publication and hands it to the machine:
     /// every change after this routine's place, or the whole pool when it
     /// has no place in the log.
-    fn read_pool(&mut self) {
-        let view = match self.cursor {
-            Some(cursor) => self.wiring.pool.view(cursor),
-            None => self.wiring.pool.snapshot().map(|snapshot| PortView {
-                snapshot,
-                changes: ChangesSince::Resync,
-            }),
+    fn read_pool(&mut self) -> SnapshotView {
+        let Some(read) = self.read_feed() else {
+            return SnapshotView::empty();
         };
-        let Some(view) = view else {
-            return;
-        };
-        let activated = !self.view.0.active && view.snapshot.active;
-        self.cursor = Some(view.snapshot.last_change);
-        self.view = SnapshotView(view.snapshot);
-        match view.changes {
-            ChangesSince::Entries(entries) => {
-                let changes: Vec<(u64, _)> = entries
-                    .into_iter()
-                    .map(|entry| (entry.seq.0, entry.change))
-                    .collect();
-                self.step(|machine, shared, pool, now| {
-                    let read = shared.log(changes, now);
-                    machine.pool_changed(shared, pool, &read, activated, now);
+        let snapshot = SnapshotView(read.snapshot);
+        let (batches, refused) = (read.batches, read.refused);
+        let initial = self.cursor.is_none();
+        let activated = !self.pool_active && snapshot.live();
+        self.cursor = Some(snapshot.0.last_change);
+        self.pool_active = snapshot.live();
+        match batches {
+            Some(batches) => {
+                self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
+                    // Only the session that appended these changes settles
+                    // mined entries. Other holders observe the wanted ring.
+                    for id in &read.mined {
+                        if let Some(entry) = shared.wanted.entry(*id) {
+                            shared.wanted.decide(*id, entry.generation);
+                        }
+                    }
+                    shared.refused(&refused, now);
+                    machine.pool_changed(shared, pool, activated, now);
                 });
+                let now = self.now();
+                for advert in self.machine.read_log(snapshot.live(), &batches, now) {
+                    self.effect(advert);
+                }
             }
-            ChangesSince::Resync => {
-                self.step(|machine, shared, pool, now| {
+            None => {
+                if !initial {
+                    metrics::counter!("zakura.p2p.tx_relay.pool_resyncs").increment(1);
+                }
+                self.step_with_view(snapshot.clone(), |machine, shared, pool, now| {
+                    // Only the session that appended these changes settles
+                    // mined entries. Other holders observe the wanted ring.
+                    for id in &read.mined {
+                        if let Some(entry) = shared.wanted.entry(*id) {
+                            shared.wanted.decide(*id, entry.generation);
+                        }
+                    }
+                    shared.refused(&refused, now);
                     machine.pool_resynced(shared, pool, activated, now);
                 });
             }
         }
+        snapshot
+    }
+
+    /// Brings the feed up to the pool's newest publication and reads it from
+    /// this routine's place. `None` until the core has published.
+    fn read_feed(&self) -> Option<PoolRead> {
+        let mut feed = self.wiring.feed.lock().expect("the feed is never poisoned");
+        let pool = &self.wiring.pool;
+        let PortView { snapshot, changes } = match feed.end() {
+            Some(end) => pool.view(ChangeSeq(end))?,
+            None => PortView {
+                snapshot: pool.snapshot()?,
+                changes: ChangesSince::Resync,
+            },
+        };
+        let end = snapshot.last_change.0;
+        let mut mined = Vec::new();
+        let refused = match changes {
+            ChangesSince::Entries(entries) => {
+                use zakura_node_services::mempool::port::{Change, RemovalReason};
+                let changes = entries.into_iter().map(|entry| {
+                    if let Change::Removed {
+                        id,
+                        reason: RemovalReason::Mined,
+                    } = entry.change
+                    {
+                        mined.push(id);
+                    }
+                    (entry.seq.0, entry.change)
+                });
+                feed.push(changes, end, self.now(), |id| size_in(&snapshot, *id))
+            }
+            ChangesSince::Resync => {
+                feed.restart(end);
+                Vec::new()
+            }
+        };
+        let batches = self.cursor.and_then(|cursor| feed.since(cursor.0));
+        Some(PoolRead {
+            snapshot,
+            batches,
+            mined,
+            refused,
+        })
     }
 
     /// The core is gone. Its receiver stays ready, so this routine stops
@@ -1641,12 +1897,21 @@ impl Routine {
     fn effect(&mut self, effect: RelayEffect) {
         match effect {
             RelayEffect::Ask { id, .. } => {
+                // The machine committed this request when it booked the timer.
+                if self.machine.pause.active() {
+                    metrics::counter!("zakura.p2p.tx_relay.pause_prior_get").increment(1);
+                }
                 self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::GetTxs(id));
             }
             // The machine queued the id, and `flush_adverts` asks it for an
             // `Have` after every step.
             RelayEffect::Advert { .. } => {}
-            RelayEffect::Serve { id, .. } => self.serve(id),
+            RelayEffect::Serve { id, .. } => {
+                if self.machine.pause.active() {
+                    metrics::counter!("zakura.p2p.tx_relay.pause_serve").increment(1);
+                }
+                self.serve(id);
+            }
             RelayEffect::NotFound { id, .. } => {
                 self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::NotFound(id));
             }
@@ -1730,11 +1995,16 @@ impl Routine {
                     return;
                 };
                 let pool = self.wiring.pool.clone();
-                self.calls.push(Box::pin(async move {
+                let mut failed: PoolCall = Box::pin(async move {
                     pool.fetch_failed(reservation, Instant::now() + POOL_ANSWER)
                         .await;
                     PoolResult::Done
-                }));
+                });
+                // The first poll sends it if the core's queue has room, so the
+                // session woken for this slot reserves after it.
+                if failed.as_mut().now_or_never().is_none() {
+                    self.calls.push(failed);
+                }
             }
         }
     }
@@ -1783,6 +2053,10 @@ impl Routine {
     /// so while it waits, new announcements join the frame, and a session
     /// batches only under load.
     fn flush_adverts(&mut self) {
+        if !self.machine.wants_have() {
+            return;
+        }
+        let view = self.current_view();
         loop {
             // One instant for the check, the machine's decision and the
             // payment, so a refill between two samples cannot let the
@@ -1798,11 +2072,14 @@ impl Routine {
                     MeteredReady::Unwritten => Paid::Unwritten,
                 },
             };
-            let entries = self.machine.next_have(&self.view, room, at);
+            let entries = self.machine.next_have(&view, room, at);
             if entries.is_empty() {
                 return;
             }
-            let message = TxRelayMessage::Have(with_fees(&self.view.0, entries));
+            if self.machine.pause.active() {
+                metrics::counter!("zakura.p2p.tx_relay.pause_prior_have").increment(1);
+            }
+            let message = TxRelayMessage::Have(with_fees(&view.0, entries));
             let Ok(frame) = encode_frame(&message) else {
                 return;
             };
@@ -1886,28 +2163,54 @@ fn closers(
         .collect()
 }
 
+/// Count notifications outside the shared node lock.
+#[derive(Default)]
+struct Wakes {
+    recipients: Vec<Arc<Notify>>,
+    /// How many sessions' turns for room came.
+    openings: u64,
+}
+
+impl Wakes {
+    fn notify(self) {
+        if self.openings != 0 {
+            metrics::counter!("zakura.p2p.tx_relay.openings").increment(self.openings);
+        }
+        for wake in self.recipients {
+            wake.notify_one();
+        }
+    }
+}
+
 /// Leaves each effect on another session as mail for the sessions it
 /// reaches, and returns the wakes the step owes, by the machine's rules:
-/// each session an effect reaches, and every session but `stepped` once
-/// [`Marks::wake_all`] says so. `stepped` read the ring in its own step.
-fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Vec<Arc<Notify>> {
-    let mut wakes = Vec::new();
+/// sessions with mail, potential holders of freed ids, and sessions whose
+/// turn for room came. The session that stepped has already read the ring.
+fn route(node: &mut Node, marks: Marks, stepped: Option<SessionId>) -> Wakes {
+    let mut wakes = Wakes::default();
     for effect in std::mem::take(&mut node.shared.node) {
         let live = node.sessions.iter();
         let (to, mail) = effect.reach(live.map(|(session, handle)| (*session, handle.peer)));
         for session in to {
             if let Some(handle) = node.sessions.get_mut(&session) {
                 handle.mail.extend(mail);
-                wakes.push(handle.wake.clone());
+                wakes.recipients.push(handle.wake.clone());
             }
         }
     }
-    if marks.wake_all(&node.shared) {
-        let others = node
-            .sessions
-            .iter()
-            .filter(|(session, _)| Some(**session) != stepped);
-        wakes.extend(others.map(|(_, handle)| handle.wake.clone()));
+    let targets = marks.take_wakes(&mut node.shared);
+    if targets.any() {
+        for (&session, handle) in &node.sessions {
+            if Some(session) != stepped && targets.wakes(session, handle.holds_pending) {
+                wakes.recipients.push(handle.wake.clone());
+            }
+        }
+    }
+    for session in targets.called {
+        if let Some(handle) = node.sessions.get(&session) {
+            wakes.openings += 1;
+            wakes.recipients.push(handle.wake.clone());
+        }
     }
     wakes
 }
@@ -2002,9 +2305,7 @@ fn ended_result(
     };
     // The only other effects here give a grant back, which dropping it does.
     drop((grant, effects));
-    for wake in wakes {
-        wake.notify_one();
-    }
+    wakes.notify();
     for (close, reason) in closes {
         close.close(close_outcome(reason));
     }

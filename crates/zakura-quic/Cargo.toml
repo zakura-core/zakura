@@ -11,6 +11,9 @@ keywords.workspace = true
 categories = ["cryptography::cryptocurrencies", "network-programming"]
 
 [features]
+# Allow the compile-time size selector for private Regtest builds.
+private-block-size = []
+
 default = []
 # `Conn::shared_id`, for other crates' unit tests. A simulator build gets it
 # from `--cfg zakura_sim`.

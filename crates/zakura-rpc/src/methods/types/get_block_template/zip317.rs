@@ -7,6 +7,8 @@
 //! ZIP-317 block size, sigop and unpaid-action limits, and the ZIP 218
 //! shielded limits once they are active.
 
+use std::sync::Arc;
+
 use zakura_chain::{
     amount::{self, Amount},
     block::{Height, MAX_BLOCK_BYTES},
@@ -41,15 +43,15 @@ use crate::methods::types::get_block_template::InBlockTxDependenciesDepth;
 
 use super::MinerParams;
 
-use indexed::IndexedSelector;
+use indexed::{select_independent, IndexedSelector};
 
 /// Used in the return type of [`select_mempool_transactions()`] for test compilations.
 #[cfg(test)]
-pub(crate) type SelectedMempoolTx = (InBlockTxDependenciesDepth, VerifiedUnminedTx);
+pub(crate) type SelectedMempoolTx = (InBlockTxDependenciesDepth, Arc<VerifiedUnminedTx>);
 
 /// Used in the return type of [`select_mempool_transactions()`] for non-test compilations.
 #[cfg(not(test))]
-pub(crate) type SelectedMempoolTx = VerifiedUnminedTx;
+pub(crate) type SelectedMempoolTx = Arc<VerifiedUnminedTx>;
 
 /// The serialized size of the block header nonce.
 const BLOCK_HEADER_NONCE_BYTES: usize = 32;
@@ -69,6 +71,24 @@ pub(super) fn block_template_overhead_bytes(net: &Network) -> usize {
         .zcash_serialized_size();
 
     header_bytes + transaction_count_bytes
+}
+
+/// Return the ZIP-317 transaction budget for the compact miner's refresh timer.
+pub(crate) fn template_transaction_bytes(
+    net: &Network,
+    height: Height,
+    miner_params: &MinerParams,
+    nsm_value_balance: Option<Amount<amount::NonNegative>>,
+    extra_coinbase_null_data_len: Option<usize>,
+) -> Result<usize, TransactionError> {
+    let coinbase = TransactionTemplate::coinbase_resource_usage(
+        net,
+        height,
+        miner_params,
+        nsm_value_balance,
+        extra_coinbase_null_data_len,
+    )?;
+    Ok(BlockTemplateLimits::initial(net, height, coinbase).remaining_bytes)
 }
 
 /// Selects mempool transactions for block production within the [ZIP-317]
@@ -99,7 +119,7 @@ pub fn select_mempool_transactions(
     height: Height,
     miner_params: &MinerParams,
     nsm_value_balance: Option<Amount<amount::NonNegative>>,
-    mempool_txs: Vec<VerifiedUnminedTx>,
+    mempool_txs: Vec<Arc<VerifiedUnminedTx>>,
     mempool_tx_deps: TransactionDependencies,
     extra_coinbase_null_data_len: Option<usize>,
 ) -> Result<Vec<SelectedMempoolTx>, TransactionError> {
@@ -113,35 +133,37 @@ pub fn select_mempool_transactions(
     let limits = BlockTemplateLimits::initial(net, height, coinbase_resources);
 
     // The mempool drops the transactions in a frozen pool before the freeze height, but a
-    // template is built from a mempool snapshot that can be older than the tip. Dropping a
-    // transaction also leaves out the transactions that depend on it. Templates below every
-    // freeze height skip the scan.
+    // template is built from a mempool snapshot that can be older than the tip. Templates below
+    // every freeze height skip the check.
     let freezes = miner_params.shielded_pool_freezes();
-    let mut mempool_txs = mempool_txs;
+    let checks_freezes = freezes.iter().any(|(_, freeze)| height >= freeze.height);
 
-    if freezes.iter().any(|(_, freeze)| height >= freeze.height) {
-        mempool_txs.retain(|tx| {
-            freezes
-                .frozen_pool_used_by(tx.transaction.transaction(), height)
-                .is_none()
-        });
-    }
-
-    // A snapshot taken before recovery activated can still contain ordinary
-    // transactions from a closed pool. Recovery transfers have no ordinary bundle.
-    if net.recovery_active(height) {
-        mempool_txs.retain(|tx| {
-            let tx = tx.transaction.transaction();
+    // A rollback can leave transactions from a different recovery epoch
+    // in the snapshot. Apply the rules of the block we are building.
+    let recovery = net.recovery_active(height);
+    let orchard_closed = net.orchard_closed_by_recovery(height);
+    let is_candidate = |tx: &Arc<VerifiedUnminedTx>| {
+        let tx = tx.transaction.transaction();
+        if checks_freezes && freezes.frozen_pool_used_by(tx, height).is_some() {
+            return false;
+        }
+        if orchard_closed && tx.has_standard_orchard_bundle() {
+            return false;
+        }
+        if recovery {
             !tx.has_standard_sapling_bundle() && !tx.has_standard_ironwood_bundle()
-        });
-    } else {
-        // A reorg can move a snapshot of verified payments back before NU9 or recovery.
-        mempool_txs.retain(|tx| !tx.transaction.transaction().contains_pq_shielded_bundles());
-    }
-    if net.orchard_closed_by_recovery(height) {
-        mempool_txs.retain(|tx| !tx.transaction.transaction().has_standard_orchard_bundle());
+        } else {
+            !tx.contains_pq_shielded_bundles()
+        }
+    };
+
+    if mempool_tx_deps.dependencies().is_empty() {
+        let candidates = mempool_txs.into_iter().filter(is_candidate);
+        return Ok(select_independent(candidates, limits));
     }
 
+    let mut mempool_txs = mempool_txs;
+    mempool_txs.retain(is_candidate);
     Ok(IndexedSelector::new(mempool_txs, mempool_tx_deps, limits).select())
 }
 

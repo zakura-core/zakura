@@ -128,7 +128,7 @@ use types::{
         synced_to_tip,
         trace::{next_request_id, BuildTimes, MiningTemplateTrace, WaitReason},
         BlockTemplateResponse, BlockTemplateTimeSource, GetBlockTemplateHandler,
-        GetBlockTemplateParameters, GetBlockTemplateResponse, TemplateBuildWork,
+        GetBlockTemplateParameters, GetBlockTemplateResponse, QueuedTemplate, TemplateBuildWork,
     },
     get_blockchain_info::GetBlockchainInfoBalance,
     get_mempool_info::GetMempoolInfoResponse,
@@ -160,6 +160,79 @@ where
     S::Error: ToString,
 {
     service.oneshot(request).await.map_misc_error()
+}
+
+/// Wake once the remaining space cannot fit another average transaction.
+/// Selection still checks each transaction against the actual block limits.
+fn pool_fills_template(limit: usize, bytes: usize, count: usize) -> bool {
+    count != 0 && (bytes >= limit || limit - bytes < bytes / count)
+}
+
+#[test]
+fn compact_refresh_waits_for_a_full_transaction_budget() {
+    assert!(!pool_fills_template(1000, 0, 0));
+    assert!(!pool_fills_template(1000, 750, 3));
+    assert!(pool_fills_template(1000, 900, 3));
+    assert!(pool_fills_template(1000, 1000, 4));
+    assert!(pool_fills_template(1000, 1250, 5));
+}
+
+/// Poll only summary bytes until the compact template fills. A stalled stats
+/// request must not extend the regular refresh deadline.
+async fn wait_for_template_refresh<M>(mempool: M, watch_limit: Option<usize>)
+where
+    M: Service<mempool::Request, Response = mempool::Response> + Clone,
+    M::Error: ToString,
+{
+    let interval = Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL);
+    let Some(limit) = watch_limit else {
+        tokio::time::sleep(interval).await;
+        return;
+    };
+    let filled = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(mempool::Response::QueueStats { size, bytes, .. }) =
+                call_service(mempool.clone(), mempool::Request::QueueStats).await
+            {
+                if pool_fills_template(limit, bytes, size) {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(interval, filled).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_refresh_wakes_on_fill_and_bounds_stalled_stats() {
+    let full = tower::service_fn(|request| async move {
+        assert!(matches!(request, mempool::Request::QueueStats));
+        Ok::<_, std::convert::Infallible>(mempool::Response::QueueStats {
+            size: 3,
+            bytes: 900,
+            usage: 900,
+            fully_notified: None,
+        })
+    });
+    let start = tokio::time::Instant::now();
+    wait_for_template_refresh(full, Some(1000)).await;
+    assert!(start.elapsed() < Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL));
+    let start = tokio::time::Instant::now();
+    wait_for_template_refresh(full, None).await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL)
+    );
+    let stalled = tower::service_fn(|_| {
+        std::future::pending::<std::result::Result<mempool::Response, std::convert::Infallible>>()
+    });
+    let start = tokio::time::Instant::now();
+    wait_for_template_refresh(stalled, Some(1000)).await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL)
+    );
 }
 
 /// The attempts [`call_at_one_tip`] makes before it gives up.
@@ -855,6 +928,7 @@ pub trait RpcServer {
     /// Zebra verifies blocks in parallel, and keeps recent chains in parallel,
     /// so moving between chains and forking chains is very cheap.
     #[method(name = "getblocktemplate")]
+    #[encode_on_blocking_thread_if(GetBlockTemplateResponse::has_transactions)]
     async fn get_block_template(
         &self,
         parameters: Option<GetBlockTemplateParameters>,
@@ -1288,33 +1362,35 @@ enum Preparation {
 
 /// Runs one template's proposal validation to completion.
 ///
-/// This is the whole cost of preparing a template: building the proposal block, then semantically
-/// verifying every transaction in it. Nothing here is cancellable. A caller that stops waiting
-/// leaves this running, which is why callers must account for it rather than assume it stopped.
+/// This semantically verifies every transaction in the template's proposal block. Nothing here is
+/// cancellable. A caller that stops waiting leaves this running, which is why callers must account
+/// for it rather than assume it stopped.
 async fn verify_server_template<BlockVerifierRouter>(
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
-    network: &Network,
+    template: QueuedTemplate,
+    source: zakura_consensus::PreparedCandidateSource,
 ) -> Preparation
 where
     BlockVerifierRouter: BlockVerifierService,
 {
-    let Ok(block) = proposal_block_from_template(template, None, network) else {
-        tracing::warn!(work_id = %template.work_id(), "server mining template cannot form a proposal");
+    let QueuedTemplate {
+        work_id,
+        previous_block_hash: parent,
+        block,
+    } = template;
+    let Some(block) = block else {
+        tracing::warn!(%work_id, "server mining template cannot form a proposal");
         return Preparation::Rejected;
     };
 
-    // Building the block is itself CPU work, so re-check for shutdown rather than start a
-    // verification whose answer nobody will use.
+    // Do not start a verification whose answer nobody will use.
     if zakura_chain::shutdown::is_shutting_down() {
         return Preparation::Stale;
     }
 
-    let parent = block.header.previous_block_hash;
-    let block = Arc::new(block);
     let request = zakura_consensus::Request::Prepare {
         block: block.clone().into(),
-        source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+        source,
     };
 
     match verifier.oneshot(request).await {
@@ -1323,7 +1399,7 @@ where
             let rejects_template = rejects_template(&error);
             tracing::debug!(
                 ?error,
-                work_id = %template.work_id(),
+                %work_id,
                 ?parent,
                 rejects_template,
                 "mining candidate preparation failed"
@@ -1349,9 +1425,8 @@ where
 /// one speculative worker away from a template a miner could still use.
 fn start_speculative_preparation<BlockVerifierRouter, Tip>(
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
+    template: &QueuedTemplate,
     latest_chain_tip: Tip,
-    network: &Network,
 ) -> Option<tokio::task::JoinHandle<Preparation>>
 where
     BlockVerifierRouter: BlockVerifierService,
@@ -1361,11 +1436,14 @@ where
         return None;
     }
 
-    Some(tokio::spawn({
-        let template = template.clone();
-        let network = network.clone();
-        async move { verify_server_template(verifier, &template, &network).await }.in_current_span()
-    }))
+    Some(tokio::spawn(
+        verify_server_template(
+            verifier,
+            template.clone(),
+            zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
+        )
+        .in_current_span(),
+    ))
 }
 
 /// Validates one template in the foreground, for a caller that needs the answer now.
@@ -1401,7 +1479,7 @@ where
         _ = stale => Preparation::Stale,
         result = tokio::time::timeout(
             TEMPLATE_PREPARATION_TIMEOUT,
-            verify_server_template(verifier, template, network),
+            verify_server_template(verifier, QueuedTemplate::new(template, network), zakura_consensus::PreparedCandidateSource::ServerTemplate),
         ) => result.unwrap_or(Preparation::TimedOut),
     }
 }
@@ -1413,7 +1491,7 @@ where
 async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     gbt: &GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>,
     verifier: BlockVerifierRouter,
-    template: &BlockTemplateResponse,
+    template: &QueuedTemplate,
     latest_chain_tip: &Tip,
     network: &Network,
 ) where
@@ -1422,7 +1500,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     SyncStatus: ChainSyncStatus + Clone + Send + Sync + 'static,
 {
     let parent = template.previous_block_hash;
-    let work_id = template.work_id().clone();
+    let work_id = &template.work_id;
 
     // Once a parent needs recovery, only foreground-validated fallback work may be published.
     // Discard its queued speculative preparations.
@@ -1435,7 +1513,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
     }
 
     let Some(computation) =
-        start_speculative_preparation(verifier, template, latest_chain_tip.clone(), network)
+        start_speculative_preparation(verifier, template, latest_chain_tip.clone())
     else {
         // The chain left this template's parent while it waited its turn.
         metrics::counter!("mining.template_preparation.stale_before_dispatch").increment(1);
@@ -1467,12 +1545,12 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
         Ok(Preparation::Prepared(block)) => {
             gbt.prepared_candidates().insert(
                 block,
-                &work_id,
+                work_id,
                 zakura_consensus::PreparedCandidateSource::ServerTemplate,
                 network,
             );
             gbt.template_rejections
-                .send_if_modified(|state| state.mark_prepared(parent, &work_id));
+                .send_if_modified(|state| state.mark_prepared(parent, work_id));
         }
         Ok(Preparation::Rejected) => {
             gbt.template_rejections.send_if_modified(|state| {
@@ -1483,7 +1561,7 @@ async fn prepare_one_server_template<BlockVerifierRouter, Tip, SyncStatus>(
                 {
                     state.set_parent(parent);
                 }
-                state.reject(parent, &work_id)
+                state.reject(parent, work_id)
             });
             metrics::counter!("mining.template_preparation.rejected").increment(1);
         }
@@ -1525,8 +1603,8 @@ fn rejects_template(error: &zakura_consensus::BoxError) -> bool {
 /// Only a compact solve of a server template qualifies. Peers close a session that sends an
 /// invalid header, so the solve must keep the prepared time: preparation checked that header
 /// against the parent's time and difficulty rules, and the proof of work check covers the nonce
-/// and solution. A solve with a new time publishes after admission. A network that waives proof
-/// of work never relays before commit, as in state's optimistic relay rule.
+/// and solution.
+/// Networks that waive proof of work wait for commit.
 fn may_publish_bpv1_early(
     submission: MinedBlockSubmission,
     keeps_prepared_time: bool,
@@ -1548,6 +1626,7 @@ fn extends_best_tip_with_valid_pow(
     hash: &block::Hash,
 ) -> bool {
     best_tip_hash == Some(header.previous_block_hash)
+        && !network.disable_pow()
         && zakura_consensus::proof_of_work_is_valid(header, network, height, hash)
 }
 
@@ -1873,7 +1952,13 @@ where
         }
 
         if !state.needs_fallback() {
-            self.prepare_template_in_background(&template);
+            let queued = QueuedTemplate::new(&template, &self.network);
+            if let Some(block) = &queued.block {
+                self.gbt
+                    .prepared_candidates()
+                    .remember_template(&queued.work_id, block.clone());
+            }
+            self.prepare_template_in_background(queued);
             // A rejection can land between the snapshot above and this point, which would leave
             // this brand-new work withdrawn the moment it reaches the miner. Recover instead.
             state = self.gbt.template_rejections.borrow().clone();
@@ -1988,6 +2073,16 @@ where
             )
             .await?;
 
+        self.validate_foreground_template(template, chain_info, state)
+            .await
+    }
+
+    async fn validate_foreground_template(
+        &self,
+        template: BlockTemplateResponse,
+        chain_info: &zakura_state::GetBlockTemplateChainInfo,
+        state: &types::get_block_template::TemplateRejections,
+    ) -> Result<Option<GetBlockTemplateResponse>> {
         // One deadline covers validation and the committed-tip check that follows it, so a slow
         // validation cannot hand the tip read an already-expired budget.
         let deadline = tokio::time::Instant::now() + TEMPLATE_PREPARATION_TIMEOUT;
@@ -2094,9 +2189,8 @@ where
     /// Together they hold speculative preparation to one verification in flight at any moment.
     /// A preparation that never returns therefore stops speculation entirely, which is the safe
     /// direction: ordinary submission and foreground recovery do not go through here.
-    fn prepare_template_in_background(&self, template: &BlockTemplateResponse) {
-        let Some((template, mut worker)) = self.gbt.queue_template_preparation(template.clone())
-        else {
+    fn prepare_template_in_background(&self, template: QueuedTemplate) {
+        let Some((template, mut worker)) = self.gbt.queue_template_preparation(template) else {
             metrics::counter!("mining.template_preparation.coalesced").increment(1);
             return;
         };
@@ -2138,7 +2232,7 @@ where
         block: Arc<Block>,
         submitted_at: std::time::Instant,
         submission: MinedBlockSubmission,
-        server_transaction_bytes: Option<Arc<[u8]>>,
+        server_transactions_size: Option<usize>,
         keeps_prepared_time: bool,
     ) -> Result<SubmitBlockResponse> {
         let block_verifier_router = self.gbt.block_verifier_router();
@@ -2152,19 +2246,19 @@ where
         };
         // Block gossip sizes its advert fan-out from this. Sizing walks every transaction, so it
         // runs only after the reservation rejects duplicate and over-capacity submissions. A
-        // server template's serialized transactions already give their length.
-        let size = match &server_transaction_bytes {
-            Some(transactions) => block
+        // prepared server template already knows the size of its transactions.
+        let size = match server_transactions_size {
+            Some(transactions_size) => block
                 .header
                 .zcash_serialized_size()
-                .saturating_add(transactions.len()),
+                .saturating_add(transactions_size),
             None => block.zcash_serialized_size(),
         };
         let bpv1_proposer = self.gbt.bpv1_proposer();
         let check_early_bpv1 =
             (may_publish_bpv1_early(submission, keeps_prepared_time, &self.network)
                 && bpv1_proposer.is_some()
-                && server_transaction_bytes.is_some())
+                && server_transactions_size.is_some())
             .then(|| {
                 let tip = self.latest_chain_tip.clone();
                 let network = self.network.clone();
@@ -2195,7 +2289,6 @@ where
                 pending_blocks: self.gbt.pending_blocks(),
                 optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
                 bpv1_proposer,
-                server_transaction_bytes,
                 check_early_bpv1,
             },
             move |outcome| {
@@ -2736,7 +2829,7 @@ where
 
         // Reference for the legacy error code:
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
-        let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
+        let raw_transaction_bytes = hex_data::decode(raw_transaction_hex.as_bytes())
             .map_error(server::error::LegacyCode::Deserialization)?;
         let mut raw_transaction_reader = raw_transaction_bytes.as_slice();
         let raw_transaction = Transaction::zcash_deserialize_bounded(&mut raw_transaction_reader)
@@ -3301,7 +3394,7 @@ where
                 if verbose {
                     let transactions_by_id = transactions
                         .iter()
-                        .map(|unmined_tx| (unmined_tx.transaction.id().mined_id(), unmined_tx))
+                        .map(|unmined_tx| (unmined_tx.transaction.id().mined_id(), &**unmined_tx))
                         .collect::<HashMap<_, _>>();
                     let map = transactions
                         .iter()
@@ -3996,6 +4089,11 @@ where
 
         // To implement long polling correctly, we split this RPC into multiple phases.
         check_parameters(&parameters)?;
+        let compact_work = parameters.as_ref().is_some_and(|params| {
+            params
+                .capabilities
+                .contains(&types::get_block_template::GetBlockTemplateCapability::CompactWork)
+        });
 
         let request_id = next_request_id();
         let request_started = std::time::Instant::now();
@@ -4094,7 +4192,9 @@ where
                         )
                         .await?
                     {
-                        return Ok(template);
+                        return Ok(
+                            template.for_miner(compact_work, &self.gbt.prepared_candidates())
+                        );
                     }
                     continue 'rebuild;
                 }
@@ -4160,13 +4260,37 @@ where
                 //
                 // TODO: when we're happy with this code, split it into a function.
                 //
-                // Periodically check the mempool for changes.
-                //
-                // Optional TODO:
-                // Remove this polling wait if we switch to using futures to detect sync status
-                // and mempool changes.
+                // Compact miners can use a full template before the next regular refresh.
+                let watch_limit = compact_work
+                    .then(|| {
+                        let height = tip_height.next().ok()?;
+                        let balance = if is_zip234_active(&self.network, height) {
+                            Some(
+                                parent_nsm_value_balance(
+                                    chain_info.value_pools.nsm_value_balance_amount(),
+                                )
+                                .ok()?,
+                            )
+                        } else {
+                            None
+                        };
+                        let extra = self.gbt.template_bpv1_proposer(height).map(|_| {
+                            zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN
+                        });
+                        let limit = types::get_block_template::zip317::template_transaction_bytes(
+                            &self.network,
+                            height,
+                            miner_params,
+                            balance,
+                            extra,
+                        )
+                        .ok()?;
+                        let initial = mempool_txs.iter().map(|tx| tx.transaction.size()).sum();
+                        (!pool_fills_template(limit, initial, mempool_txs.len())).then_some(limit)
+                    })
+                    .flatten();
                 let wait_for_mempool_request =
-                    tokio::time::sleep(Duration::from_secs(MEMPOOL_LONG_POLL_INTERVAL));
+                    wait_for_template_refresh(mempool.clone(), watch_limit);
 
                 // Return immediately if the chain tip has changed.
                 // The clone preserves the seen status of the chain tip.
@@ -4284,7 +4408,7 @@ where
                         continue;
                     }
 
-                    // This timer elapses every few seconds
+                    // The pool filled a compact template or the refresh timer elapsed.
                     _elapsed = wait_for_mempool_request => {
                         wait_reason = WaitReason::Timer;
                         tracing::debug!(
@@ -4293,7 +4417,7 @@ where
                             ?server_long_poll_id,
                             ?client_long_poll_id,
                             MEMPOOL_LONG_POLL_INTERVAL,
-                            "checking for a new mempool change after waiting a few seconds"
+                            "checking for a new mempool change"
                         );
                     }
 
@@ -4328,7 +4452,7 @@ where
                             )
                             .await?
                         {
-                            return Ok(template);
+                            return Ok(template.for_miner(compact_work, &self.gbt.prepared_candidates()));
                         }
                         continue 'rebuild;
                     }
@@ -4376,23 +4500,35 @@ where
             let extra_coinbase_null_data_len = bpv1_proposer
                 .as_ref()
                 .map(|_| zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN);
+            let nsm_value_balance = if is_zip234_active(&self.network, height) {
+                Some(
+                    parent_nsm_value_balance(chain_info.value_pools.nsm_value_balance_amount())
+                        .map_misc_error()?,
+                )
+            } else {
+                None
+            };
             let selection_started = std::time::Instant::now();
-            let mempool_txs = types::get_block_template::zip317::select_mempool_transactions(
-                &self.network,
-                height,
-                miner_params,
-                if is_zip234_active(&self.network, height) {
-                    Some(
-                        parent_nsm_value_balance(chain_info.value_pools.nsm_value_balance_amount())
-                            .map_misc_error()?,
-                    )
-                } else {
-                    None
-                },
-                mempool_txs,
-                mempool_tx_deps,
-                extra_coinbase_null_data_len,
-            )
+            let indexes_pool = !mempool_tx_deps.dependencies().is_empty();
+            let (network, selection_params) = (self.network.clone(), miner_params.clone());
+            let select = move || {
+                types::get_block_template::zip317::select_mempool_transactions(
+                    &network,
+                    height,
+                    &selection_params,
+                    nsm_value_balance,
+                    mempool_txs,
+                    mempool_tx_deps,
+                    extra_coinbase_null_data_len,
+                )
+            };
+            // Indexing a full pool takes too long for an async worker. Without dependencies,
+            // selection only reads the start of the pool's order.
+            let mempool_txs = if indexes_pool {
+                tokio::task::spawn_blocking(select).await.map_misc_error()?
+            } else {
+                select()
+            }
             .map_misc_error()?;
             let selection = selection_started.elapsed();
 
@@ -4417,10 +4553,10 @@ where
                     bpv1_proposer,
                 )
                 .await?;
-            if let Some(response) = self
+            let response = self
                 .finish_mining_template(template, &chain_info, miner_params)
-                .await?
-            {
+                .await?;
+            if let Some(response) = response {
                 if let GetBlockTemplateResponse::TemplateMode(template) = &response {
                     self.gbt.trace.full_returned(
                         request_id,
@@ -4431,7 +4567,7 @@ where
                         request_started.elapsed(),
                     );
                 }
-                return Ok(response);
+                return Ok(response.for_miner(compact_work, &self.gbt.prepared_candidates()));
             }
         }
 
@@ -4479,6 +4615,7 @@ where
         SubmitSolutionParameters { work_id, header }: SubmitSolutionParameters,
     ) -> Result<SubmitSolutionResponse> {
         let submitted_at = std::time::Instant::now();
+        tracing::debug!(target: "bpv1_stage", %work_id, "solution_rpc_start");
         let HexData(header_bytes) = header;
         let mut remaining_header_bytes = header_bytes.as_slice();
         let header: Header = match Header::zcash_deserialize(&mut remaining_header_bytes) {
@@ -4494,7 +4631,26 @@ where
         }
 
         let reconstruction_start = std::time::Instant::now();
-        let resolved = match self.gbt.prepared_candidates().resolve(&work_id, header) {
+        let cache = self.gbt.prepared_candidates();
+        let resolved = match cache.resolve(&work_id, header).or_else(|error| {
+            if error != ResolvePreparedCandidateError::StaleWork
+                || self.latest_chain_tip.best_tip_hash() != Some(header.previous_block_hash)
+            {
+                return Err(error);
+            }
+            let pending = match cache.resolve_pending(&work_id, header) {
+                // The worker can promote the template between the two lookups.
+                Err(ResolvePreparedCandidateError::StaleWork) => {
+                    return cache.resolve(&work_id, header);
+                }
+                result => result?,
+            };
+            let state = self.gbt.template_rejections.borrow();
+            if state.parent != Some(header.previous_block_hash) || state.withdrawn(&work_id) {
+                return Err(error);
+            }
+            Ok(pending)
+        }) {
             Ok(resolved) => resolved,
             Err(ResolvePreparedCandidateError::StaleWork) => {
                 metrics::counter!("mining.compact_submission.stale_work").increment(1);
@@ -4505,6 +4661,7 @@ where
                 return Ok(SubmitSolutionErrorResponse::CandidateMismatch.into());
             }
         };
+        tracing::debug!(target: "bpv1_stage", %work_id, block_id = ?resolved.block.hash(), micros = reconstruction_start.elapsed().as_micros() as u64, "solution_resolved");
         metrics::histogram!("mining.compact_submission.reconstruction.duration_seconds")
             .record(reconstruction_start.elapsed().as_secs_f64());
 
@@ -4513,7 +4670,7 @@ where
                 resolved.block,
                 submitted_at,
                 MinedBlockSubmission::CompactHeader,
-                resolved.server_transaction_bytes,
+                resolved.server_transactions_size,
                 resolved.keeps_prepared_time,
             )
             .await?;

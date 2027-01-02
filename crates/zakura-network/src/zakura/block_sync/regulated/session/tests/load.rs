@@ -112,7 +112,7 @@ fn concurrent_sessions_share_bounded_capacity_without_refill_waits() {
             let (running, node_running) = (source.running.clone(), source.node_running.clone());
             let serving = Serving::new(
                 Arc::new(source),
-                &ZakuraBlockSyncConfig::default(),
+                &super::small_response_config(),
                 crate::zakura::BlockSyncMemory::for_tests().pool,
             );
             assert!(PEERS * usize::try_from(WINDOW).unwrap() > limits.node_execution);

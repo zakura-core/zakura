@@ -195,7 +195,7 @@ fn describe(body: &Body<'_>) -> String {
     match body {
         Body::Call(request) => format!("{request:?}"),
         Body::Notification(notification) => format!("{notification:?}"),
-        Body::Error(response) => format!("{:?}", response.as_json()),
+        Body::Error(response) => format!("{:?}", response.as_str()),
         Body::Batch(entries) => format!("batch of {}", entries.len()),
     }
 }
@@ -339,8 +339,8 @@ fn legacy_overflow_ids_keep_parse_errors() {
                     panic!("{request} must return an error, not become a notification");
                 };
                 assert_eq!(
-                    response_from_json_rpc_2(version, response.into_json()),
-                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+                    response_from_json_rpc_2(version, response.into_bytes()),
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
                     "{request}",
                 );
             }
@@ -387,11 +387,9 @@ fn submitblock_hex_is_parsed_in_place() {
 #[test]
 fn json_rpc_2_responses_are_unchanged() {
     let response = r#"{"jsonrpc":"2.0","id":3,"result":null}"#;
-    let json = serde_json::value::RawValue::from_string(response.to_string())
-        .expect("the response is JSON");
     assert_eq!(
-        response_from_json_rpc_2(JsonRpcVersion::TwoPointZero, json),
-        response
+        response_from_json_rpc_2(JsonRpcVersion::TwoPointZero, response.as_bytes().to_vec()),
+        response.as_bytes()
     );
 }
 
@@ -407,9 +405,11 @@ fn result_responses_keep_their_id_and_result_bytes_for_older_clients() {
     ] {
         let response = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
         let mapped = |version| {
-            let json = serde_json::value::RawValue::from_string(response.clone())
-                .expect("the response is JSON");
-            response_from_json_rpc_2(version, json)
+            String::from_utf8(response_from_json_rpc_2(
+                version,
+                response.as_bytes().to_vec(),
+            ))
+            .unwrap()
         };
 
         assert_eq!(
@@ -508,10 +508,11 @@ fn unknown_bodies_are_unchanged() {
 
 /// Maps `response` to `version`, and parses it.
 fn response_in_version(version: JsonRpcVersion, response: &str) -> serde_json::Value {
-    let json = serde_json::value::RawValue::from_string(response.to_string())
-        .expect("the response is JSON");
-    serde_json::from_str(&response_from_json_rpc_2(version, json))
-        .expect("the mapped response is JSON")
+    serde_json::from_slice(&response_from_json_rpc_2(
+        version,
+        response.as_bytes().to_vec(),
+    ))
+    .expect("the mapped response is JSON")
 }
 
 /// A bitcoind-style request without a `jsonrpc` field reaches the server as JSON-RPC 2.0 with

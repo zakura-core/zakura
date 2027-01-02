@@ -13,6 +13,7 @@ pub(crate) mod config;
 #[cfg(all(test, not(zakura_sim)))]
 mod conformance_tests;
 pub(crate) mod machine;
+pub(in crate::zakura) mod pause;
 pub(crate) mod service;
 #[cfg(all(test, not(zakura_sim)))]
 mod service_tests;
@@ -68,7 +69,8 @@ impl TxRelayStartup {
     ///
     /// The service carries its live-session record.
     pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
-        let sessions = TxRelaySessions::default();
+        let mut sessions = TxRelaySessions::default();
+        sessions.pause = pause::Pause::enabled();
         let service: Arc<TxRelayService> =
             TxRelayService::spawn(self, memory_pool, sessions.clone());
         CustomService {

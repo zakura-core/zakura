@@ -598,10 +598,13 @@ impl BlockSyncService {
         // exchange status and serve the remote. This gate applies only after a
         // local park: if another peer filled the body gap during the cooldown,
         // keep this session absent until block sync publishes useful work again.
-        let native_applying = self
-            .service_demand
-            .as_ref()
-            .is_none_or(|demand| demand.borrow().block.is_applying());
+        // Clone before inspecting so the receiver marks the value we acted on
+        // as seen; otherwise any earlier update on `self.service_demand` makes
+        // `demand.changed()` resolve immediately on every poll and busy-spin.
+        let mut service_demand = self.service_demand.clone();
+        let native_applying = service_demand
+            .as_mut()
+            .is_none_or(|demand| demand.borrow_and_update().block.is_applying());
         if native_applying && self.session_needs_body_work(peer, conn_id) {
             let mut candidates = self.inner.candidates.clone();
             if candidates
@@ -609,7 +612,6 @@ impl BlockSyncService {
                 .missing_block_bodies
                 .is_empty()
             {
-                let mut service_demand = self.service_demand.clone();
                 return SessionDemand::WaitForChange(Box::pin(async move {
                     if let Some(demand) = service_demand.as_mut() {
                         zakura_rt::select! {

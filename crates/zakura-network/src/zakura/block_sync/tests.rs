@@ -2294,21 +2294,15 @@ fn config_deserialize_clamps_sub_floor_request_inflight_block_bytes() {
 
 #[test]
 fn a_budget_above_one_block_is_kept() {
-    // One floor request reserves at most one worst-case block, so a 16 MiB
-    // budget already covers it and loads unchanged.
-    let config: crate::Config = toml::from_str(
-        r#"
-        [zakura.block_sync]
-        max_inflight_block_bytes = 16777216
-        "#,
-    )
+    // Cover one worst-case block even when the private testnet cap exceeds 16 MiB.
+    let budget = 16_777_216u64.max(BS_PER_BLOCK_WORST_CASE_BYTES + 1);
+    let config: crate::Config = toml::from_str(&format!(
+        "[zakura.block_sync]\nmax_inflight_block_bytes = {budget}"
+    ))
     .expect("a budget above one block loads");
-    const {
-        assert!(16_777_216 > BS_PER_BLOCK_WORST_CASE_BYTES);
-    }
     assert_eq!(
         config.zakura.block_sync.max_inflight_block_bytes,
-        Some(16_777_216)
+        Some(budget)
     );
     assert_eq!(config.zakura.block_sync.validate(), Ok(()));
 }
@@ -14712,6 +14706,77 @@ async fn serving_only_coordinator_demand_keeps_block_session_available_during_fa
         ),
         SessionDemand::OpenNow,
     ));
+    reactor_task.abort();
+}
+
+#[tokio::test]
+async fn prior_service_demand_update_does_not_busy_spin_parked_session() {
+    use zakura_node_services::sync_lifecycle::{
+        BlockServiceDemand, HeaderServiceDemand, LifecycleEpoch, SyncServiceDemand,
+    };
+
+    let config = ZakuraBlockSyncConfig::default();
+    let (_tip_tx, handle, _actions, reactor_task) = spawn_genesis_reactor(config.clone());
+    let initial = SyncServiceDemand {
+        header: HeaderServiceDemand::Enabled {
+            capability_epoch: LifecycleEpoch::new(1),
+        },
+        block: BlockServiceDemand::ServingOnly {
+            apply_epoch: LifecycleEpoch::new(1),
+        },
+    };
+    let (demand_tx, demand_rx) = watch::channel(initial);
+    let service = BlockSyncService::new_with_handle_for_test(config, handle.clone())
+        .with_service_demand(Some(demand_rx));
+
+    // Simulate a normal lifecycle transition after construction: the receiver
+    // stored on `BlockSyncService` is never mutated, so clones inherit its
+    // unseen state unless `demand_for_session` marks it seen.
+    let applying = SyncServiceDemand {
+        block: BlockServiceDemand::ServingAndApplying {
+            apply_epoch: LifecycleEpoch::new(2),
+        },
+        ..initial
+    };
+    demand_tx
+        .send(applying)
+        .expect("the block service retains its coordinator demand receiver");
+
+    let peer = peer(11);
+    let conn_id = 19;
+    handle.park_session_for_test(&peer, conn_id, Duration::ZERO);
+
+    let SessionDemand::WaitForChange(mut changed) = service.session_demand(
+        conn_id,
+        &peer,
+        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
+        ServicePeerDirection::Outbound,
+    ) else {
+        panic!("native applying demand waits at tip after a local session park");
+    };
+
+    // Must remain pending rather than resolving immediately on the stale
+    // unseen transition that was already observed above.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut changed)
+            .await
+            .is_err(),
+        "already-observed service_demand update must not immediately wake WaitForChange",
+    );
+
+    // A genuinely new transition still wakes the waiter promptly.
+    demand_tx
+        .send(SyncServiceDemand {
+            block: BlockServiceDemand::ServingOnly {
+                apply_epoch: LifecycleEpoch::new(2),
+            },
+            ..applying
+        })
+        .expect("the block service retains its coordinator demand receiver");
+    tokio::time::timeout(Duration::from_secs(1), changed)
+        .await
+        .expect("a subsequent service_demand transition still wakes the waiter");
+
     reactor_task.abort();
 }
 

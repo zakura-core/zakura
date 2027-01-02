@@ -11,7 +11,10 @@ use std::{
     collections::HashSet,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
 };
 use zakura_node_services::block_memory::BlockHandle;
@@ -35,6 +38,7 @@ use zakura_state as zs;
 use crate::{error::*, primitives, transaction as tx, BoxError};
 
 pub mod check;
+mod index;
 mod prepared;
 mod receipt;
 pub mod request;
@@ -62,9 +66,48 @@ pub struct SemanticBlockVerifier<S, V> {
     network: Network,
     state_service: S,
     transaction_verifier: V,
+    /// Checks the transactions whose inputs `transaction_verifier` checked for the mempool.
+    mempool_checked: Option<tx::MempoolChecked>,
+    /// Optional per-block speculative verification store populated by BPv1 stripe streaming.
+    preverified: Option<crate::stream_verify::PreverifiedStore>,
     prepared_candidates: prepared::PreparedCandidateCache,
     receipt_orders: receipt::ReceiptRegistry,
     committed_chains: Option<zs::WatchReceiver<zs::NonFinalizedState>>,
+    /// Number of non-proposal block commits (`Commit` / `CommitMined`) currently
+    /// running semantic verification. Live commits preempt background template work.
+    active_commits: Arc<AtomicUsize>,
+}
+
+/// Keeps `active_commits` elevated for the duration of a live block verification.
+struct ActiveCommitGuard(Arc<AtomicUsize>);
+
+impl ActiveCommitGuard {
+    fn acquire(active_commits: &Arc<AtomicUsize>) -> Self {
+        active_commits.fetch_add(1, Ordering::Release);
+        Self(Arc::clone(active_commits))
+    }
+}
+
+impl Drop for ActiveCommitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Bounds how many transaction verifications a server template
+/// preparation keeps in flight at once. Enough to saturate the Rayon pool when
+/// the node is idle, while bounding the FIFO work ahead of an arriving peer
+/// block when preempted.
+fn server_template_tx_concurrency() -> usize {
+    rayon::current_num_threads().clamp(4, 16).saturating_mul(2)
+}
+
+fn server_template_preempted_error() -> VerifyBlockError {
+    VerifyBlockError::Block {
+        source: BlockError::Other(
+            "server template preparation preempted by block commit".to_owned(),
+        ),
+    }
 }
 
 /// Block verification errors.
@@ -401,7 +444,14 @@ fn map_commit_error(source: BoxError, hash: block::Hash) -> VerifyBlockError {
 /// [20_000]: <https://github.com/zcash/zcash/blob/bad7f7eadbbb3466bebe3354266c7f69f607fcfd/src/consensus/consensus.h#L30>
 /// [`zcash/zips#568`]: <https://github.com/zcash/zips/issues/568>
 /// [§7.6]: <https://zips.z.cash/protocol/protocol.pdf#blockheader>
-pub const MAX_BLOCK_SIGOPS: u32 = 20_000;
+///
+/// Only the private 256 MB Regtest profile raises the limit to fit the
+/// 32,039 signature operations in the large-block workload.
+pub const MAX_BLOCK_SIGOPS: u32 = if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+    32_768
+} else {
+    20_000
+};
 
 impl<S, V> SemanticBlockVerifier<S, V>
 where
@@ -419,10 +469,30 @@ where
             network: network.clone(),
             state_service,
             transaction_verifier,
+            mempool_checked: None,
+            preverified: None,
             prepared_candidates: Default::default(),
             receipt_orders: Default::default(),
             committed_chains: None,
+            active_commits: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Checks the transactions that `mempool_checked` has a record of together, instead of
+    /// sending each one to the transaction verifier.
+    pub fn with_mempool_checked(mut self, mempool_checked: tx::MempoolChecked) -> Self {
+        self.mempool_checked = Some(mempool_checked);
+        self
+    }
+
+    /// Attaches a per-block [`PreverifiedStore`](crate::stream_verify::PreverifiedStore)
+    /// populated during incremental BPv1 stripe arrival.
+    pub(crate) fn with_preverified(
+        mut self,
+        preverified: crate::stream_verify::PreverifiedStore,
+    ) -> Self {
+        self.preverified = Some(preverified);
+        self
     }
 
     /// Ranks blocks by the claims in `claims`, which header sync creates as it admits headers.
@@ -479,8 +549,11 @@ where
         };
         let mut state_service = self.state_service.clone();
         let mut transaction_verifier = self.transaction_verifier.clone();
+        let mempool_checked = self.mempool_checked.clone();
+        let preverified_store = self.preverified.clone();
         let network = self.network.clone();
         let prepared_candidates = self.prepared_candidates.clone();
+        let active_commits = self.active_commits.clone();
 
         // We don't include the block hash, because it's likely already in a parent span
         let span = tracing::debug_span!("block", height = ?block.coinbase_height());
@@ -503,11 +576,25 @@ where
                 // the end. The bound on speculative preparation is set from this measurement, so
                 // it must start where the work does.
                 let preparation_start = std::time::Instant::now();
-                let (mined, prepared_source) = match &request {
-                    Request::CommitMined { admission, .. } => (Some(admission.clone()), None),
-                    Request::Prepare { source, .. } => (None, Some(*source)),
-                    Request::Commit(_) | Request::CheckProposal(_) => (None, None),
+                let (mined, prepared_source, speculative) = match &request {
+                    Request::CommitMined { admission, .. } => {
+                        (Some(admission.clone()), None, false)
+                    }
+                    Request::Prepare {
+                        source: PreparedCandidateSource::SpeculativeTemplate,
+                        ..
+                    } => (None, Some(PreparedCandidateSource::ServerTemplate), true),
+                    Request::Prepare { source, .. } => (None, Some(*source), false),
+                    Request::Commit(_) | Request::CheckProposal(_) => (None, None, false),
                 };
+                let _active_commit =
+                    (!request.is_proposal()).then(|| ActiveCommitGuard::acquire(&active_commits));
+                let is_server_template =
+                    prepared_source == Some(PreparedCandidateSource::ServerTemplate);
+                let is_preempted = || speculative && active_commits.load(Ordering::Acquire) > 0;
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
                 // Check that this block is actually a new block.
                 tracing::trace!("checking that block is not already in state");
                 let pending_commit_deadline =
@@ -607,64 +694,82 @@ where
                     return Ok(hash);
                 }
 
-                // Run the inexpensive header-time and body rules before hashing any
-                // transaction data. Proposals are local, so they return their first failure
-                // immediately. A committed block establishes the transaction Merkle binding
-                // first: a time failure is retryable and a body failure is attributed to the
-                // header only once the delivered body is known to be the header's, so a peer
-                // that tampers with a body still receives a payload-mismatch verdict.
-                let now = Utc::now();
-                let quick_checks: Result<_, VerifyBlockError> = (|| {
-                    check::time_is_valid_at(block.header(), now, &height, &hash)
-                        .map_err(VerifyBlockError::Time)?;
-                    let coinbase = check::coinbase_is_first(&block)?;
-                    check::shielded_action_limits_are_valid(
-                        block.view().transactions(),
-                        height,
-                        &network,
-                    )?;
-                    Ok(coinbase)
-                })();
-                let quick_checks = match quick_checks {
-                    Err(error) if request.is_proposal() => return Err(error),
-                    result => result,
-                };
+                // A proposal is local, so it reports a time or body rule failure first. A
+                // committed block establishes the transaction Merkle binding first: a time
+                // failure is retryable and a body failure is attributed to the header only once
+                // the delivered body is known to be the header's, so a peer that tampers with a
+                // body still receives a payload-mismatch verdict.
+                let time = check::time_is_valid_at(block.header(), Utc::now(), &height, &hash)
+                    .map_err(VerifyBlockError::Time);
 
-                // The Merkle root check needs only transaction IDs. Authorizing data is hashed
-                // after it and after the quick checks, so a body that does not match its
-                // header, or fails a cheap rule, never has its proofs and signatures hashed.
-                let transaction_hashes = block.view().transaction_hashes();
-                check::merkle_root_validity(&network, &block, &transaction_hashes)?;
-                let check::CoinbaseSummary {
-                    coinbase_tx,
-                    has_transparent_spends,
-                } = quick_checks?;
-                if has_transparent_spends {
-                    check::transparent_spends_are_unique(&block).map_err(|error| {
-                        VerifyBlockError::Commit(zs::CommitBlockError::ValidateContextError(
-                            Box::new(error),
-                        ))
-                    })?;
+                // The body index needs only transaction IDs. Authorizing data is hashed after
+                // it, so a body that does not match its header, or fails a cheap rule, never
+                // has its proofs and signatures hashed.
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
                 }
+                // A block built from the mempool carries the IDs computed from its transactions.
+                let transaction_ids = block.transaction_ids();
+                let transaction_hashes = match transaction_ids {
+                    Some(ids) => ids.iter().map(transaction::UnminedTxId::mined_id).collect(),
+                    None => block.view().transaction_hashes(),
+                };
+                let schedule = preverified_store
+                    .as_ref()
+                    .filter(|_| !request.is_proposal());
+                let index = {
+                    let (block, network) = (block.clone(), network.clone());
+                    let transaction_hashes = transaction_hashes.clone();
+                    on_rayon(schedule, move || {
+                        let ids = block.transaction_ids();
+                        index::BodyIndex::new(&network, height, &block, &transaction_hashes, ids)
+                    })
+                    .await?
+                };
+                let index::BodyIndex {
+                    rules,
+                    binding,
+                    unique_spends,
+                    auth_data_digests,
+                    created,
+                    creators,
+                    external_inputs,
+                } = index;
+                let rules = time.and(rules);
+                if request.is_proposal() {
+                    rules?;
+                    binding?;
+                } else {
+                    binding?;
+                    rules?;
+                }
+                let coinbase_tx = block
+                    .view()
+                    .transactions()
+                    .next()
+                    .expect("the body rules accept only a block that starts with its coinbase");
+                unique_spends.map_err(|error| {
+                    VerifyBlockError::Commit(zs::CommitBlockError::ValidateContextError(Box::new(
+                        error,
+                    )))
+                })?;
 
                 // Hash each transaction's authorizing data once, for the transaction requests
                 // and the state's authorizing-data check. Offload onto Rayon when the block
                 // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
                 // never blocks a Tokio worker thread.
-                let auth_data_digests = if block
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
+                let auth_data_digests = if let Some(digests) = auth_data_digests {
+                    digests
+                } else if block
                     .view()
                     .transactions()
                     .any(|tx| !tx.pq_inputs().is_empty())
                 {
                     let block_for_auth = block.clone();
-                    primitives::spawn_fifo(move || block_for_auth.view().auth_data_digests())
-                        .await
-                        .map_err(|_| VerifyBlockError::Block {
-                            source: BlockError::Other(
-                                "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
-                                    .to_owned(),
-                            ),
-                        })?
+                    on_rayon(schedule, move || block_for_auth.view().auth_data_digests()).await?
                 } else {
                     block.view().auth_data_digests()
                 };
@@ -730,29 +835,31 @@ where
                 // Send transactions to the transaction verifier to be checked
                 let mut async_checks = FuturesUnordered::new();
 
-                let known_utxos = Arc::new(transparent::new_ordered_outputs(
-                    &block,
-                    &transaction_hashes,
-                ));
-
-                let external_inputs: Arc<[transparent::OutPoint]> = block
-                    .view()
-                    .transactions()
-                    .flat_map(|transaction| transaction.spent_outpoints().collect::<Vec<_>>())
-                    .filter(|outpoint| !known_utxos.contains_key(outpoint))
-                    .collect();
+                let known_utxos = Arc::new(created);
                 let parent = block.header().previous_block_hash;
+                let upgrade = zakura_chain::parameters::NetworkUpgrade::current(&network, height);
+                let preverified = (!request.is_proposal())
+                    .then(|| {
+                        preverified_store
+                            .as_ref()
+                            .and_then(|store| store.take(&hash))
+                    })
+                    .flatten()
+                    .filter(|pv| {
+                        pv.block_hash == hash
+                            && pv.parent_hash == parent
+                            && pv.height == height
+                            && pv.time == block.header().time
+                            && pv.upgrade == upgrade
+                    });
                 // Kept apart from `known_utxos`, which also becomes the block's `new_outputs`
                 // and carries the in-block ordering of each output.
                 let mut parent_utxos = Arc::new(zs::ParentUtxos::default());
                 if !external_inputs.is_empty() {
-                    match check_parent_inputs(
-                        state_service.clone(),
-                        parent,
-                        external_inputs.clone(),
-                    )
-                    .await
-                    {
+                    let inputs =
+                        check_parent_inputs(state_service.clone(), parent, external_inputs.clone())
+                            .await;
+                    match inputs {
                         zs::ParentInputs::Missing(outpoint) => {
                             return Err(VerifyBlockError::MissingTransparentInput {
                                 parent,
@@ -764,16 +871,61 @@ where
                     }
                 }
 
-                let known_outpoint_hashes: Arc<HashSet<transaction::Hash>> =
-                    Arc::new(known_utxos.keys().map(|outpoint| outpoint.hash).collect());
+                let known_outpoint_hashes: Arc<HashSet<transaction::Hash>> = Arc::new(creators);
 
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
+                }
+
+                // A block built from the mempool already carries its transactions' IDs.
+                let hashed_ids: Option<Vec<_>> = transaction_ids
+                    .is_none()
+                    .then(|| auth_data_digests.unmined_ids(&transaction_hashes).collect());
+                let preverified = preverified.filter(|_| parent_utxos.parent() == parent);
+                let (checked, _) = match mempool_checked {
+                    Some(checker) => {
+                        let context = tx::BlockContext {
+                            height,
+                            time: block.header().time,
+                            known_utxos: known_utxos.clone(),
+                            parent_utxos: parent_utxos.clone(),
+                        };
+                        let block = block.clone();
+                        let pv_for_check = preverified.clone();
+                        on_rayon(schedule, move || {
+                            let ids = block.transaction_ids().or(hashed_ids.as_deref()).expect(
+                                "the IDs were computed because the block does not carry them",
+                            );
+                            checker.check_batch_with_preverified(
+                                &context,
+                                &block,
+                                ids,
+                                !is_server_template,
+                                pv_for_check.as_ref().map(|pv| &pv.checked),
+                            )
+                        })
+                        .await?
+                        .map_err(VerifyBlockError::Transaction)?
+                    }
+                    None => (vec![None; transaction_hashes.len()], 0),
+                };
                 // Dispatch shielded transactions first: their proof batches are the longest
                 // checks, so starting them before the transparent checks shortens the block's
                 // critical path.
                 let (shielded, transparent): (Vec<_>, Vec<_>) = auth_data_digests
                     .unmined_ids(&transaction_hashes)
-                    .zip(block.transactions())
-                    .partition(|(_, tx)| tx.has_shielded_data());
+                    .enumerate()
+                    .zip(&checked)
+                    .filter(|(_, checked)| checked.is_none())
+                    .map(|((index, id), _)| {
+                        let transaction = block
+                            .transaction(index)
+                            .expect("the block has a transaction for each of its hashes");
+                        (id, transaction)
+                    })
+                    .partition(|(_, tx)| {
+                        tx.has_shielded_data() || tx.contains_pq_shielded_bundles()
+                    });
 
                 // Flush the shielded batches once this block's shielded transactions have queued
                 // their items, instead of after every transaction starts. See `primitives::flush`.
@@ -783,9 +935,34 @@ where
                     primitives::flush::BlockFlush::register(&known_outpoint_hashes, shielded.len())
                 });
 
-                for (transaction_id, transaction) in shielded.into_iter().chain(transparent) {
-                    let rsp = transaction_verifier
-                        .ready()
+                // Returning the first error abandons the checks still running, and abandoning a
+                // check does not stop the batch work it already dispatched. A server template's
+                // caller reads this response as the signal that the block's verification is over,
+                // and bounds its speculative work on that, so this path must not report completion
+                // while nested work continues. Every other caller keeps failing fast: they do not
+                // account for the compute, and an invalid block should cost as little as possible.
+                let account_for_dispatched_work = is_server_template;
+                // Keep all shielded transactions inside the initial window so `BlockFlush`
+                // flushes their batches immediately rather than waiting on a windowed refill.
+                let tx_concurrency_limit = if is_server_template {
+                    server_template_tx_concurrency().max(shielded.len())
+                } else {
+                    usize::MAX
+                };
+                let mut pending_txs = shielded.into_iter().chain(transparent);
+                let mut first_error = None;
+
+                while async_checks.len() < tx_concurrency_limit {
+                    if is_preempted() {
+                        first_error.get_or_insert_with(server_template_preempted_error);
+                        break;
+                    }
+                    let Some((transaction_id, transaction)) = pending_txs.next() else {
+                        break;
+                    };
+                    // A full block can exhaust Tokio's cooperative budget before we
+                    // poll the first response. A full buffer still applies backpressure.
+                    let rsp = tokio::task::unconstrained(transaction_verifier.ready())
                         .await
                         .expect("transaction verifier is always ready")
                         .call(tx::Request::Block {
@@ -806,21 +983,10 @@ where
                 // Sum up some block totals from the transaction responses.
                 let mut sigops: u32 = 0;
                 let mut block_transaction_fees = Ok(Amount::zero());
-
-                // Returning the first error abandons the checks still running, and abandoning a
-                // check does not stop the batch work it already dispatched. A server template's
-                // caller reads this response as the signal that the block's verification is over,
-                // and bounds its speculative work on that, so this path must not report completion
-                // while nested work continues. Every other caller keeps failing fast: they do not
-                // account for the compute, and an invalid block should cost as little as possible.
-                let account_for_dispatched_work = matches!(
-                    request,
-                    Request::Prepare {
-                        source: PreparedCandidateSource::ServerTemplate,
-                        ..
-                    }
-                );
-                let mut first_error = None;
+                for transaction in checked.into_iter().flatten() {
+                    sigops = sigops.saturating_add(transaction.sigops);
+                    block_transaction_fees += transaction.miner_fee;
+                }
 
                 use futures::StreamExt;
                 // Collect results outside Tokio's cooperative budget. Each result is a channel
@@ -830,6 +996,25 @@ where
                 // result and still yields whenever no result is ready.
                 while let Some(result) = tokio::task::unconstrained(async_checks.next()).await {
                     tracing::trace!(?result, remaining = async_checks.len());
+                    if first_error.is_none() {
+                        if is_preempted() {
+                            first_error = Some(server_template_preempted_error());
+                        } else if let Some((transaction_id, transaction)) = pending_txs.next() {
+                            let rsp = tokio::task::unconstrained(transaction_verifier.ready())
+                                .await
+                                .expect("transaction verifier is always ready")
+                                .call(tx::Request::Block {
+                                    transaction_id,
+                                    transaction,
+                                    known_outpoint_hashes: known_outpoint_hashes.clone(),
+                                    known_utxos: known_utxos.clone(),
+                                    parent_utxos: parent_utxos.clone(),
+                                    height,
+                                    time: block.header().time,
+                                });
+                            async_checks.push(rsp);
+                        }
+                    }
                     let response = match result {
                         Ok(response) => response,
                         Err(error) => {
@@ -891,6 +1076,9 @@ where
 
                 if let Some(error) = first_error {
                     return Err(error);
+                }
+                if is_preempted() {
+                    return Err(server_template_preempted_error());
                 }
 
                 // Check the summed block totals
@@ -988,6 +1176,40 @@ where
         .instrument(span)
         .boxed()
     }
+}
+
+/// Runs CPU-heavy `job` on Rayon, off Tokio's workers.
+async fn on_rayon<T: Send + 'static>(
+    schedule: Option<&crate::stream_verify::PreverifiedStore>,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, VerifyBlockError> {
+    let admission = match schedule {
+        Some(store) => store.canonical_stage().await,
+        None => None,
+    };
+    primitives::spawn_fifo(move || {
+        let _admission = admission;
+        static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(
+                    std::thread::available_parallelism()
+                        .map_or(4, usize::from)
+                        .min(16),
+                )
+                .thread_name(|i| format!("block-check-{i}"))
+                .build()
+                .expect("block verification workers")
+        });
+        pool.install(job)
+    })
+    .await
+    .map_err(|_| VerifyBlockError::Block {
+        source: BlockError::Other(
+            "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                .to_owned(),
+        ),
+    })
 }
 
 /// Commits a solved block against a candidate this node already verified, if it has one.

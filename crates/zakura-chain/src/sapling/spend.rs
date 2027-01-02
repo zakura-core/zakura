@@ -9,12 +9,12 @@ use std::{fmt, io};
 use getset::Getters;
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     primitives::{redjubjub::SpendAuth, Groth16Proof},
     serialization::{
         ReadZcashExt, SerializationError, TrustedPreallocate, WriteZcashExt, ZcashDeserialize,
         ZcashSerialize,
     },
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 use super::{
@@ -347,7 +347,7 @@ impl TrustedPreallocate for Spend<PerSpendAnchor> {
     }
 
     fn max_allocation() -> u64 {
-        const MAX: u64 = (MAX_BLOCK_BYTES - 1) / ANCHOR_PER_SPEND_SIZE;
+        const MAX: u64 = (MAX_TRANSACTION_BYTES - 1) / ANCHOR_PER_SPEND_SIZE;
         // > [NU5 onward] nSpendsSapling, nOutputsSapling, and nActionsOrchard MUST all be less than 2^16.
         // https://zips.z.cash/protocol/protocol.pdf#txnencodingandconsensus
         // This acts as nSpendsSapling and is therefore subject to the rule.
@@ -375,7 +375,7 @@ impl TrustedPreallocate for SpendPrefixInTransactionV5 {
         // Since a serialized Vec<Spend> uses at least one byte for its length,
         // and the associated fields are required,
         // a valid max allocation can never exceed this size
-        const MAX: u64 = (MAX_BLOCK_BYTES - 1) / SHARED_ANCHOR_SPEND_SIZE;
+        const MAX: u64 = (MAX_TRANSACTION_BYTES - 1) / SHARED_ANCHOR_SPEND_SIZE;
         // # Consensus
         //
         // > [NU5 onward] nSpendsSapling, nOutputsSapling, and nActionsOrchard MUST all be less than 2^16.

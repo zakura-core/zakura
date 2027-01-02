@@ -9,6 +9,14 @@
 //! was application-limited, and §4.2 caps growth at half the window per
 //! round trip. This controller does both. QP-4 forbids a fork, so it lives
 //! here and plugs into `quinn-proto`'s `Controller` trait.
+//!
+//! Zakura's connections are also rate-limited almost all the time, so few
+//! ACKs may grow the window while every loss cuts it. Rare losses then ratchet
+//! the window down, and the pacer spreads each block's first message over
+//! several round trips. RFC 9438 §4.6 points such senders to RFC 7661, which
+//! says when a partly used window may grow (§4.3) and how to replace a window
+//! that went unvalidated for too long (§4.4.3). This controller follows both
+//! rules, and keeps RFC 9438 §4.6's reduction on loss.
 
 use std::{
     any::Any,
@@ -34,6 +42,15 @@ const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 /// it, so the window grows at most 1.5× per round trip (RFC 9438 §4.2).
 const MAX_TARGET_GROWTH: f64 = 1.5;
 
+/// The least time RFC 7661 §4.2 keeps a `pipeACK` sample.
+const PIPE_ACK_PERIOD: Duration = Duration::from_secs(1);
+
+/// How long a window may go unvalidated before [`Cubic::reset_unvalidated`]
+/// replaces it (RFC 7661 §4.4.3's NVP). RFC 7661 allows up to five minutes. On
+/// an 80-node fleet a connection saw a loss every one to ten minutes, so a
+/// five-minute period would rarely end before the next loss.
+const NON_VALIDATED_PERIOD: Duration = Duration::from_secs(60);
+
 /// Builds [`Cubic`] controllers.
 #[derive(Clone, Debug)]
 pub(crate) struct CubicConfig {
@@ -47,6 +64,47 @@ pub(crate) struct CubicConfig {
 impl ControllerFactory for CubicConfig {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(Cubic::new(self, current_mtu))
+    }
+}
+
+/// RFC 7661 §4.2's `pipeACK`: the most data the path recently acknowledged
+/// within one round trip.
+#[derive(Clone, Copy, Debug, Default)]
+struct PipeAck {
+    /// When the current round trip began, and the bytes ACKed since.
+    round: Option<(Instant, u64)>,
+    /// The largest sample, and when it was measured.
+    largest: Option<(u64, Instant)>,
+}
+
+impl PipeAck {
+    /// Counts `bytes` ACKed at `now` and returns `pipeACK`.
+    ///
+    /// A sample that expires gives way to the current round trip's, so
+    /// `pipeACK` never exceeds the largest sample of the period.
+    fn on_ack(&mut self, now: Instant, bytes: u64, rtt: Duration) -> u64 {
+        let sample = match self.round {
+            Some((start, acked)) if now.saturating_duration_since(start) < rtt => {
+                self.round = Some((start, acked.saturating_add(bytes)));
+                acked.saturating_add(bytes)
+            }
+            _ => {
+                self.round = Some((now, bytes));
+                bytes
+            }
+        };
+        let period = PIPE_ACK_PERIOD.max(3 * rtt);
+        match self.largest {
+            Some((largest, at))
+                if largest > sample && now.saturating_duration_since(at) <= period =>
+            {
+                largest
+            }
+            _ => {
+                self.largest = Some((sample, now));
+                sample
+            }
+        }
     }
 }
 
@@ -76,6 +134,10 @@ pub(crate) struct Cubic {
     w_est: f64,
     /// Window growth owed but not yet applied, in bytes.
     pending_increase: f64,
+    /// How much of the window the path recently carried.
+    pipe_ack: PipeAck,
+    /// Since when ACKs have validated less than half the window.
+    unvalidated_since: Option<Instant>,
     current_mtu: u64,
 }
 
@@ -92,6 +154,8 @@ impl Cubic {
             k: 0.0,
             w_est: 0.0,
             pending_increase: 0.0,
+            pipe_ack: PipeAck::default(),
+            unvalidated_since: None,
             current_mtu: u64::from(current_mtu),
             config,
         }
@@ -141,7 +205,18 @@ impl Cubic {
 
     /// Handles `bytes` ACKed at `now` from packets sent at `sent`, with `rtt`
     /// the smoothed round-trip time.
+    ///
+    /// `quinn-proto` judges `app_limited` when the ACK arrives. A burst that
+    /// fits the window has left by then, so its ACKs all count as limited.
+    /// RFC 7661 §4.3 judges the window by what the path carried instead: a
+    /// round trip that delivered at least half the window validates it, and
+    /// the standard rules then apply.
     fn ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: Duration) {
+        let recovering = self.in_recovery(sent);
+        // RFC 7661 §4.2: ACKs during recovery are no sample.
+        let validated =
+            !recovering && self.pipe_ack.on_ack(now, bytes, rtt) >= self.window.div_ceil(2);
+        let app_limited = app_limited && !validated;
         let last_ack = self.last_ack.replace(now);
         let drained = self.idle_since.take();
         // An application-limited ACK earns no epoch time. For a busy sender,
@@ -154,7 +229,15 @@ impl Cubic {
         if let (Some(start), Some(pause)) = (&mut self.epoch_start, pause) {
             *start += pause.min(now.saturating_duration_since(*start));
         }
-        if app_limited || self.in_recovery(sent) {
+        if recovering {
+            return;
+        }
+        if validated {
+            self.unvalidated_since = None;
+        } else {
+            self.reset_unvalidated(now);
+        }
+        if app_limited {
             return;
         }
         if self.window < self.ssthresh {
@@ -162,6 +245,23 @@ impl Cubic {
         } else {
             self.congestion_avoidance(now, bytes, rtt);
         }
+    }
+
+    /// Replaces a window that no round trip validated for a whole
+    /// [`NON_VALIDATED_PERIOD`], as RFC 7661 §4.4.3 requires.
+    ///
+    /// Old measurements say little about the path now, so the sender halves a
+    /// large window, and may start again from the initial window as a new
+    /// connection would.
+    fn reset_unvalidated(&mut self, now: Instant) {
+        let since = *self.unvalidated_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < NON_VALIDATED_PERIOD {
+            return;
+        }
+        self.unvalidated_since = Some(now);
+        self.ssthresh = self.ssthresh.max(self.window / 4 * 3);
+        self.window = (self.window / 2).max(self.config.initial_window);
+        self.epoch_start = None;
     }
 
     fn congestion_avoidance(&mut self, now: Instant, bytes: u64, rtt: Duration) {
@@ -239,6 +339,9 @@ impl Controller for Cubic {
         self.recovery_start = Some(now);
         self.epoch_start = None;
         self.pending_increase = 0.0;
+        // RFC 7661 §4.4.1: samples from before the loss validate nothing.
+        self.pipe_ack = PipeAck::default();
+        self.unvalidated_since = None;
 
         // Windows stay far below 2^53 bytes, where f64 holds every integer.
         let window = self.window as f64;
@@ -363,25 +466,102 @@ mod tests {
         assert!(cc.window() < 155 * KIB, "window {}", cc.window());
     }
 
-    /// Small sends that each drain before the next one leave the epoch where
-    /// it was, as a single idle gap does.
+    /// Sends one datagram per round trip for `rounds` round trips, each
+    /// drained before the next. Returns the time the last one ends.
+    fn trickle(cc: &mut Cubic, start: Instant, rounds: u32) -> Instant {
+        for round in 0..rounds {
+            let sent = start + round * RTT;
+            cc.on_sent(sent, u64::from(MTU), 0);
+            cc.ack(sent + RTT, sent, u64::from(MTU), true, RTT);
+            cc.on_end_acks(sent + RTT, 0, true, None);
+        }
+        start + rounds * RTT
+    }
+
+    /// Sends `bytes` at once and ACKs them one round trip later, when the
+    /// sender has nothing left to send. Returns the time the ACKs arrive.
+    fn burst(cc: &mut Cubic, start: Instant, bytes: u64) -> Instant {
+        for _ in 0..bytes.div_ceil(u64::from(MTU)) {
+            cc.ack(start + RTT, start, u64::from(MTU), true, RTT);
+        }
+        start + RTT
+    }
+
+    /// Small sends that each drain before the next one add at most RFC 7661's
+    /// sampling period to the epoch, however long they go on.
     #[test]
     fn sparse_sends_do_not_advance_the_epoch() {
+        let window_after = |rounds| {
+            let t0 = Instant::now();
+            let mut cc = cubic(None);
+            lose(&mut cc, t0);
+            let busy = round_trip(&mut cc, t0 + Duration::from_millis(1));
+            let quiet = trickle(&mut cc, busy, rounds);
+            round_trip(&mut cc, quiet);
+            cc.window()
+        };
+        assert_eq!(window_after(400), window_after(11));
+        assert!(window_after(400) < 175 * KIB, "{}", window_after(400));
+    }
+
+    /// RFC 7661 §4.3: a burst that uses at least half the window grows it,
+    /// although the sender has nothing left to send when the ACKs arrive. A
+    /// smaller burst doesn't.
+    #[test]
+    fn a_burst_of_half_the_window_grows_it() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        let now = burst(&mut cc, t0, 90 * KIB);
+        assert_eq!(cc.window(), 200 * KIB);
+        burst(&mut cc, now + Duration::from_secs(5), 110 * KIB);
+        assert!(cc.window() > 200 * KIB);
+        // Growth ends once the burst is less than half the window.
+        let mut now = now;
+        for _ in 0..20 {
+            now = burst(&mut cc, now + Duration::from_secs(5), 110 * KIB);
+        }
+        assert!(cc.window() <= 2 * 110 * KIB + 110 * KIB);
+    }
+
+    /// RFC 7661 §4.4.3: a loss cuts a rate-limited sender's window, and the
+    /// window returns to the initial one after a whole period without another
+    /// loss. ACKs that arrive while the pacer holds a small burst back, which
+    /// aren't application-limited, don't restart the period.
+    #[test]
+    fn an_unvalidated_window_returns_to_the_initial_window() {
+        let rounds = 600; // One NON_VALIDATED_PERIOD at RTT per round trip.
         let t0 = Instant::now();
         let mut cc = cubic(None);
         lose(&mut cc, t0);
-        let t1 = round_trip(&mut cc, t0 + Duration::from_millis(1));
-        // Ten seconds of small app-limited exchanges.
-        let mut now = t1;
-        for _ in 0..100 {
-            cc.on_sent(now, u64::from(MTU), 0);
-            now += RTT;
-            cc.ack(now, now - RTT, u64::from(MTU), true, RTT);
-            cc.on_end_acks(now, 0, true, None);
-        }
-        let window = cc.window();
-        round_trip(&mut cc, now);
-        assert!(cc.window() < window + 10 * KIB);
+        let now = trickle(&mut cc, t0 + RTT, rounds / 2);
+        cc.ack(now, now - RTT, u64::from(MTU), false, RTT);
+        let now = trickle(&mut cc, now, rounds / 2);
+        assert_eq!(cc.window() / KIB, 140);
+        let now = trickle(&mut cc, now, 1);
+        assert_eq!(cc.window(), 200 * KIB);
+
+        // Another loss restarts the period.
+        lose(&mut cc, now);
+        let now = trickle(&mut cc, now + RTT, rounds - 1);
+        lose(&mut cc, now);
+        trickle(&mut cc, now + RTT, rounds);
+        assert_eq!(cc.window() / KIB, 98);
+    }
+
+    /// RFC 7661 §4.4.3: a window above the initial one that goes unvalidated
+    /// halves each period, down to the initial window.
+    #[test]
+    fn a_large_unvalidated_window_halves() {
+        let mut cc = cubic(None);
+        cc.window = 1000 * KIB;
+        cc.ssthresh = 600 * KIB;
+        let now = trickle(&mut cc, Instant::now(), 601);
+        assert_eq!(cc.window(), 500 * KIB);
+        assert_eq!(cc.ssthresh, 750 * KIB);
+        let now = trickle(&mut cc, now, 600);
+        assert_eq!(cc.window(), 250 * KIB);
+        trickle(&mut cc, now, 1200);
+        assert_eq!(cc.window(), 200 * KIB);
     }
 
     /// RFC 9438 §4.2: even long after the last loss, one round trip grows

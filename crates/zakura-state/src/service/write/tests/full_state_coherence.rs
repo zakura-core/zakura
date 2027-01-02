@@ -39,9 +39,7 @@ fn assert_selected_header_matches_full_state(
         .values()
         .map(|block| {
             block
-                .block
-                .view()
-                .header()
+                .header
                 .difficulty_threshold
                 .to_work()
                 .expect("generated block targets have exact work")

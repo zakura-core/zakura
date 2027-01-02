@@ -287,7 +287,7 @@ fn oversized_block_and_tx_messages_are_rejected() {
         ));
         assert!(matches!(
             codec.read_tx(&mut body.as_slice()),
-            Err(Error::Parse("transaction is larger than MAX_BLOCK_BYTES"))
+            Err(Error::Parse("transaction exceeds the byte limit"))
         ));
     });
 

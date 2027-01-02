@@ -5,7 +5,7 @@ mod v7_coinbase;
 
 use anyhow::anyhow;
 use std::iter;
-use zakura_chain::amount::Amount;
+use zakura_chain::amount::{self, Amount};
 
 use zcash_script::script::Evaluable;
 
@@ -1213,4 +1213,48 @@ fn assert_coinbase_resource_usage(
     );
 
     Ok(())
+}
+
+/// A template's transactions reserve their room in the response once, and the reservation covers
+/// the largest values that their fields can hold. It changes neither the response's JSON nor its
+/// size limit.
+#[test]
+fn template_transactions_reserve_their_response_once() {
+    use crate::server::jsonrpc::{Id, MethodResponse};
+
+    #[derive(serde::Serialize)]
+    struct Template(
+        #[serde(serialize_with = "super::serialize_transactions")]
+        Vec<TransactionTemplate<amount::NonNegative>>,
+    );
+
+    let tx = TransactionTemplate {
+        data: vec![0xab; 10_000].into(),
+        hash: zakura_chain::transaction::Hash([1; 32]),
+        auth_digest: zakura_chain::transaction::AuthDigest([2; 32]),
+        depends: vec![],
+        fee: Amount::try_from(amount::MAX_MONEY).unwrap(),
+        sigops: u32::MAX,
+        required: false,
+        parsed: Default::default(),
+    };
+    let template = Template(vec![tx; 100]);
+    let plain = serde_json::to_string(&template).unwrap();
+    let hinted = 100 * (2 * 10_000 + super::TRANSACTION_JSON_OVERHEAD);
+    assert!(plain.len() <= hinted, "the hint covers the largest fields");
+
+    let response = MethodResponse::response(Id::Number(1), &Ok(&template), usize::MAX);
+    assert_eq!(
+        response.as_str(),
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{plain}}}"#)
+    );
+    let size = response.as_bytes().len();
+    let envelope = size - plain.len();
+    assert!(
+        response.into_bytes().capacity() <= envelope + hinted,
+        "the response buffer grew after its reservation"
+    );
+
+    assert!(!MethodResponse::response(Id::Number(1), &Ok(&template), size).is_error());
+    assert!(MethodResponse::response(Id::Number(1), &Ok(&template), size - 1).is_error());
 }

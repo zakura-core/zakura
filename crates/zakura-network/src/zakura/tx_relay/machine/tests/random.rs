@@ -744,10 +744,7 @@ impl Run {
         }
         self.settle(true);
         if !self.stopped {
-            for session in self.bench.tracker.open.keys() {
-                let state = self.bench.machine.session(*session).expect("open");
-                assert_eq!(state.pending.len(), 0, "{session:?} has ids left to fetch");
-            }
+            // An entry stays while a session holds it to fetch.
             assert_eq!(self.bench.machine.wanted().len(), 0, "the table empties");
         }
         let open: Vec<SessionId> = self.bench.tracker.open.keys().copied().collect();

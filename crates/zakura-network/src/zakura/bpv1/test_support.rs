@@ -51,7 +51,7 @@ use super::{
     unknown_parent::UnknownParentVerdict,
     wire::{
         encode_part_frame, part_payload_len, Bpv1Message, DataQueueItem, HaveFlags, HaveForm,
-        PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
+        PushPrefix, WantBitmap, WantEndReason, ZAKURA_CAP_BPV1,
     },
 };
 
@@ -111,14 +111,17 @@ pub(super) fn solved_block_of(
 ) -> Block {
     let non_coinbase: Vec<Arc<Transaction>> = non_coinbase.into_iter().map(Arc::new).collect();
     let mut body = Vec::new();
+    let mut lengths = Vec::new();
     for tx in &non_coinbase {
+        let start = body.len();
         tx.zcash_serialize(&mut body)
             .expect("a v6 transaction serializes");
+        lengths.push((body.len() - start) as u32);
     }
     let after_coinbase: Vec<_> = non_coinbase.iter().map(|tx| tx.unmined_id()).collect();
     let lcr = [0x99; 32];
     let commitment = proposer
-        .prepare_commitment(lcr, height, &after_coinbase, &body, &[])
+        .prepare_commitment(lcr, height, &after_coinbase, &body, &lengths)
         .expect("a post-NU7 template gets a commitment");
     let mut txs = vec![Arc::new(committed_coinbase(height, &commitment.script))];
     txs.extend(non_coinbase);
@@ -390,7 +393,7 @@ pub(super) async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Connects two services over in-memory control and data streams. B's
+/// Connects two services over all three in-memory parity streams. B's
 /// connection to A reports `load_b`.
 pub(super) fn connect_pair(
     svc_a: &Arc<Bpv1Service>,
@@ -401,19 +404,22 @@ pub(super) fn connect_pair(
     cancel_b: CancellationToken,
     load_b: Option<watch::Receiver<ConnLoad>>,
 ) {
-    let (a2b_ctrl_tx, a2b_ctrl_rx) = framed_channel(64);
-    let (b2a_ctrl_tx, b2a_ctrl_rx) = framed_channel(64);
-    let (a2b_data_tx, a2b_data_rx) = framed_channel(256);
-    let (b2a_data_tx, b2a_data_rx) = framed_channel(256);
-
+    use crate::zakura::transport::{CloseCause, ServiceStream};
     let mut streams_a = HashMap::new();
-    streams_a.insert(BPV1_CONTROL_KIND, (b2a_ctrl_rx, a2b_ctrl_tx));
-    streams_a.insert(BPV1_DATA_KIND, (b2a_data_rx, a2b_data_tx));
     let mut streams_b = HashMap::new();
-    streams_b.insert(BPV1_CONTROL_KIND, (a2b_ctrl_rx, b2a_ctrl_tx));
-    streams_b.insert(BPV1_DATA_KIND, (a2b_data_rx, b2a_data_tx));
-
-    let peer_a = Peer::new_with_conn_id_and_direction(
+    for stream in super::wire::BPV1_STREAMS {
+        let (send_a, recv_b) = framed_channel(64);
+        let (send_b, recv_a) = framed_channel(64);
+        streams_a.insert(
+            stream.kind,
+            ServiceStream::new(1, stream.version, recv_a, send_a, cancel_a.child_token()),
+        );
+        streams_b.insert(
+            stream.kind,
+            ServiceStream::new(1, stream.version, recv_b, send_b, cancel_b.child_token()),
+        );
+    }
+    let peer_a = Peer::new_with_service_streams(
         1,
         ZakuraPeerId::from_node_id(id_b),
         None,
@@ -421,8 +427,9 @@ pub(super) fn connect_pair(
         ServicePeerDirection::Outbound,
         streams_a,
         cancel_a,
+        CloseCause::new(),
     );
-    let peer_b = Peer::new_with_conn_id_and_direction(
+    let peer_b = Peer::new_with_service_streams(
         2,
         ZakuraPeerId::from_node_id(id_a),
         None,
@@ -430,6 +437,7 @@ pub(super) fn connect_pair(
         ServicePeerDirection::Inbound,
         streams_b,
         cancel_b,
+        CloseCause::new(),
     );
     let peer_b = match load_b {
         Some(load) => peer_b.with_load(load),

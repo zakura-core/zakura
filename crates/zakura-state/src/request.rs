@@ -22,7 +22,10 @@ use zakura_chain::{
         merkle::{AuthDataRoot, AUTH_DIGEST_PLACEHOLDER},
         Block, HeightDiff,
     },
-    diagnostic::{task::WaitForPanics, CodeTimer},
+    diagnostic::{
+        task::{CheckForPanics, WaitForPanics},
+        CodeTimer,
+    },
     history_tree::HistoryTree,
     ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
@@ -522,10 +525,11 @@ pub struct CheckpointVerifiedBlock(pub(crate) SemanticallyVerifiedBlock);
 /// Note: The difference between a `CheckpointVerifiedBlock` and a `ContextuallyVerifiedBlock` is
 /// that the `CheckpointVerifier` doesn't bind the transaction authorizing data to the
 /// `ChainHistoryBlockTxAuthCommitmentHash`, but the `NonFinalizedState` and `FinalizedState` do.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ContextuallyVerifiedBlock {
-    /// The block to commit to the state.
-    pub(crate) block: BlockHandle,
+    /// The block body: resident in RAM for the top 16 blocks, and witness-stripped to an
+    /// append-only flat file (served concurrently via lock-free `pread`) for older blocks.
+    pub(crate) body: crate::service::non_finalized_state::StoredBlockBodyCell,
 
     /// One copy of the block's header, made when the block enters the
     /// non-finalized state. Header-chain records share it, so they neither
@@ -537,6 +541,20 @@ pub struct ContextuallyVerifiedBlock {
 
     /// The height of the block.
     pub(crate) height: block::Height,
+
+    /// Cached consensus wire size of the block in bytes.
+    pub(crate) serialized_size: usize,
+
+    /// Cached counts of transactions with Sapling, Orchard, and Ironwood data.
+    pub(crate) shielded_tx_counts: (u64, u64, u64),
+
+    /// Precomputed authorizing data root when supplied by semantic verification.
+    pub(crate) auth_data_root: Option<block::merkle::AuthDataRoot>,
+
+    /// Shielded nullifiers revealed by this block, retained in RAM (empty for transparent/PQ
+    /// blocks) so chain unwinds and finalizations never need disk I/O on spilled blocks.
+    pub(crate) shielded_nullifiers:
+        Arc<crate::service::non_finalized_state::BlockShieldedNullifiers>,
 
     /// New transparent outputs created in this block, indexed by
     /// [`OutPoint`](transparent::OutPoint).
@@ -566,6 +584,24 @@ pub struct ContextuallyVerifiedBlock {
     /// Original verifier receipt order, retained through forks and reconsideration.
     pub(crate) receipt_order: Option<u64>,
 }
+
+impl PartialEq for ContextuallyVerifiedBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.hash == other.hash
+            && self.height == other.height
+            && self.serialized_size == other.serialized_size
+            && self.shielded_tx_counts == other.shielded_tx_counts
+            && self.shielded_nullifiers == other.shielded_nullifiers
+            && self.new_outputs == other.new_outputs
+            && self.spent_outputs == other.spent_outputs
+            && self.transaction_hashes == other.transaction_hashes
+            && self.chain_value_pool_change == other.chain_value_pool_change
+            && self.receipt_order == other.receipt_order
+    }
+}
+
+impl Eq for ContextuallyVerifiedBlock {}
 
 /// Wraps note commitment trees and the history tree together.
 ///
@@ -709,7 +745,7 @@ impl FinalizableBlock {
             FinalizableBlock::Contextual {
                 contextually_verified,
                 ..
-            } => contextually_verified.block.clone(),
+            } => contextually_verified.load_block(),
         }
     }
 }
@@ -773,37 +809,115 @@ impl ContextuallyVerifiedBlock {
         semantically_verified: SemanticallyVerifiedBlock,
         spent_outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
     ) -> Result<Self, ValueBalanceError> {
+        let chain_value_pool_change = semantically_verified
+            .block
+            .chain_value_pool_change_from_ordered_utxos(
+                network,
+                &spent_outputs,
+                semantically_verified.deferred_pool_balance_change,
+            )?;
+        Ok(Self::with_chain_value_pool_change(
+            semantically_verified,
+            spent_outputs,
+            chain_value_pool_change,
+        ))
+    }
+
+    /// Like [`Self::with_block_and_shared_spent_utxos`], for a caller that already worked out
+    /// the block's `chain_value_pool_change` from `spent_outputs`.
+    pub(crate) fn with_chain_value_pool_change(
+        semantically_verified: SemanticallyVerifiedBlock,
+        spent_outputs: Arc<HashMap<transparent::OutPoint, transparent::OrderedUtxo>>,
+        chain_value_pool_change: ValueBalance<NegativeAllowed>,
+    ) -> Self {
         let SemanticallyVerifiedBlock {
             block,
             hash,
             height,
             new_outputs,
             transaction_hashes,
-            deferred_pool_balance_change,
+            // Already folded into `chain_value_pool_change`.
+            deferred_pool_balance_change: _,
             origin: _,
-            auth_data_root: _,
+            auth_data_root,
             receipt_order,
             // Already used by contextual validation to find `spent_outputs`.
             parent_utxos: _,
         } = semantically_verified;
 
-        let chain_value_pool_change = block.chain_value_pool_change_from_ordered_utxos(
-            network,
-            &spent_outputs,
-            deferred_pool_balance_change,
-        )?;
+        let (shielded_nullifiers, transactions_size) =
+            crate::service::non_finalized_state::BlockShieldedNullifiers::from_block_with_transactions_size(
+                block.view(),
+            );
+        let serialized_size =
+            crate::service::finalized_state::serialized_block_size(block.view(), transactions_size);
+        let shielded_tx_counts = if shielded_nullifiers.has_shielded_data {
+            (
+                block.sapling_transactions_count(),
+                block.orchard_transactions_count(),
+                block.ironwood_transactions_count(),
+            )
+        } else {
+            (0, 0, 0)
+        };
 
-        Ok(Self {
+        Self {
             header: Arc::new(*block.header()),
-            block,
+            body: crate::service::non_finalized_state::StoredBlockBodyCell::new(block),
             hash,
             height,
+            serialized_size,
+            shielded_tx_counts,
+            auth_data_root,
+            shielded_nullifiers: Arc::new(shielded_nullifiers),
             new_outputs,
             spent_outputs,
             transaction_hashes,
             chain_value_pool_change,
             receipt_order,
-        })
+        }
+    }
+
+    /// Returns the full decoded [`BlockHandle`], transparently loading from flat-file spill
+    /// via lock-free `pread` if the block has been witness-stripped past depth 16.
+    pub(crate) fn load_block(&self) -> BlockHandle {
+        self.body.load_block()
+    }
+
+    /// Returns the full consensus-serialized block bytes (via direct `pread` without
+    /// re-serialization when spilled).
+    pub(crate) fn load_raw_block(&self) -> Vec<u8> {
+        self.body.load_raw_block()
+    }
+
+    /// Returns transaction `tx_index`, using O(1) single-transaction `pread` when spilled.
+    pub(crate) fn load_transaction(
+        &self,
+        tx_index: usize,
+    ) -> Option<zakura_node_services::block_memory::TransactionHandle> {
+        self.body.load_transaction(tx_index)
+    }
+
+    /// Returns a cloned [`BlockHandle`] if currently resident in RAM, or `None` if spilled.
+    #[cfg(test)]
+    pub(crate) fn in_memory_block(&self) -> Option<BlockHandle> {
+        self.body.in_memory()
+    }
+
+    /// Returns the shared body cell for off-thread spilling.
+    pub(crate) fn body_cell(&self) -> crate::service::non_finalized_state::StoredBlockBodyCell {
+        self.body.clone()
+    }
+
+    /// Returns the cached consensus serialized size of this block.
+    pub(crate) fn serialized_size(&self) -> usize {
+        self.serialized_size
+    }
+
+    /// Returns `true` if this block's body has been witness-stripped to flat file.
+    #[cfg(test)]
+    pub(crate) fn is_spilled(&self) -> bool {
+        self.body.is_spilled()
     }
 
     /// The contextual verification of a solved block, taken from the proposal it was mined from.
@@ -844,16 +958,20 @@ impl ContextuallyVerifiedBlock {
             deferred_pool_balance_change: _,
             // Not part of a contextual verification: the commitment check reads the block.
             origin: _,
-            auth_data_root: _,
+            auth_data_root,
             // The proposal's contextual verification already found the spent outputs.
             parent_utxos: _,
         } = solved;
 
         Self {
             header: Arc::new(*block.header()),
-            block,
+            body: crate::service::non_finalized_state::StoredBlockBodyCell::new(block),
             hash,
             height: proposal.height,
+            serialized_size: proposal.serialized_size,
+            shielded_tx_counts: proposal.shielded_tx_counts,
+            auth_data_root: auth_data_root.or(proposal.auth_data_root),
+            shielded_nullifiers: Arc::clone(&proposal.shielded_nullifiers),
             new_outputs: Arc::clone(&proposal.new_outputs),
             spent_outputs: Arc::clone(&proposal.spent_outputs),
             transaction_hashes: Arc::clone(&proposal.transaction_hashes),
@@ -1098,7 +1216,7 @@ mod tests {
 
         let unique = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
             &Network::Mainnet,
-            SemanticallyVerifiedBlock::from(contextual.block.clone()),
+            SemanticallyVerifiedBlock::from(contextual.load_block()),
             HashMap::new(),
         )
         .expect("the test block's value balance can be calculated");
@@ -1218,8 +1336,9 @@ mod tests {
 
 impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
     fn from(valid: ContextuallyVerifiedBlock) -> Self {
+        let block = valid.load_block();
         Self {
-            block: valid.block,
+            block,
             hash: valid.hash,
             height: valid.height,
             new_outputs: valid.new_outputs,
@@ -1229,7 +1348,7 @@ impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
                     .with_fdldf(valid.chain_value_pool_change.fdldf_amount()),
             ),
             origin: crate::BlockOrigin::Network,
-            auth_data_root: None,
+            auth_data_root: valid.auth_data_root,
             receipt_order: valid.receipt_order,
             parent_utxos: Default::default(),
         }
@@ -2712,6 +2831,7 @@ impl TryFrom<Request> for ReadRequest {
 #[derive(Clone, Debug)]
 pub struct ReadWorkerPool {
     pub(crate) slots: Arc<tokio::sync::Semaphore>,
+    kind: &'static str,
 }
 
 impl ReadWorkerPool {
@@ -2719,7 +2839,27 @@ impl ReadWorkerPool {
     pub fn new(slots: usize) -> Self {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            kind: "other",
         }
+    }
+
+    pub(crate) fn for_request(mut self, kind: &'static str) -> Self {
+        self.kind = kind;
+        self
+    }
+}
+
+/// The work of a read that waits for a slot. Dropping it discards work that has not started.
+struct QueuedRead<F>(Arc<std::sync::Mutex<Option<F>>>);
+
+impl<F> Drop for QueuedRead<F> {
+    fn drop(&mut self) {
+        let work = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(work);
     }
 }
 
@@ -2749,11 +2889,21 @@ impl TimedSpan {
         f: impl FnOnce() -> Result<T, BoxError> + Send + 'static,
     ) -> Pin<Box<dyn futures::Future<Output = Result<T, BoxError>> + Send>> {
         let location = std::panic::Location::caller();
+        let queued_at = std::time::Instant::now();
+        let kind = workers.kind;
         let spawn = move |slot: tokio::sync::OwnedSemaphorePermit| {
+            let granted = std::time::Instant::now();
+            metrics::histogram!("state.read.permit.seconds", "request" => kind)
+                .record(granted.duration_since(queued_at).as_secs_f64());
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
+                let started = std::time::Instant::now();
+                metrics::histogram!("state.read.executor.seconds", "request" => kind)
+                    .record(started.duration_since(granted).as_secs_f64());
                 self.span.in_scope(move || {
                     let result = f();
+                    metrics::histogram!("state.read.service.seconds", "request" => kind)
+                        .record(started.elapsed().as_secs_f64());
                     self.timer
                         .finish_inner(Some(location.file()), Some(location.line()), "");
                     result
@@ -2763,10 +2913,32 @@ impl TimedSpan {
         };
         match workers.slots.clone().try_acquire_owned() {
             Ok(slot) => spawn(slot),
-            Err(_) => Box::pin(async move {
-                let slot = workers.slots.clone().acquire_owned().await?;
-                spawn(slot).await
-            }),
+            // The semaphore grants a free slot to the first waiter, even if its caller polls
+            // nothing for a while. A task of its own takes the slot and starts the read, so a
+            // slot never waits for a caller.
+            Err(_) => {
+                let queued = QueuedRead(Arc::new(std::sync::Mutex::new(Some(spawn))));
+                let work = queued.0.clone();
+                let mut read = tokio::task::JoinSet::new();
+                read.spawn(async move {
+                    let slot = workers.slots.clone().acquire_owned().await?;
+                    let spawn = work
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    match spawn {
+                        Some(spawn) => spawn(slot).await,
+                        None => Err("the caller dropped this read".into()),
+                    }
+                });
+                Box::pin(async move {
+                    let _queued = queued;
+                    read.join_next()
+                        .await
+                        .expect("the set holds one task")
+                        .panic_if_task_has_panicked()?
+                })
+            }
         }
     }
 }

@@ -341,7 +341,9 @@ fn an_endings_clock_waits_for_the_bodies_that_can_precede_it() {
     use super::session::PEER_EXECUTION;
 
     let grace = Duration::from_secs(32);
-    let max_body = u32::try_from(2 * MAX_BLOCK_BYTES).unwrap();
+    let max_body = u32::try_from(2 * MAX_BLOCK_BYTES)
+        .unwrap()
+        .min(super::super::MAX_BS_RESPONSE_BYTES);
     let ranges = u32::try_from(PEER_EXECUTION + 2).unwrap();
     let (fence, _) = fence();
     let pool = ReservationPool::new(usize::try_from(ranges).unwrap()).unwrap();

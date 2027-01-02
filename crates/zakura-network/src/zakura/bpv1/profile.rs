@@ -1,9 +1,7 @@
 //! BPv1 coding profiles, layout arithmetic, and wire index geometry.
 //!
-//! All layout functions, the part Merkle tree, and the state machines take a
-//! [`Profile`] as a parameter (decision-4). [`Profile::W2`] is the only
-//! negotiated wire profile; [`Profile::TINY`] lets tests and fuzzers reach
-//! multi-stripe blocks and deep proofs cheaply.
+//! Version 6 uses the selected build's block size limit. The W2 helpers
+//! still provide coding fields, header limits and memory estimates.
 
 use thiserror::Error;
 use zakura_chain::block::MAX_BLOCK_BYTES;
@@ -47,11 +45,8 @@ pub const W2_MAX_HAVE_INDICES: usize = 4_096;
 /// W2 maximum serialized header bytes (`MAX_HEADER_BYTES = 4,096`).
 pub const W2_MAX_HEADER_BYTES: usize = 4_096;
 
-/// W2 maximum serialized coinbase transaction bytes: the consensus bound,
-/// `MAX_BLOCK_BYTES` (decision-23). Consensus has no separate coinbase limit,
-/// so a tighter bound would send valid blocks to slower relay (bpv1-68).
-// `MAX_BLOCK_BYTES` (2,000,000) fits in `usize` on every supported target.
-pub const W2_MAX_COINBASE_BYTES: usize = MAX_BLOCK_BYTES as usize;
+/// The transaction limit also bounds the serialized coinbase.
+pub const W2_MAX_COINBASE_BYTES: usize = zakura_chain::transaction::MAX_TRANSACTION_BYTES as usize;
 
 /// W2 maximum Merkle path depth for coinbase txid and auth-data proofs (`32`).
 pub const W2_MAX_COMMITMENT_PATH_DEPTH: usize = 32;
@@ -66,9 +61,7 @@ pub const PART_PROOF_BYTES: u64 = (W2_MAX_PROOF_DEPTH * 32) as u64;
 
 /// The coding geometry of a BPv1 profile (01 §4, decision-4).
 ///
-/// W2 is the only negotiated profile, so the profile and codec ids and the
-/// syntax bounds are the `W2_*` constants. The parity rule is
-/// [`Profile::parity_parts`].
+/// The W2 coding helpers use the parity rule in [`Profile::parity_parts`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     /// Smallest part payload size `S_MIN` (decision-18).
@@ -87,7 +80,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The negotiated production profile W2, enforcing the consensus 2,000,000-byte block limit.
+    /// The W2 helper profile uses the build's block size limit.
     pub const W2: Self = Self {
         s_min: W2_S_MIN,
         s_max: W2_S_MAX,

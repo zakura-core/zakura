@@ -148,7 +148,7 @@ impl<P: StoredRecoveryTree<DEPTH>, const DEPTH: u8> ChainRecoveryTrees<P, DEPTH>
     ) {
         self.by_height.insert(parent, parent_tree);
         for (height, block) in blocks.range(..) {
-            self.add_block(*height, &block.block);
+            self.add_block(*height, &block.load_block());
         }
     }
 
@@ -207,6 +207,17 @@ impl ChainRecoveryPool<IRONWOOD_DEPTH> for Ironwood {
 }
 
 impl Chain {
+    /// Start both trees empty at the first fixture block, independent of network activation.
+    #[cfg(test)]
+    pub(in crate::service) fn start_test_recovery_trees(&mut self, start: Height) {
+        assert!(self.blocks.is_empty());
+        let blocks = start..Height::MAX;
+        self.orchard_recovery_trees.blocks = Some(blocks.clone());
+        self.orchard_recovery_trees.starts_empty = true;
+        self.ironwood_recovery_trees.blocks = Some(blocks);
+        self.ironwood_recovery_trees.starts_empty = true;
+    }
+
     /// Returns this chain with a recovery tree for each block that it adds, for each pool whose tree this
     /// node builds, see [`ChainRecoveryTrees::new`].
     ///

@@ -63,7 +63,6 @@ pub(in crate::zakura::block_sync) const RULES: &[MessageRule] = &[
         MSG_BS_BLOCK,
         false,
         // The payload carries one message tag followed by the serialized block.
-        // MAX_BLOCK_BYTES is 2,000,000, so the cast to usize is lossless.
         PayloadLen::between(2, block::MAX_BLOCK_BYTES as usize + 1),
     ),
     response(
@@ -369,6 +368,8 @@ mod tests {
     #[test]
     fn the_regulated_block_envelope_accepts_the_active_block_cap() {
         let cap = block::MAX_BLOCK_BYTES as usize;
+        assert!(LARGEST_SERVED_RESPONSE.output_bytes() > block::MAX_BLOCK_BYTES);
+        assert!(u64::from(MAX_BS_RESPONSE_BYTES) >= block::MAX_BLOCK_BYTES);
         let body = vec![0x17; cap];
         let frame =
             encode_frame(&Message::Block(body)).expect("the active block cap fits the wire row");

@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "23.0.0"
+version = "24.0.0"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -3416,6 +3416,7 @@ dependencies = [
  "getset",
  "hex",
  "incrementalmerkletree",
+ "libc",
  "metrics",
  "pin-project",
  "proptest",
@@ -3611,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "22.0.0"
+version = "23.0.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -3658,9 +3659,10 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "base64",
+ "blake3",
  "bytes",
  "http-body-util",
  "hyper",
@@ -3880,7 +3882,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "25.0.0"
+version = "26.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

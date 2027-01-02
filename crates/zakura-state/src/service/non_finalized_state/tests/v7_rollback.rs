@@ -148,8 +148,13 @@ fn ironwood_recovery_stays_spent_until_rollback() {
 fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError) -> bool) {
     let _guard = zakura_test::init();
 
-    let (chain, template, shielded) = fixtures(false);
+    use super::super::ChainRecoveryPool;
+    use zakura_chain::recovery_tree::{Ironwood, Orchard};
+
+    let (mut chain, template, shielded) = fixtures(false);
     let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
+    let parent_height = parent_contextual.height;
+    chain.start_test_recovery_trees(parent_height);
     let before = chain.push(parent_contextual).unwrap();
     let recovery: Arc<Transaction> = bytes.zcash_deserialize_into().unwrap();
     // Fake children only extend blocks from before v7, so they get their parent here.
@@ -176,6 +181,35 @@ fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError
     let contextual = block.clone().prepare().test_with_zero_chain_pool_change();
     let after = before.clone().push(contextual.clone()).unwrap();
     assert_membership(&after, &contextual, true);
+
+    // The fixture contains only a transparent coinbase and the recovery transaction.
+    // Each tree must match an independent append, including blocks without new leaves.
+    let height = contextual.height;
+    let mut orchard = (**Orchard::chain_trees(&before).tree(parent_height).unwrap()).clone();
+    let mut ironwood = (**Ironwood::chain_trees(&before).tree(parent_height).unwrap()).clone();
+    orchard.append_block(&block).unwrap();
+    ironwood.append_block(&block).unwrap();
+    assert_eq!(
+        Orchard::chain_trees(&after).tree(height).unwrap().as_ref(),
+        &orchard
+    );
+    assert_eq!(
+        Ironwood::chain_trees(&after).tree(height).unwrap().as_ref(),
+        &ironwood
+    );
+    assert_eq!(
+        after.sapling_anchors_by_height.get(&height),
+        before.sapling_anchors_by_height.get(&parent_height)
+    );
+    assert_eq!(
+        after.orchard_anchors_by_height.get(&height),
+        before.orchard_anchors_by_height.get(&parent_height)
+    );
+    assert_eq!(
+        after.ironwood_anchors_by_height.get(&height)
+            != before.ironwood_anchors_by_height.get(&parent_height),
+        recovery.ironwood_note_commitments().next().is_some()
+    );
 
     let withdrawal = transparent::OutPoint {
         hash: recovery.hash(),
@@ -208,9 +242,26 @@ fn assert_recovery_rollback(bytes: &[u8], is_duplicate: fn(&ValidateContextError
     assert!(rolled_back.eq_internal_state(&before));
     assert_membership(&rolled_back, &contextual, false);
     assert!(rolled_back.created_utxo(&withdrawal).is_none());
+    assert_eq!(
+        Orchard::chain_trees(&rolled_back),
+        Orchard::chain_trees(&before)
+    );
+    assert_eq!(
+        Ironwood::chain_trees(&rolled_back),
+        Ironwood::chain_trees(&before)
+    );
     check_spend(rolled_back.clone()).unwrap();
     let reapplied = rolled_back.push(contextual).unwrap();
     assert!(reapplied.eq_internal_state(&after));
+    assert_eq!(
+        Orchard::chain_trees(&reapplied),
+        Orchard::chain_trees(&after)
+    );
+    assert_eq!(
+        Ironwood::chain_trees(&reapplied),
+        Ironwood::chain_trees(&after)
+    );
+    assert!(is_duplicate(&check_spend(reapplied).unwrap_err()));
 }
 
 fn v7_transaction(

@@ -58,6 +58,9 @@ features = [
 ]
 
 [features]
+# Allow the compile-time size selector for private Regtest builds.
+private-block-size = ["zakura-chain/private-block-size", "zakura-network/private-block-size"]
+
 # In release builds, don't compile debug logging code, to improve performance.
 default-release-binaries = ["release_max_level_info", "prometheus", "indexer-rpc", "x86_64-asm"]
 
@@ -161,13 +164,13 @@ zakura-checkpoints = [
 
 [dependencies]
 zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["pq-shielded-verification"] }
-zakura-consensus = { path = "../zakura-consensus", version = "23.0.0" }
+zakura-consensus = { path = "../zakura-consensus", version = "24.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }
 zakura-jsonl-trace = { path = "../zakura-jsonl-trace", version = "1.2.0" }
-zakura-network = { path = "../zakura-network", version = "22.0.0" }
+zakura-network = { path = "../zakura-network", version = "23.0.0" }
 zakura-mempool = { path = "../zakura-mempool", version = "0.6.0" }
-zakura-node-services = { path = "../zakura-node-services", version = "9.0.0" }
-zakura-rpc = { path = "../zakura-rpc", version = "25.0.0", default-features = false }
+zakura-node-services = { path = "../zakura-node-services", version = "10.0.0" }
+zakura-rpc = { path = "../zakura-rpc", version = "26.0.0", default-features = false }
 zakura-state = { path = "../zakura-state", version = "23.0.0" }
 zakura-script = { path = "../zakura-script", version = "8.0.0" }
 zcash_script = { workspace = true }
@@ -244,12 +247,12 @@ proptest = { workspace = true }
 proptest-derive = { workspace = true }
 
 zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["proptest-impl"] }
-zakura-consensus = { path = "../zakura-consensus", version = "23.0.0", features = ["proptest-impl"] }
+zakura-consensus = { path = "../zakura-consensus", version = "24.0.0", features = ["proptest-impl"] }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0", features = ["test-support"] }
-zakura-network = { path = "../zakura-network", version = "22.0.0", features = ["proptest-impl", "zakura-testkit"] }
+zakura-network = { path = "../zakura-network", version = "23.0.0", features = ["proptest-impl", "zakura-testkit"] }
 zakura-state = { path = "../zakura-state", version = "23.0.0", features = ["proptest-impl"] }
 zakura-mempool = { path = "../zakura-mempool", version = "0.6.0", features = ["proptest-impl"] }
-zakura-rpc = { path = "../zakura-rpc", version = "25.0.0", default-features = false, features = ["proptest-impl"] }
+zakura-rpc = { path = "../zakura-rpc", version = "26.0.0", default-features = false, features = ["proptest-impl"] }
 
 zakura-test = { path = "../zakura-test", version = "4.0.0" }
 # Node keys and addresses for the regtest network harness, which dials its
@@ -279,7 +282,7 @@ jubjub = { workspace = true }
 # HeaderChainServicePort in its tests. Path-only, with no version, because
 # zakura-storage is never published, so packaging drops it.
 zakura-storage = { path = "../zakura-storage", features = ["driver-fidelity"] }
-zakura-node-services = { path = "../zakura-node-services", version = "9.0.0", features = ["rpc-client", "test-support"] }
+zakura-node-services = { path = "../zakura-node-services", version = "10.0.0", features = ["rpc-client", "test-support"] }
 
 # Used by the checkpoint generation tests via the zakura-checkpoints feature
 # (the binaries in this crate won't be built unless their features are enabled).

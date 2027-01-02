@@ -419,11 +419,19 @@ async fn answer(
             Some(output) => Response::UnspentOutput(output),
             None => return Err(OutputNotInPool.into()),
         },
-        Request::FullTransactions => Response::FullTransactions {
-            transactions: snapshot.transactions().cloned().collect(),
-            transaction_dependencies: snapshot.dependencies.clone(),
-            last_seen_tip_hash: snapshot.tip.hash,
-        },
+        Request::FullTransactions => {
+            // Sorting a full pool takes too long for an async worker.
+            tokio::task::spawn_blocking(move || Response::FullTransactions {
+                transactions: snapshot
+                    .transactions_by_mining_priority()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                transaction_dependencies: snapshot.dependencies.clone(),
+                last_seen_tip_hash: snapshot.tip.hash,
+            })
+            .await?
+        }
         Request::RejectedTransactionIds(ids) => {
             // A core that does not answer in time knows of no rejection, as a
             // stopped one.
@@ -441,10 +449,7 @@ async fn answer(
         }
         Request::CheckForVerifiedTransactions => Response::CheckedForVerifiedTransactions,
         Request::QueueStats => {
-            let bytes = snapshot
-                .transactions()
-                .map(|tx| tx.transaction.size())
-                .sum();
+            let bytes = snapshot.transaction_bytes();
             Response::QueueStats {
                 size: snapshot.len(),
                 bytes,

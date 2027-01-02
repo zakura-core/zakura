@@ -9,6 +9,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
 };
 
 use rand_10::{
@@ -192,7 +193,7 @@ impl VariantSelector {
     /// than [`Score::Zip401Cost`] disagree with that order, so the selector
     /// sorts its own baseline for them, as production would have to.
     pub(super) fn new(
-        txs: Vec<VerifiedUnminedTx>,
+        txs: Vec<Arc<VerifiedUnminedTx>>,
         deps: TransactionDependencies,
         limits: BlockTemplateLimits,
         score: Score,
@@ -425,7 +426,7 @@ impl VariantSelector {
 /// independent transactions in fee-weighted random order, each followed by
 /// dependents whose dependencies are all selected, then low-fee ones.
 pub(super) fn weighted_random(
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: &TransactionDependencies,
     mut limits: BlockTemplateLimits,
     rng: &mut impl Rng,
@@ -437,7 +438,7 @@ pub(super) fn weighted_random(
         .partition(|(id, _)| !dependencies.contains_key(id));
     let (conventional, low_fee): (Vec<_>, Vec<_>) = independent
         .into_values()
-        .partition(VerifiedUnminedTx::pays_conventional_fee);
+        .partition(|tx| tx.pays_conventional_fee());
 
     let mut selected: Vec<SelectedMempoolTx> = Vec::new();
     let mut selected_ids = HashSet::new();

@@ -16,7 +16,7 @@ use zcash_transparent::address::TransparentAddress;
 
 use zakura_chain::{
     amount::NonNegative,
-    block::{self, CHAIN_HISTORY_ACTIVATION_RESERVED},
+    block::{self, CHAIN_HISTORY_ACTIVATION_RESERVED, MAX_BLOCK_BYTES},
     ironwood,
     primitives::Halo2Proof,
     sapling,
@@ -30,8 +30,8 @@ use zakura_state::GetBlockTemplateChainInfo;
 
 use super::{
     indexed::{
-        parents, priority, IndexedSelector, Pool, Priority, MAX_CONSECUTIVE_MISFITS,
-        SELECTION_STOP_BYTES,
+        parents, priority, select_independent, IndexedSelector, Pool, Priority,
+        MAX_CONSECUTIVE_MISFITS, SELECTION_STOP_BYTES,
     },
     selection_variants::{weighted_random, Misfit, Score, VariantSelector},
     *,
@@ -65,16 +65,25 @@ struct Selection {
     misfits: usize,
 }
 
-/// Runs the production selector.
+/// Runs the production selector. If no transaction depends on another, checks that
+/// [`select_independent`] selects the same transactions in the same order.
 fn run(
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     limits: BlockTemplateLimits,
 ) -> Selection {
-    Selection {
-        txs: IndexedSelector::new(txs, deps, limits).select(),
-        misfits: 0,
+    let independent = deps
+        .dependencies()
+        .is_empty()
+        .then(|| select_independent(txs.clone().into_iter(), limits.clone()));
+    let txs = IndexedSelector::new(txs, deps, limits).select();
+    if let Some(independent) = independent {
+        assert_eq!(
+            independent, txs,
+            "both selectors agree without dependencies"
+        );
     }
+    Selection { txs, misfits: 0 }
 }
 
 fn ids(selection: &Selection) -> Vec<transaction::Hash> {
@@ -269,7 +278,7 @@ impl Fixture {
                 .collect();
             deps.add(id, spent_mempool_outputs);
             cost += tx.cost();
-            pool.insert(id, tx);
+            pool.insert(id, Arc::new(tx));
         }
         let selected = std::collections::HashMap::new();
         let index = pool
@@ -339,7 +348,7 @@ impl Fixture {
         assert!(cost_limit - cost < transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD);
         Self::from_transactions(txs)
     }
-    fn snapshot(&self) -> (Vec<VerifiedUnminedTx>, TransactionDependencies) {
+    fn snapshot(&self) -> (Vec<Arc<VerifiedUnminedTx>>, TransactionDependencies) {
         (
             self.index
                 .iter()
@@ -394,7 +403,7 @@ impl Mode {
 /// Selects with the production entry point's limits.
 fn select(
     mode: Mode,
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     network: &Network,
     height: Height,
@@ -418,7 +427,7 @@ fn select(
 }
 
 fn variant(
-    txs: Vec<VerifiedUnminedTx>,
+    txs: Vec<Arc<VerifiedUnminedTx>>,
     deps: TransactionDependencies,
     limits: BlockTemplateLimits,
     score: Score,
@@ -850,7 +859,7 @@ fn indexed_skips_candidates_with_unavailable_ancestors() {
     // The orphan comes first, as its baseline score would rank it.
     let selection = select(
         Mode::Production,
-        vec![orphan, available],
+        vec![Arc::new(orphan), Arc::new(available)],
         deps,
         &network,
         height,

@@ -964,3 +964,75 @@ fn unmined_ids_reject_hashes_from_a_different_block() {
 
     let _ = auth.unmined_ids(fewer_hashes).count();
 }
+
+#[test]
+fn large_few_tx_block_exceeds_byte_cutoff_and_matches_serialized_size() {
+    let _init_guard = zakura_test::init();
+
+    let mut block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("block fixture deserializes");
+    let padded_script = crate::transparent::Script::new(&vec![0x6a; 20_000]);
+    let make_v7 = |tag: u8| {
+        Arc::new(Transaction::V7 {
+            network_upgrade: Nu8,
+            inputs: vec![crate::transparent::Input::PrevOut {
+                outpoint: crate::transparent::OutPoint {
+                    hash: crate::transaction::Hash([tag; 32]),
+                    index: 0,
+                },
+                unlock_script: crate::transparent::Script::new(&[]),
+                sequence: u32::MAX,
+            }],
+            outputs: vec![crate::transparent::Output {
+                value: crate::amount::Amount::try_from(10_000).expect("valid"),
+                lock_script: padded_script.clone(),
+            }],
+            lock_time: crate::transaction::LockTime::unlocked(),
+            expiry_height: Height(1_000),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(crate::transaction::v7::V7Fields {
+                value_deltas: crate::transaction::v7::ValueDeltas {
+                    transparent: 10_000i64.try_into().expect("valid"),
+                    fee: (-10_000i64).try_into().expect("valid"),
+                    ..Default::default()
+                },
+                coinbase: None,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
+                ..Default::default()
+            }),
+        })
+    };
+
+    // 19 transactions (< 64 count cutoff) with > 256 KiB of output scripts.
+    block.transactions.extend((1u8..=18).map(make_v7));
+    assert!(block.transactions.len() < crate::block::PARALLEL_TRANSACTION_HASHES_MIN);
+    assert!(
+        block.exceeds_parallel_byte_threshold(),
+        "18 padded transactions must cross the byte-based parallel cutoff"
+    );
+
+    let encoded = block.zcash_serialize_to_vec().expect("block serializes");
+    assert_eq!(block.zcash_serialized_size(), encoded.len());
+
+    let serial_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("1-thread pool starts");
+    let parallel_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4-thread pool starts");
+
+    assert_eq!(
+        parallel_pool.install(|| block.transaction_hashes()),
+        serial_pool.install(|| block.transaction_hashes()),
+    );
+    let par_auth = parallel_pool.install(|| block.auth_data_digests());
+    let ser_auth = serial_pool.install(|| block.auth_data_digests());
+    assert_eq!(par_auth.digests, ser_auth.digests);
+    assert_eq!(par_auth.root, ser_auth.root);
+}

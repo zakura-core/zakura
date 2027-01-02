@@ -1,10 +1,6 @@
-//! BPv1 wire format, message tables, `WireMessage` codecs, and shared FIFO
-//! stream writer (decision-6, decision-7, decision-13, decision-14).
-//!
-//! BPv1 carries seven messages across two persistent ordered streams at stream
-//! version 3, under one capability bit (`ZAKURA_CAP_BPV1 = 1 << 15`):
-//! - Control stream (`BPV1_CONTROL_KIND = 11`): `Want`, `StripeDone`, `BlockDone`
-//! - Data stream (`BPV1_DATA_KIND = 12`): `HeaderMeta`, `Part`, `Have`, `WantEnd`
+//! Version 6 carries demand and repair on control, announcements and symbols
+//! on data, and authenticated transaction hints on metadata. Each session
+//! opens all three streams together.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -30,23 +26,14 @@ use crate::zakura::{
     StreamQueueDepths, FRAME_HEADER_BYTES,
 };
 
-/// Capability bit for BPv1 block propagation (stream version 3).
-///
-/// Bit `1 << 12` offered stream version 1, which carried `HeaderMeta` on the
-/// control stream. It is retired and MUST NOT be reused (COMPAT-9).
-pub const ZAKURA_CAP_BPV1: u64 = 1 << 15;
+/// The test harness uses this retired capability for W2 conformance tests.
+pub(super) const W2_CAP: u64 = 1 << 15;
 
-/// Control stream kind: `Want`, `StripeDone`, `BlockDone`.
+/// Demand, repair and mesh control.
 pub const BPV1_CONTROL_KIND: u16 = 11;
-
-/// Data stream kind: `HeaderMeta`, `Part`, `Have`, `WantEnd`.
+/// Block announcements and symbols.
 pub const BPV1_DATA_KIND: u16 = 12;
-
-/// Current stream version for both BPv1 streams.
-///
-/// Version 3 adds a mandatory mode byte after the proposer. It retires bit 13.
-/// Version 2 moved `HeaderMeta` from the control stream to the data stream.
-pub const BPV1_STREAM_VERSION: u16 = 3;
+pub(super) const W2_STREAM_VERSION: u16 = 3;
 
 /// Protocol maximum live `Want`s per connection direction; server closes only above 2×.
 pub const MAX_WANTS_INFLIGHT: u32 = 64;
@@ -59,6 +46,12 @@ pub const WANT_BITMAP_BYTES: usize = 11;
 
 /// Frame discriminators, numbered as in the BPv1 spec.
 pub mod message_type {
+    /// Demand, control and repair maps.
+    pub const PARITY_CONTROL: u16 = 22;
+    /// Header, stripe roots and recovery symbols.
+    pub const PARITY_DATA: u16 = 23;
+    /// Source roots and ordered transaction hints.
+    pub const PARITY_METADATA: u16 = 24;
     /// `HeaderMeta` (data, Announcement).
     pub const HEADER_META: u16 = 1;
     /// `Want` (control, Request).
@@ -911,13 +904,13 @@ pub const BPV1_DATA_BUDGET: ReactorBudget = ReactorBudget {
 }
 .assert_frame_cap(DATA_FRAME_CAP);
 
-/// BPv1's two persistent ordered streams, admitted together as one session.
-pub const BPV1_STREAMS: [Stream; 2] = [
+/// Scheduling defaults and W2 test messages.
+pub(super) const W2_STREAMS: [Stream; 2] = [
     Stream {
         kind: BPV1_CONTROL_KIND,
-        version: BPV1_STREAM_VERSION,
+        version: W2_STREAM_VERSION,
         frame_cap: CONTROL_FRAME_CAP,
-        capability: ZAKURA_CAP_BPV1,
+        capability: W2_CAP,
         messages: Some(&[WANT_RULE, STRIPE_DONE_RULE, BLOCK_DONE_RULE]),
         queue_depths: Some(StreamQueueDepths {
             inbound: 128,
@@ -930,9 +923,9 @@ pub const BPV1_STREAMS: [Stream; 2] = [
     },
     Stream {
         kind: BPV1_DATA_KIND,
-        version: BPV1_STREAM_VERSION,
+        version: W2_STREAM_VERSION,
         frame_cap: DATA_FRAME_CAP,
-        capability: ZAKURA_CAP_BPV1,
+        capability: W2_CAP,
         // `HeaderMeta` shares the stream with the block traffic it precedes
         // (bpv1-8).
         messages: Some(&[HEADER_META_RULE, PART_RULE, HAVE_RULE, WANT_END_RULE]),
@@ -960,7 +953,78 @@ pub const BPV1_STREAMS: [Stream; 2] = [
     },
 ];
 
-const _: () = assert!(BPV1_STREAMS[0].priority > BPV1_STREAMS[1].priority);
+pub use BPV1_SECTIONS_VERSION as BPV1_STREAM_VERSION;
+pub use BPV1_SECTION_STREAMS as BPV1_STREAMS;
+pub use ZAKURA_CAP_BPV1_SECTIONS as ZAKURA_CAP_BPV1;
+
+/// Version 6 uses a single persistent layout with independently authenticated sections.
+pub const BPV1_SECTIONS_VERSION: u16 = 6;
+/// Version 6 has no wire-compatible predecessors.
+pub const ZAKURA_CAP_BPV1_SECTIONS: u64 = 1 << 22;
+/// Dedicated transaction metadata stream.
+pub const BPV1_METADATA_KIND: u16 = 13;
+/// Header and metadata frames may carry up to 600,000 payload bytes.
+pub const METADATA_FRAME_CAP: u32 = 600_000 + FRAME_HEADER_BYTES as u32;
+/// Four active candidates can each own one metadata frame.
+pub const METADATA_BUDGET: ReactorBudget = ReactorBudget {
+    receive: ReceiveBudget::unsolicited_only(4 * METADATA_FRAME_CAP as u64),
+    output: 4 * METADATA_FRAME_CAP as u64,
+}
+.assert_frame_cap(METADATA_FRAME_CAP);
+
+/// Register only the three version 6 stream kinds.
+pub const BPV1_SECTION_STREAMS: [Stream; 3] = [
+    Stream {
+        version: BPV1_SECTIONS_VERSION,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        frame_cap: 65_536 + FRAME_HEADER_BYTES as u32,
+        messages: Some(&[MessageRule {
+            name: "parity-control",
+            message_type: message_type::PARITY_CONTROL,
+            payload: PayloadLen::between(33, 65_536),
+            role: MessageRole::Announcement {
+                cadence: DONE_CADENCE,
+            },
+        }]),
+        ..W2_STREAMS[0]
+    },
+    Stream {
+        version: BPV1_SECTIONS_VERSION,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        frame_cap: METADATA_FRAME_CAP,
+        messages: Some(&[MessageRule {
+            name: "parity-data",
+            message_type: message_type::PARITY_DATA,
+            payload: PayloadLen::between(33, 600_000),
+            role: MessageRole::Announcement {
+                cadence: HAVE_CADENCE,
+            },
+        }]),
+        ..W2_STREAMS[1]
+    },
+    Stream {
+        kind: BPV1_METADATA_KIND,
+        version: BPV1_SECTIONS_VERSION,
+        capability: ZAKURA_CAP_BPV1_SECTIONS,
+        frame_cap: METADATA_FRAME_CAP,
+        messages: Some(&[MessageRule {
+            name: "parity-metadata",
+            message_type: message_type::PARITY_METADATA,
+            payload: PayloadLen::between(33, 600_000),
+            role: MessageRole::Announcement {
+                cadence: HAVE_CADENCE,
+            },
+        }]),
+        queue_depths: Some(StreamQueueDepths {
+            inbound: 4,
+            outbound: 4,
+        }),
+        ..W2_STREAMS[1]
+    },
+];
+const _: () = Stream::validate_layout(&BPV1_SECTION_STREAMS);
+
+const _: () = assert!(W2_STREAMS[0].priority > W2_STREAMS[1].priority);
 
 /// Returns `true` if `stream` declares `message_type`.
 const fn carries(stream: &Stream, message_type: u16) -> bool {
@@ -982,11 +1046,11 @@ const fn carries(stream: &Stream, message_type: u16) -> bool {
 /// (decision-6), and `HeaderMeta` shares its stream with the parts and
 /// `Have`s it precedes (bpv1-8).
 const _: () = {
-    Stream::validate_layout(&BPV1_STREAMS);
-    assert!(carries(&BPV1_STREAMS[1], message_type::HEADER_META));
-    assert!(carries(&BPV1_STREAMS[1], message_type::PART));
-    assert!(carries(&BPV1_STREAMS[1], message_type::HAVE));
-    assert!(carries(&BPV1_STREAMS[1], message_type::WANT_END));
+    Stream::validate_layout(&W2_STREAMS);
+    assert!(carries(&W2_STREAMS[1], message_type::HEADER_META));
+    assert!(carries(&W2_STREAMS[1], message_type::PART));
+    assert!(carries(&W2_STREAMS[1], message_type::HAVE));
+    assert!(carries(&W2_STREAMS[1], message_type::WANT_END));
     // Exact wire payload bounds sanity checks.
     assert!(WANT_RULE.payload.min() == 51 && WANT_RULE.payload.max() == 51);
     assert!(STRIPE_DONE_RULE.payload.min() == 36 && STRIPE_DONE_RULE.payload.max() == 36);

@@ -15,7 +15,7 @@ use crate::{
     NonFinalizedState, WatchReceiver,
 };
 
-use super::NonFinalizedBlocksListener;
+use super::{NonFinalizedBlocksListener, NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE};
 
 /// Builds `len` fake blocks forming a single chain, in ascending height order.
 ///
@@ -85,6 +85,31 @@ async fn sends_all_blocks_when_no_known_tips() {
     assert_eq!(recv_hash(&mut received).await, hashes[0]);
     assert_eq!(recv_hash(&mut received).await, hashes[1]);
     assert_eq!(recv_hash(&mut received).await, hashes[2]);
+    assert_idle(&mut received).await;
+}
+
+/// The listener reads an old block from disk to send it, so a slow receiver must
+/// not make it read the whole chain into memory.
+#[tokio::test]
+async fn buffers_few_blocks_for_a_slow_receiver() {
+    let network = Network::Mainnet;
+    let blocks = fake_chain(&network, 48);
+
+    let (_tx, rx) = watch::channel(state_from_chain(&network, &blocks));
+    let listener = NonFinalizedBlocksListener::spawn(WatchReceiver::new(rx), HashSet::new());
+    let mut received = listener.unwrap();
+
+    // Wait until the listener stops sending.
+    let mut buffered = usize::MAX;
+    while buffered != received.len() {
+        buffered = received.len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(buffered, NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE);
+
+    for block in &blocks {
+        assert_eq!(recv_hash(&mut received).await, block.hash());
+    }
     assert_idle(&mut received).await;
 }
 

@@ -25,7 +25,7 @@ use super::{
     paths::{DEFAULT_HOLDER_MAX_LOSS_PPM, DEFAULT_MAX_DEGRADED_HOLDER_PPM},
     peer::{PeerConfig, DEFAULT_EARLY_AGE, DEFAULT_EARLY_PEER_BYTES_CAP},
     profile::Profile,
-    wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
+    wire::{BPV1_STREAMS, PART_RULE},
 };
 
 // The W2 profile's largest `Part` frame payload is the wire rule's bound.
@@ -59,7 +59,9 @@ pub const PATH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// writer that encodes a frame only after the previous one entered the
 /// transport's queue. The node envelope counts them for each connection.
 // Widening `u32` to `u64` is lossless.
-pub const BPV1_SESSION_HELD_OUTPUT_BYTES: u64 = CONTROL_FRAME_CAP as u64 + DATA_FRAME_CAP as u64;
+pub const BPV1_SESSION_HELD_OUTPUT_BYTES: u64 = BPV1_STREAMS[0].frame_cap as u64
+    + BPV1_STREAMS[1].frame_cap as u64
+    + BPV1_STREAMS[2].frame_cap as u64;
 
 /// Main's block advertisement pacing, which unflagged `Have`s follow
 /// (decision-26). Its values come from the network `Config`'s
@@ -133,117 +135,57 @@ pub enum HolderPolicy {
 
 /// Operator configuration for `[network.zakura.bpv1]`.
 ///
-/// On by default (`enabled = true`). When disabled, BPv1 advertises no
-/// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
+/// The daemon registers BPv1 whenever the network runs the v2 stack.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
-    /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
-    ///
-    /// Ignored in `Legacy` mode (no headerchain). Default: `true`.
+    /// Internal registration state for the network memory planner.
+    #[serde(skip)]
     pub enabled: bool,
-    /// Prepare compact commitments for new mining templates. Defaults to false.
-    pub compact_proposals: bool,
-    /// Rebuild source parts from one core pool snapshot. Defaults to false.
+    /// Fixture pool lookup.
+    #[serde(skip)]
     pub compact_reuse: bool,
-    /// Enable experimental proposer direct copies. Default: `false`.
-    ///
-    /// The session writer can enqueue a full stripe per peer before feedback
-    /// arrives. Leave copies off unless measuring that policy explicitly.
-    /// A block whose body fits one part sends its part to every neighbour
-    /// whatever this setting says.
+    /// Fixture direct copies.
+    #[serde(skip)]
     pub proposer_direct_copies: bool,
-    /// Experimental: as proposer, push only the source parts in deal-1.
-    /// Default: `false`.
-    ///
-    /// Each stripe's parity goes to one neighbour, which pushes none of it.
-    /// A node whose holders all push then reaches `k` with source parts only
-    /// and skips the Reed–Solomon decode, and the holders push about
-    /// `(n - k) / n` fewer bytes. In exchange, one withholding or late holder
-    /// stalls its stripe until each node it serves pulls the missing part;
-    /// by default any `floor((n - k) / cap)` holders can withhold. Only the
-    /// proposer reads this setting, so nodes with either value interoperate.
+    /// Fixture source priority.
+    #[serde(skip)]
     pub proposer_source_first_push: bool,
-    /// How the proposer chooses holders for pushed parts. Default: `spread`.
-    ///
-    /// `spread` admits near, low-loss neighbours first, one per pushed part,
-    /// and gives each holder at most its even share of a stripe's pushed
-    /// parts: at most two at 2 MB and 8 MB over 79 neighbours, or one with
-    /// `proposer_source_first_push`. It prices each holder's fanout with its
-    /// path loss at no more than 80 MB/s, deals the pushed parts slot by slot
-    /// across the stripes, and queues the seeds of the longest links first.
-    /// Only the proposer reads this setting, so nodes with either value
-    /// interoperate.
+    /// Holder selection for the earlier protocol fixtures.
+    #[serde(skip)]
     pub holder_policy: HolderPolicy,
-    /// Path loss above the median peer loss at which a peer is degraded, in
-    /// parts per million. Default: 25,000 (2.5%). Must be at most 1,000,000.
-    ///
-    /// Loss counts from the median over peers, so loss this node causes on
-    /// every path, such as outbound drops on a stolen CPU, degrades no peer.
-    /// A peer is also degraded once it turns three pull or push deadlines
-    /// late within a few minutes. As a supplier, a degraded peer ranks after
-    /// healthy peers whose estimated arrival falls in the same 2 ms step, and
-    /// its loss and misses already push its estimate later. Under the nearby
-    /// rescue, degraded nearby peers come last in the `Have` initial group's
-    /// nearby slots. As proposer with `holder_policy = "spread"`,
-    /// this node pushes through degraded holders only when the healthy
-    /// holders are too few.
+    /// Excess loss over the median that marks a path as degraded, in parts per million.
     pub holder_max_loss_ppm: u32,
-    /// The largest share of `spread`'s eligible holders that degraded-holder
-    /// exclusion drops, in parts per million. Defaults to 200,000 ppm (20%).
-    ///
-    /// When more holders are degraded, the proposer drops only the worst,
-    /// by excess loss and then by recent misses. The share counts the
-    /// candidates that `spread` keeps after it trims them to one per pushed
-    /// part, and the trim already puts degraded peers last. A block with
-    /// fewer pushed parts than neighbours can therefore lose more degraded
-    /// peers to the trim. The trim still keeps one candidate per pushed part,
-    /// or every neighbour when there are fewer, and the cap drops at most
-    /// this share of those.
+    /// Holder exclusion limit for earlier protocol fixtures.
+    #[serde(skip)]
     pub max_degraded_holder_ppm: u32,
-    /// Nearby-peer straggler rescue, in milliseconds. Default: 25. Zero
-    /// turns it off. Must be at most 50.
-    ///
-    /// A peer whose path RTT is at most this is nearby. With a nonzero value,
-    /// the `Have` initial group takes the nearby peers first, nearest first,
-    /// but every fourth slot stays random. The pull planner asks a nearby
-    /// `BlockDone` peer for a missing source part without waiting for a
-    /// repair round. Once a stripe needs at most
-    /// four more parts, the planner pulls a missing source part from a
-    /// nearby peer that announced it or sent `BlockDone`, even while the push
-    /// of that part from a peer more than 50 ms away is still pending. It
-    /// never asks the proposer, and it asks only peers that hold the part.
+    /// Backup pull deadline for earlier protocol fixtures.
+    #[serde(skip)]
     pub nearby_backup_pull_rtt_ms: u64,
-    /// Pull pipelining. Default: `true`.
-    ///
-    /// When set, a part that arrives under a `Want` frees its peer's pull
-    /// room before its proof finishes. When the peer then owes less than one
-    /// bandwidth-delay product, the node plans its next pulls at once, so a
-    /// second `Want` overlaps the first part's proof. The pull cap's floor
-    /// stays at 2 parts, which avoids early cross-region `Want` bursts.
+    /// Pull scheduling for earlier protocol fixtures.
+    #[serde(skip)]
     pub pipeline_pulls: bool,
     /// Most simultaneous BPv1 peer sessions, a reactor cap. Unset by default:
     /// the connection cap and the `[memory]` budget's sessions share bound
     /// the sessions, and each session funds its own base. A set value warns
     /// at startup if its worst case can exceed the budget.
     pub max_sessions: Option<usize>,
-    /// Maximum concurrently active (non-retired) blocks admitted for collection.
+    /// Block table limit for earlier protocol fixtures.
+    #[serde(skip)]
     pub max_concurrent_blocks: usize,
     /// Per-peer data early-record byte cap (default: two maximum W2 `Part` frames).
     pub early_peer_bytes_cap: usize,
-    /// Maximum age of an unresolved early-record entry (milliseconds).
+    /// Early record lifetime in milliseconds for earlier protocol fixtures.
+    #[serde(skip)]
     pub early_age_ms: u64,
-    /// BPv1 retained part-buffer byte budget (`part_buffer.bytes` cap).
+    /// Legacy fixture limit for retained parts in bytes.
+    #[serde(skip)]
     pub part_retention_budget_bytes: u64,
-    /// Maximum concurrent BLAKE3 part-proof verifications per lane
-    /// (`opt-3`). Proposer seeds and all other parts each take up to this
-    /// many blocking threads, so the node runs at most twice this many
-    /// proofs at once.
+    /// Proof worker limit for earlier protocol fixtures.
+    #[serde(skip)]
     pub verify_concurrency: usize,
-    /// Maximum concurrent Reed–Solomon stripe decode / re-encode check jobs.
-    /// It bounds the jobs in flight, not their CPU use: a long stripe codes
-    /// its columns on rayon's global pool, so one job can use every rayon
-    /// worker.
+    /// Legacy fixture limit for concurrent stripe checks.
+    #[serde(skip)]
     pub decode_concurrency: usize,
 }
 
@@ -251,8 +193,7 @@ impl Default for ZakuraBpv1Config {
     fn default() -> Self {
         Self {
             enabled: true,
-            compact_proposals: false,
-            compact_reuse: false,
+            compact_reuse: true,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             holder_policy: HolderPolicy::Spread,
@@ -272,6 +213,7 @@ impl Default for ZakuraBpv1Config {
 }
 
 impl ZakuraBpv1Config {
+    #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn proposer_config(
         &self,
         chain_id: [u8; 32],

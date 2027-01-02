@@ -30,7 +30,8 @@ pub(crate) const BLOCK_SYNC_SESSION_BOOKKEEPING_BYTES: u64 = 1024 * 1024;
 /// Testnet state (16 vCPUs, one block per response) reached 94% or more of
 /// peak throughput at 24 jobs using about 10 cores. More jobs only added
 /// latency and CPU, which validation needs.
-pub(crate) const NODE_EXECUTION: usize = 24;
+pub(crate) const NODE_EXECUTION: usize =
+    zakura_node_services::block_memory::BLOCK_SERVING_CONCURRENCY;
 /// Read-and-encode jobs for one peer: half the node, so a stalled peer cannot
 /// hold every slot. One peer's share still exceeds one connection's throughput.
 pub(super) const PEER_EXECUTION: usize = NODE_EXECUTION / 2;

@@ -793,6 +793,28 @@ impl StartCmd {
         )
     }
 
+    fn check_block_profile(config: &ZakuradConfig, block_cap: u64) -> Result<(), Report> {
+        if block_cap > 2_000_000 {
+            if !config.network.network.is_regtest() {
+                return Err(eyre!("the {block_cap}-byte build requires Regtest"));
+            }
+            if config.network.p2p_stack != zakura_network::P2pStack::Zakura {
+                return Err(eyre!(
+                    "the {block_cap}-byte build requires the Zakura P2P stack"
+                ));
+            }
+            if config
+                .rpc
+                .listen_addr
+                .is_some_and(|address| !address.ip().is_loopback())
+            {
+                return Err(eyre!("the large-block experiment requires loopback RPC"));
+            }
+        }
+
+        Ok(())
+    }
+
     pub(crate) async fn start(
         &self,
         config: Arc<ZakuradConfig>,
@@ -802,6 +824,8 @@ impl StartCmd {
         shutdown_cleanup_required: CancellationToken,
     ) -> Result<(), Report> {
         check_tcp_slow_start_after_idle();
+
+        Self::check_block_profile(&config, zakura_chain::block::MAX_BLOCK_BYTES)?;
 
         let is_regtest = config.network.network.is_regtest();
 
@@ -1087,18 +1111,23 @@ impl StartCmd {
         // BPv1 takes the block verifier when it is built, before the network starts.
         info!("initializing verifiers");
         let (tx_verifier_setup_tx, tx_verifier_setup_rx) = oneshot::channel();
-        let (block_verifier_router, tx_verifier, consensus_task_handles, max_checkpoint_height) =
-            zakura_consensus::router::init_with_read_state(
-                config.consensus.clone(),
-                &config.network.network,
-                state.clone(),
-                read_only_state_service.clone(),
-                tx_verifier_setup_rx,
-                announcement_claims.clone(),
-                read_only_state_service.subscribe_non_finalized_state(),
-            )
-            .boxed()
-            .await;
+        let (
+            block_verifier_router,
+            tx_verifier,
+            consensus_task_handles,
+            max_checkpoint_height,
+            stream_verifier,
+        ) = zakura_consensus::router::init_with_read_state_and_stream(
+            config.consensus.clone(),
+            &config.network.network,
+            state.clone(),
+            read_only_state_service.clone(),
+            tx_verifier_setup_rx,
+            announcement_claims.clone(),
+            read_only_state_service.subscribe_non_finalized_state(),
+        )
+        .boxed()
+        .await;
         node_tasks.track(&consensus_task_handles.state_checkpoint_verify_handle);
         #[cfg(target_os = "linux")]
         {
@@ -1176,15 +1205,9 @@ impl StartCmd {
         // services before network startup and attach the core below.
         let v2_p2p = config.network.v2_p2p();
         let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
-        let pool_port = (v2_p2p
-            && pool_implementation == mempool::config::Implementation::Core
-            && (config.network.zakura.tx_relay.enabled || config.network.zakura.bpv1.enabled))
+        let pool_port = (v2_p2p && pool_implementation == mempool::config::Implementation::Core)
             .then(|| mempool::core::TxRelayPort::new(config.mempool.max_transaction_bytes));
-        if v2_p2p
-            && config.network.zakura.bpv1.enabled
-            && config.network.zakura.bpv1.compact_reuse
-            && pool_port.is_none()
-        {
+        if v2_p2p && pool_port.is_none() {
             warn!("BPv1 compact reuse needs the core mempool. BPv1 will fetch parts from peers.");
         }
         let tx_relay_port = pool_port
@@ -1200,10 +1223,9 @@ impl StartCmd {
             warn!("{gap}");
         }
 
-        // BPv1 runs when enabled, which is the default, and headerchain is attached
-        // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
+        // Every v2 node starts the same BPv1 service.
         let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
-        let bpv1 = if config.network.zakura.bpv1.enabled {
+        let bpv1 = if v2_p2p {
             if let Some(driver_startup) = zakura_header_sync_driver_startup.as_mut() {
                 config
                     .network
@@ -1222,10 +1244,13 @@ impl StartCmd {
                     zakura_network::zakura::bpv1::HavePacing::from_network_config(&config.network),
                     config.network.network.clone(),
                     secret_key.public(),
-                    Arc::new(zakura::bpv1_wiring::RouterBlockVerifierAdapter::new(
-                        block_verifier_router.clone(),
-                        zakura_block_sync_handoff.clone(),
-                    )),
+                    Arc::new(
+                        zakura::bpv1_wiring::RouterBlockVerifierAdapter::new(
+                            block_verifier_router.clone(),
+                            zakura_block_sync_handoff.clone(),
+                        )
+                        .with_stream_verifier(stream_verifier.clone()),
+                    ),
                     driver_startup,
                     pool_port.as_ref().map(|port| port.handle().reader()),
                     // Child token so disabling/shutting down BPv1 never shuts down the daemon.

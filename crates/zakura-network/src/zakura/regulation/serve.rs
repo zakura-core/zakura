@@ -1018,7 +1018,7 @@ async fn write(send: &FramedSend, cancel: &CancellationToken, frame: ResponseFra
     };
     match slot {
         Ok(slot) => {
-            slot.send(frame.frame, frame.guard);
+            slot.send_outbound(frame.frame, frame.guard);
             true
         }
         Err(_) => {

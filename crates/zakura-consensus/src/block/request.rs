@@ -7,6 +7,8 @@ use zakura_state::BlockAdmission;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparedCandidateSource {
     /// The node's background `getblocktemplate` preparation.
+    SpeculativeTemplate,
+    /// A server template for a waiting miner.
     ServerTemplate,
     /// A client's proposal-mode `getblocktemplate` request.
     ClientProposal,

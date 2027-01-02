@@ -83,7 +83,12 @@ mod tests;
 /// The output share a stream kind gets on each connection unless
 /// [`ReactorShares`] names it: 64 MiB, the whole connection's output budget
 /// before per-kind gates.
-pub const DEFAULT_REACTOR_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_REACTOR_OUTPUT_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES >= 64_000_000
+{
+    (zakura_chain::block::MAX_BLOCK_BYTES / 1_000_000) << 20
+} else {
+    64 << 20
+};
 
 /// Each reactor's receive and output share on one connection, keyed by the
 /// stream kind the reactor owns.

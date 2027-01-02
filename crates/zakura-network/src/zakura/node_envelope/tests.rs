@@ -181,10 +181,14 @@ fn the_default_envelope_sums_the_reactor_shares() {
         shares.control_receive_bytes,
         crate::zakura::CONTROL_RECEIVE_BYTES
     );
+    assert_eq!(
+        share(crate::zakura::bpv1::wire::BPV1_METADATA_KIND),
+        crate::zakura::bpv1::wire::METADATA_BUDGET
+    );
     // The connection window and the stream window that carry the shares.
     assert_eq!(
         shares.receive_window(shares.kinds.iter().map(|(kind, _)| *kind)),
-        crate::zakura::CONTROL_RECEIVE_BYTES + 68_771_551
+        crate::zakura::CONTROL_RECEIVE_BYTES + 71_171_583
     );
     assert_eq!(
         u64::from(limits.quic.stream_receive_window_bytes),
@@ -204,19 +208,19 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let transport = ResourceEnvelope::new(
         limits.transport_limits_for_kinds(shares.kinds.iter().map(|(kind, _)| *kind)),
     );
-    // Per connection: 68,771,551 B of receive shares with `tx-relay` and BPv1 on
+    // Per connection: 71,171,583 B of receive shares with `tx-relay` and BPv1 on
     // (counted inside QUIC receive credit via CreditHold), and unguarded output
-    // shares: `tx-relay`'s 4,259,840 B and BPv1's 8,912,896 B. Discovery, header
+    // shares: `tx-relay`'s 4,259,840 B and BPv1's 11,312,928 B. Discovery, header
     // sync and block sync use guarded Serve/Push output counted in
     // `serve_output_bytes`.
-    assert_eq!(transport.connection_raw_bytes, 68_771_551);
-    assert_eq!(transport.connection_output_bytes, 4_259_840 + 8_912_896);
+    assert_eq!(transport.connection_raw_bytes, 71_171_583);
+    assert_eq!(transport.connection_output_bytes, 4_259_840 + 11_312_928);
     let conns = limits.total_connections() as u128;
-    assert_eq!(envelope.transport_bytes, conns * (4_259_840 + 8_912_896));
-    // `conns` × 102,391,519 + 32 × 128 KiB + 256 MiB.
+    assert_eq!(envelope.transport_bytes, conns * (4_259_840 + 11_312_928));
+    // `conns` × 104,791,551 + 32 × 128 KiB + 256 MiB.
     assert_eq!(
         envelope.quic_bytes,
-        conns * 102_391_519 + 32 * u128::from(128u64 << 10) + u128::from(256 * MIB)
+        conns * 104_791_551 + 32 * u128::from(128u64 << 10) + u128::from(256 * MIB)
     );
 }
 

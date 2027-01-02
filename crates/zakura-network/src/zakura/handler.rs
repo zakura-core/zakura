@@ -244,20 +244,22 @@ pub const CONTROL_RECEIVE_BYTES: u64 = if DERIVED_CONTROL_RECEIVE_BYTES > MIN_QU
 /// admitted.
 pub const HANDSHAKE_SEND_WINDOW_BYTES: u64 = MIN_QUIC_WINDOW_BYTES;
 
-/// Base send window for an admitted connection: the largest native frame
-/// (`MAX_BS_FRAME_BYTES`), which also holds every part of one largest BPv1
-/// block ([`super::bpv1::block_push_bytes`]), so propagation never needs to
-/// lease window growth to send one block.
-pub const BASE_SEND_WINDOW_BYTES: u64 = super::MAX_BS_FRAME_BYTES as u64;
+/// Fund one full response before granting per-service output credit.
+pub const BASE_SEND_WINDOW_BYTES: u64 = if zakura_chain::block::MAX_BLOCK_BYTES > 2_000_000 {
+    zakura_quic::DEFAULT_SEND_WINDOW_BYTES
+} else {
+    super::MAX_BS_FRAME_BYTES as u64
+};
 
 /// A paused stream may consume at most half the connection receive window,
 /// leaving credit for another service stream.
-pub const DEFAULT_ZAKURA_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+pub const DEFAULT_ZAKURA_STREAM_RECEIVE_WINDOW: u32 =
+    zakura_quic::DEFAULT_STREAM_RECEIVE_WINDOW_BYTES;
 /// Default `QuicConfig` connection receive window (32 MiB). Zakura connections
 /// replace this with [`CONTROL_RECEIVE_BYTES`] unless explicitly overridden.
 pub const DEFAULT_ZAKURA_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
 /// QUIC send window used by Zakura endpoints after admission.
-pub const DEFAULT_ZAKURA_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_ZAKURA_SEND_WINDOW: u64 = zakura_quic::DEFAULT_SEND_WINDOW_BYTES;
 /// Minimum wait before redialing a peer that answered with another ALPN, so a
 /// node doesn't redial another protocol cohort in a loop (zakura-quic DIAL-5).
 pub const ZAKURA_ALPN_MISMATCH_BACKOFF: Duration = Duration::from_secs(10 * 60);
@@ -573,6 +575,8 @@ impl ZakuraConfig {
             };
             kinds.push((BPV1_CONTROL_KIND, BPV1_CONTROL_BUDGET));
             kinds.push((BPV1_DATA_KIND, BPV1_DATA_BUDGET));
+            use super::bpv1::wire::{BPV1_METADATA_KIND, METADATA_BUDGET};
+            kinds.push((BPV1_METADATA_KIND, METADATA_BUDGET));
         }
         // An unset window gets the derived control share; a set one is the
         // operator's handshake window, even if it equals the default.
@@ -6288,8 +6292,11 @@ async fn spawn_zakura_endpoint_inner(
     memory_plan.publish_metrics();
     let memory_pool = memory_plan.build_pool();
     custom_services.extend(tx_relay.map(|startup| startup.start(memory_pool.clone())));
+    let tx_sessions = custom_services
+        .iter()
+        .find_map(|custom| custom.tx_relay_sessions.clone());
     let bpv1 = bpv1.map(|startup| {
-        let (service, handle) = startup.start(memory_pool.clone());
+        let (service, handle) = startup.start(memory_pool.clone(), tx_sessions);
         custom_services.push(service);
         handle
     });
@@ -7543,9 +7550,9 @@ async fn persistent_stream_worker_with_policy(
                             // Encode before the request claim, so a frame that
                             // doesn't fit starts no exchange and its session can
                             // retire without closing the connection.
-                            result = queued_frame.encode_and_write_with(
-                                |frame| encode_ordered_frame(
-                                    frame, context.limits, context.outbound_frame_cap,
+                            result = queued_frame.encode_outbound_and_write_with(
+                                |outbound| encode_outbound_ordered_frame(
+                                    outbound, context.limits, context.outbound_frame_cap,
                                 ),
                                 |encoded| async {
                                 let result = sim_arg!(write_encoded_ordered_frame(
@@ -8238,6 +8245,9 @@ async fn read_frame_payload(
     read_timeout: Duration,
 ) -> Result<Vec<u8>, ZakuraHandlerError> {
     let read = async {
+        if let Some(bytes) = recv.try_read_batch_exact(payload_len).await? {
+            return Ok(bytes);
+        }
         let mut payload = PayloadParts::default();
         while payload.received < payload_len {
             let Some(chunk) = recv.read_chunk(payload_len - payload.received).await? else {
@@ -8372,9 +8382,47 @@ async fn write_ordered_frame(
 
 /// An ordered-stream frame encoded under its stream's frame cap.
 struct EncodedOrderedFrame {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     #[cfg(any(test, zakura_sim))]
     message_type: u16,
+}
+
+/// Encodes one ordered-stream outbound frame (or validates a pre-encoded shared
+/// [`Bytes`] frame without copying).
+fn encode_outbound_ordered_frame(
+    outbound: super::transport::OutboundFrame,
+    limits: ZakuraConnectionLimits,
+    max_frame_bytes: u32,
+) -> Result<EncodedOrderedFrame, BoxError> {
+    match outbound {
+        super::transport::OutboundFrame::Frame(frame) => {
+            encode_ordered_frame(frame, limits, max_frame_bytes)
+        }
+        super::transport::OutboundFrame::PreEncoded(pre) => {
+            if pre.payload_len > limits.max_message_bytes as usize {
+                return Err(OrderedFrameEncodeError::OverMessageCap {
+                    payload_len: pre.payload_len,
+                    max_message_bytes: limits.max_message_bytes,
+                }
+                .into());
+            }
+            let max_payload = (max_frame_bytes as usize).saturating_sub(FRAME_HEADER_BYTES);
+            if pre.payload_len > max_payload || pre.bytes.len() > max_frame_bytes as usize {
+                return Err(OrderedFrameEncodeError::Encode(
+                    ZakuraProtocolError::OversizedPayload {
+                        actual: pre.payload_len,
+                        max: max_payload,
+                    },
+                )
+                .into());
+            }
+            Ok(EncodedOrderedFrame {
+                bytes: pre.bytes,
+                #[cfg(any(test, zakura_sim))]
+                message_type: pre.message_type,
+            })
+        }
+    }
 }
 
 /// Encodes one ordered-stream frame, or refuses it with
@@ -8404,7 +8452,7 @@ fn encode_ordered_frame(
     // Return only the encoded bytes: the write can wait on QUIC credit, and
     // holding both copies until then doubles every queued body.
     Ok(EncodedOrderedFrame {
-        bytes,
+        bytes: Bytes::from(bytes),
         #[cfg(any(test, zakura_sim))]
         message_type: frame.message_type,
     })
@@ -8424,11 +8472,26 @@ async fn write_encoded_ordered_frame(
     #[cfg(any(test, zakura_sim))]
     let seq = tap.map(|tap| tap.write_started(message_type));
     match write_policy {
-        StreamWritePolicy::UntilCancelled => send.write_chunk(Bytes::from(frame)).await?,
+        StreamWritePolicy::UntilCancelled => send.write_chunk(frame).await?,
         StreamWritePolicy::Timeout(duration) => {
-            timeout(duration, send.write_chunk(Bytes::from(frame)))
-                .await
-                .map_err(|_| -> BoxError { Box::new(OrderedFrameWriteTimeout) })??
+            // A stock frame keeps its original deadline. Allow larger private
+            // frames one second per additional MiB, with the same stall limit.
+            let extra = frame.len().saturating_sub(2 * 1024 * 1024);
+            let budget =
+                duration.saturating_add(Duration::from_secs(extra.div_ceil(1024 * 1024) as u64));
+            let started = Instant::now();
+            let mut remaining = frame;
+            let chunk = 128 * 1024;
+            while !remaining.is_empty() {
+                let next = remaining.split_to(remaining.len().min(chunk));
+                let left = budget.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    return Err(Box::new(OrderedFrameWriteTimeout));
+                }
+                timeout(duration.min(left), send.write_chunk(next))
+                    .await
+                    .map_err(|_| -> BoxError { Box::new(OrderedFrameWriteTimeout) })??;
+            }
         }
     }
     #[cfg(any(test, zakura_sim))]
@@ -8529,6 +8592,7 @@ fn stream_kind_label(stream_kind: u16) -> &'static str {
         super::tx_relay::wire::TX_RELAY_STATE_KIND => "tx_relay_state",
         super::bpv1::wire::BPV1_CONTROL_KIND => "bpv1_control",
         super::bpv1::wire::BPV1_DATA_KIND => "bpv1_data",
+        super::bpv1::wire::BPV1_METADATA_KIND => "bpv1_metadata",
         _ => "unknown",
     }
 }

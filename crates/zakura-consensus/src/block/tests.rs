@@ -492,54 +492,19 @@ fn shielded_spend_without_transparent_inputs() -> Arc<Transaction> {
 }
 
 #[test]
-fn coinbase_summary_ignores_coinbase_and_transparent_outputs() {
-    let network = librustzcash_conversion_test_network(NetworkUpgrade::Nu5);
-    let mut block = nu5_prepared_test_block(&network, None);
-    assert!(block.transactions[0].has_transparent_outputs());
-    assert!(
-        !check::coinbase_is_first(&block)
-            .unwrap()
-            .has_transparent_spends
-    );
-
-    let shielded = shielded_spend_without_transparent_inputs();
-    for transparent_outputs in [false, true] {
-        // Only input presence is checked here; changing outputs does not preserve signatures.
-        let mut shielded = shielded.as_ref().clone();
-        *shielded.outputs_mut() = if transparent_outputs {
-            block.transactions[0].outputs().to_vec()
-        } else {
-            vec![]
-        };
-        block.transactions.truncate(1);
-        block.transactions.push(Arc::new(shielded));
-        let summary = check::coinbase_is_first(&block).unwrap();
-        assert!(!summary.has_transparent_spends);
-        assert!(std::ptr::eq(
-            summary.coinbase_tx,
-            block.transactions[0].as_ref()
-        ));
-    }
-}
-
-#[test]
-fn coinbase_summary_finds_late_transparent_inputs_and_still_checks_later_transactions() {
+fn coinbase_is_first_checks_transactions_after_shielded_and_transparent_spends() {
     let network = librustzcash_conversion_test_network(NetworkUpgrade::Nu5);
     let mut block = nu5_prepared_test_block(&network, Some(LockTime::unlocked()));
     block
         .transactions
         .insert(1, shielded_spend_without_transparent_inputs());
-    assert!(
-        check::coinbase_is_first(&block)
-            .unwrap()
-            .has_transparent_spends
-    );
+    let coinbase = check::coinbase_is_first(&block).unwrap();
+    assert!(std::ptr::eq(coinbase, block.transactions[0].as_ref()));
 
     block.transactions.push(block.transactions[0].clone());
     assert_eq!(
         check::coinbase_is_first(&block).unwrap_err(),
         BlockError::Transaction(TransactionError::CoinbaseAfterFirst),
-        "finding a transparent spend must not skip later coinbase validation"
     );
 }
 
@@ -636,7 +601,7 @@ fn duplicate_transparent_spends_keep_internal_duplicates_in_transaction_checks()
         unreachable!("the prepared transaction is V5")
     };
     inputs.push(inputs[0].clone());
-    assert!(check::transparent_spends_are_unique(&block).is_ok());
+    assert!(check::transparent_spends_are_unique(&index::BodyIndex::spends(&block)).is_ok());
     let error = tx::check::spend_conflicts(&block.transactions[1]).unwrap_err();
     assert!(matches!(
         error,
@@ -658,7 +623,7 @@ fn duplicate_transparent_spends_distinguish_output_indices() {
     };
     outpoint.index = 1;
     block.transactions.push(Arc::new(second));
-    assert!(check::transparent_spends_are_unique(&block).is_ok());
+    assert!(check::transparent_spends_are_unique(&index::BodyIndex::spends(&block)).is_ok());
 }
 
 /// A future header time is rejected before any transaction is verified. Proposals fail on it at
@@ -1424,6 +1389,115 @@ async fn unchanged_server_template_polls_reuse_the_prepared_candidate() {
     assert_eq!(proposal_calls.load(Ordering::Relaxed), 2);
 }
 
+/// Speculative `ServerTemplate` preparation must preempt immediately when a live
+/// block commit is in flight so it does not compete on the shared Rayon pool,
+/// and the preemption error must not condemn the template.
+#[tokio::test]
+async fn server_template_preparation_preempts_when_commit_is_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let candidate = Arc::new(
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+            .expect("the genesis block deserializes"),
+    );
+    let mut live_block = (*candidate).clone();
+    Arc::make_mut(&mut live_block.header).previous_block_hash = block::Hash([7; 32]);
+    let live_block = Arc::new(live_block);
+    let live_hash = live_block.hash();
+
+    let commit_entered = Arc::new(Notify::new());
+    let release_commit = Arc::new(Notify::new());
+    let transaction_calls = Arc::new(AtomicUsize::new(0));
+    let proposal_calls = Arc::new(AtomicUsize::new(0));
+
+    let transaction = service_fn({
+        let transaction_calls = transaction_calls.clone();
+        move |request| {
+            transaction_calls.fetch_add(1, Ordering::Relaxed);
+            async move { Ok::<_, BoxError>(accept_block_transaction(request)) }
+        }
+    });
+    let state = service_fn({
+        let commit_entered = commit_entered.clone();
+        let release_commit = release_commit.clone();
+        let proposal_calls = proposal_calls.clone();
+        move |request: zs::Request| {
+            let commit_entered = commit_entered.clone();
+            let release_commit = release_commit.clone();
+            let proposal_calls = proposal_calls.clone();
+            async move {
+                match request {
+                    zs::Request::KnownBlock(hash) if hash == live_hash => {
+                        commit_entered.notify_one();
+                        release_commit.notified().await;
+                        Ok::<_, BoxError>(zs::Response::KnownBlock(Some(zs::KnownBlock::BestChain)))
+                    }
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    zs::Request::CheckBlockProposalValidity(_) => {
+                        proposal_calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(zs::Response::ValidBlockProposal)
+                    }
+                    other => panic!("preemption test received unexpected state request: {other:?}"),
+                }
+            }
+        }
+    });
+
+    let mut verifier = SemanticBlockVerifier::new(
+        &network,
+        crate::transaction::boxed_state(state),
+        crate::transaction::boxed_transaction_verifier(transaction),
+    );
+
+    // Start a live `Request::Commit` and pause it inside state lookup.
+    let commit_fut = verifier
+        .ready()
+        .await
+        .expect("the verifier is ready")
+        .call(Request::Commit(live_block.into()));
+    let commit_task = tokio::spawn(commit_fut);
+    commit_entered.notified().await;
+
+    // While that commit is active, a `ServerTemplate` prepare yields before
+    // dispatching any transactions and does not condemn the template.
+    let err = verifier
+        .ready()
+        .await
+        .expect("the verifier is ready")
+        .call(Request::Prepare {
+            block: candidate.clone().into(),
+            source: PreparedCandidateSource::SpeculativeTemplate,
+        })
+        .await
+        .expect_err("server template preparation must yield while a live commit is active");
+    assert!(
+        !err.rejects_template(),
+        "preemption must not reject the mining template: {err:?}"
+    );
+    assert_eq!(
+        transaction_calls.load(Ordering::Relaxed),
+        0,
+        "preempted template must dispatch no transaction checks"
+    );
+    assert_eq!(proposal_calls.load(Ordering::Relaxed), 0);
+
+    // The miner waiting for the same candidate still gets a verdict.
+    prepare_server_candidate(&mut verifier, candidate.clone()).await;
+    assert_eq!(transaction_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(proposal_calls.load(Ordering::Relaxed), 1);
+
+    // The next request reuses the foreground result.
+    release_commit.notify_one();
+    let _ = commit_task.await.expect("commit task finished");
+
+    prepare_server_candidate(&mut verifier, candidate).await;
+    assert_eq!(transaction_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(proposal_calls.load(Ordering::Relaxed), 1);
+}
+
 /// A client proposal's response is a verdict the client acts on, so it is verified even when an
 /// equivalent server candidate is already prepared.
 #[tokio::test]
@@ -1951,7 +2025,7 @@ fn owned_block_view_preserves_consensus_checks_and_charge() -> Result<(), Report
     let pool = DecodedBlockPool::for_pipeline(std::num::NonZeroU64::MAX, bytes);
     let owner = pool.try_admit(block, Admission::WithinLimit).unwrap();
     let view: &BlockRef = &owner;
-    let coinbase = check::coinbase_is_first(&owner)?.coinbase_tx;
+    let coinbase = check::coinbase_is_first(&owner)?;
     let retained = owner.transaction(0).unwrap();
     assert!(std::ptr::eq(coinbase, &*retained));
     assert!(std::ptr::eq(
@@ -1983,16 +2057,8 @@ fn coinbase_is_first_for_historical_blocks() -> Result<(), Report> {
             .zcash_deserialize_into::<Block>()
             .expect("block is structurally valid");
 
-        let summary = check::coinbase_is_first(&block)
+        check::coinbase_is_first(&block)
             .expect("the coinbase in a historical block should be valid");
-        assert_eq!(
-            summary.has_transparent_spends,
-            block
-                .transactions
-                .iter()
-                .any(|tx| tx.spent_outpoints().next().is_some()),
-            "the summary must agree with transparent outpoints across transaction versions"
-        );
     }
 
     Ok(())
@@ -2402,7 +2468,7 @@ fn miner_fees_validation_for_network(network: Network) -> Result<(), Report> {
         let height = Height(height);
         if height > network.slow_start_shift() {
             let block = Block::zcash_deserialize(&block[..]).expect("block should deserialize");
-            let coinbase_tx = check::coinbase_is_first(&block)?.coinbase_tx;
+            let coinbase_tx = check::coinbase_is_first(&block)?;
 
             let expected_block_subsidy = block_subsidy(height, &network, None)?;
             // See [ZIP-1015](https://zips.z.cash/zip-1015).
@@ -2448,7 +2514,7 @@ fn miner_fees_validation_failure() -> Result<(), Report> {
 
     assert_eq!(
         check::miner_fees_are_valid(
-            check::coinbase_is_first(&block)?.coinbase_tx,
+            check::coinbase_is_first(&block)?,
             height,
             // Set the miner fee to an invalid amount.
             Amount::zero(),

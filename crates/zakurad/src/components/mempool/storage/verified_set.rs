@@ -13,11 +13,11 @@ use zakura_chain::{
     transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
-use zakura_node_services::mempool::TransactionDependencies;
+use zakura_node_services::mempool::{EvictionCost, TransactionDependencies};
 
 use crate::components::mempool::pending_outputs::PendingOutputs;
 
-use super::{super::SameEffectsTipRejectionError, eviction_cost::EvictionCost};
+use super::super::SameEffectsTipRejectionError;
 
 /// The most transactions in a connected group of unconfirmed dependencies.
 ///

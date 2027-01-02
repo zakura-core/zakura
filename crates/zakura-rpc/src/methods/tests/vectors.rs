@@ -5147,7 +5147,7 @@ async fn gbt_with(net: Network, addr: ZcashAddress) {
 
     let (get_block_template, ..) = tokio::join!(
         rpc.get_block_template(None),
-        make_mock_mempool_request_handler(vec![verified_unmined_tx], next_fake_tip_hash),
+        make_mock_mempool_request_handler(vec![Arc::new(verified_unmined_tx)], next_fake_tip_hash),
         make_mock_read_state_request_handler(),
     );
 
@@ -6826,15 +6826,15 @@ async fn prepared_server_template_registers_its_rpc_work_id() {
         Err(ResolvePreparedCandidateError::StaleWork)
     );
 
-    let preparation =
-        prepare_one_server_template(&gbt, verifier.clone(), &template, &tip, &Mainnet);
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let preparation = prepare_one_server_template(&gbt, verifier.clone(), &queued, &tip, &Mainnet);
     let respond = async {
         let request = verifier
             .expect_request_that(|request| {
                 matches!(
                     request,
                     zakura_consensus::Request::Prepare {
-                        source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                        source: zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
                         ..
                     }
                 )
@@ -6967,9 +6967,9 @@ async fn a_preparation_deadline_does_not_stop_its_computation() {
     tip_sender.send_best_tip_hash(parent);
     tip_sender.send_best_tip_height(Height(1));
 
-    let computation =
-        start_speculative_preparation(Buffer::new(verifier, 1), &template, tip, &Mainnet)
-            .expect("the template's parent is the chain tip, so verification is dispatched");
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let computation = start_speculative_preparation(Buffer::new(verifier, 1), &queued, tip)
+        .expect("the template's parent is the chain tip, so verification is dispatched");
 
     tokio::time::advance(TEMPLATE_PREPARATION_TIMEOUT + Duration::from_secs(1)).await;
     assert!(
@@ -7341,8 +7341,8 @@ async fn an_already_stale_template_dispatches_no_verification() {
     tip_sender.send_best_tip_height(Height(2));
     tip_sender.send_best_tip_hash(Hash([9; 32]));
 
-    let dispatched =
-        start_speculative_preparation(Buffer::new(verifier, 1), &template, tip, &Mainnet);
+    let queued = QueuedTemplate::new(&template, &Mainnet);
+    let dispatched = start_speculative_preparation(Buffer::new(verifier, 1), &queued, tip);
 
     assert!(
         dispatched.is_none(),
@@ -7489,7 +7489,7 @@ async fn rpc_preciousblock_malformed_hash_is_an_invalid_parameter() {
 }
 
 /// Only a compact solve that keeps its prepared time may publish over BPv1
-/// before state admission, and never on a network that waives proof of work.
+/// before state admission. Ordinary Regtest waits for commit.
 #[test]
 fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
     let regtest = Network::new_regtest(Default::default());
@@ -7516,6 +7516,30 @@ fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
         true,
         &regtest
     ));
+    assert!(!may_publish_bpv1_early(
+        MinedBlockSubmission::CompactHeader,
+        false,
+        &regtest
+    ));
+    assert!(!may_publish_bpv1_early(
+        MinedBlockSubmission::FullBlock,
+        true,
+        &regtest
+    ));
+    let block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("valid block");
+    let mut header = *block.header;
+    header.previous_block_hash = regtest.genesis_hash();
+    let ready = |parent, h: &Header| {
+        extends_best_tip_with_valid_pow(parent, h, &regtest, &Height(1), &h.hash())
+    };
+    let parent = Some(regtest.genesis_hash());
+    assert!(!ready(parent, &header));
+    header.solution = zakura_chain::work::equihash::Solution::for_proposal_for_network(&regtest);
+    assert!(!ready(parent, &header));
+    assert!(!ready(None, &header));
+    assert!(!ready(Some(block.hash()), &header));
 }
 
 /// An early-publish candidate publishes over BPv1 before state admission only

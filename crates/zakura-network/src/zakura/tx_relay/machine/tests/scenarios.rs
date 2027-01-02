@@ -10,7 +10,7 @@ use zakura_node_services::mempool::port::{
 
 use super::{hello, ids, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello,
+    peer::{Hello, Pending},
     reactor::Recorded,
     session::{Timer, Timers},
     CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
@@ -35,10 +35,13 @@ fn advertised(bench: &Bench, id: UnminedTxId) -> Vec<SessionId> {
     sessions
 }
 
-/// Whether `session` holds `id` pending.
+/// Whether `session` holds `id` pending, for the entry the table has now. It
+/// can keep a reference to a decided entry until it reads the ring.
 fn holds(bench: &Bench, session: SessionId, id: UnminedTxId) -> bool {
-    let state = bench.machine.session(session);
-    state.is_some_and(|state| state.pending.contains(id))
+    let held = bench.machine.session(session);
+    let held = held.and_then(|state| state.pending.of(id));
+    let current = |held: Pending| bench.machine.wanted().current(id, held.generation);
+    held.and_then(current).is_some()
 }
 
 /// The deadline of `session`'s request for `id`.
@@ -428,6 +431,20 @@ fn not_found_shrinks_a_grown_window() {
         bench.not_found(session, *id);
     }
     assert_eq!(window(&bench, session), INITIAL_WINDOW, "never below 5");
+}
+
+#[test]
+fn a_local_admission_or_mining_explains_a_timely_not_found() {
+    let mut bench = Bench::new();
+    let session = bench.join(1);
+    let asked = grown_and_asked(&mut bench, session);
+    let (held, mined) = (asked[0].0, asked[1].0);
+    bench.add(&[held, mined]);
+    bench.remove(mined, RemovalReason::Mined);
+    for id in [held, mined] {
+        bench.not_found(session, id);
+        assert_eq!(window(&bench, session), MAX_SERVES);
+    }
 }
 
 /// What a session asks for at once stays within `MAX_OUTSTANDING_BYTES` of
@@ -902,8 +919,8 @@ fn a_not_found_and_a_new_have_end_the_same_in_either_order() {
 
 /// A rejection of a scope the pool caches settles the id for every holder
 /// when the tip is unchanged since the call or the submission, for a
-/// verdict and a reserve answer alike: every pending set drops it at once,
-/// and nobody asks again. An uncached rejection, or one across a tip change,
+/// verdict and a reserve answer alike: no pending set holds it any more, and
+/// nobody asks again. An uncached rejection, or one across a tip change,
 /// has the id asked about again after the retry delay, and after a rejected
 /// body by another announcer.
 #[test]
@@ -966,7 +983,8 @@ fn an_honest_fetch_finishes_after_a_temporary_pool_refusal() {
 
 /// A full pool costs one probe per backoff: after a `NoRoom` nobody claims
 /// until the backoff ends, and then one session probes. A slot given back
-/// is room, and ends the backoff for everyone at once.
+/// is room for one call, which goes at once. The calls after it wait for
+/// their own slots, or for the probe, a first backoff after the last grant.
 #[test]
 fn a_full_pool_costs_one_probe_per_backoff_until_a_slot_comes_back() {
     let mut bench = Bench::new();
@@ -986,16 +1004,26 @@ fn a_full_pool_costs_one_probe_per_backoff_until_a_slot_comes_back() {
     bench.answer(bench.calls()[0].0, Err(Unreserved::NoRoom));
     bench.tick(NO_ROOM_FIRST);
     assert!(bench.calls().is_empty(), "the refusal doubles it");
+    bench.tick(NO_ROOM_FIRST);
+    bench.answer(bench.calls()[0].0, Err(Unreserved::NoRoom));
     // The fetching peer answers: its slot goes back, which is room.
     bench.not_found(fetching, ids[0]);
-    assert_eq!(called(&bench), ids[1..].to_vec(), "room ends the backoff");
+    assert_eq!(called(&bench), ids[1..2].to_vec(), "one slot, one call");
+    bench.grant(bench.call(ids[1]));
+    assert!(bench.calls().is_empty(), "the slot is taken");
+    bench.tick(NO_ROOM_FIRST);
+    assert_eq!(
+        called(&bench),
+        ids[2..].to_vec(),
+        "a grant ends the wait early"
+    );
 }
 
-/// A grant to the probe ends the backoff for every session at once, though
-/// no id changed: a session that waited behind the probe claims as soon as
-/// the probe is granted, not at its next event.
+/// A grant to the probe shows room this node did not know of, though no id
+/// changed: a session that waited behind the probe claims as soon as the
+/// probe is granted, not at its next event.
 #[test]
-fn a_granted_probe_lets_every_session_claim_at_once() {
+fn a_granted_probe_lets_the_next_session_claim_at_once() {
     let mut bench = Bench::new();
     let (probed, waiting) = (bench.id(0), bench.id(1));
     let prober = bench.join(1);
@@ -1008,7 +1036,102 @@ fn a_granted_probe_lets_every_session_claim_at_once() {
     bench.tick(NO_ROOM_FIRST);
     assert_eq!(called(&bench), vec![probed], "one probe when it ends");
     bench.grant(bench.call(probed));
-    assert!(bench.reserved(waiting), "the grant is room for everyone");
+    assert!(bench.reserved(waiting), "the grant passes the probe on");
+}
+
+/// Fills the pool against `sessions`, each of which then waits in line with
+/// one id of its own. Returns the ids, in the order of the sessions, and the
+/// id `fetching` holds a slot for.
+fn line_up(bench: &mut Bench, fetching: SessionId, sessions: &[SessionId]) -> Vec<UnminedTxId> {
+    let held = bench.id(100);
+    bench.have(fetching, &[held]);
+    bench.fetch(fetching, held);
+    let ids: Vec<UnminedTxId> = (0..).map(|n| bench.id(n)).take(sessions.len()).collect();
+    for (session, id) in sessions.iter().zip(&ids) {
+        bench.have(*session, &[*id]);
+    }
+    for (call, _) in bench.calls() {
+        bench.answer(call, Err(Unreserved::NoRoom));
+    }
+    assert!(bench.calls().is_empty(), "the pool is full");
+    ids.into_iter().chain([held]).collect()
+}
+
+/// Each slot this node gives back calls one session, first in line first,
+/// whatever number wait. None waits for the backoff.
+#[test]
+fn a_freed_slot_calls_one_session_in_line_order() {
+    let mut bench = Bench::new();
+    let fetching = bench.join(1);
+    let waiting: Vec<SessionId> = (2..42).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, fetching, &waiting);
+    let (line, mut held) = (&ids[..40], ids[40]);
+    let mut supplier = fetching;
+    for (turn, next) in line.iter().enumerate() {
+        let called_before = bench.machine.called();
+        bench.not_found(supplier, held);
+        assert_eq!(called(&bench), vec![*next], "turn {turn}");
+        assert_eq!(bench.machine.called() - called_before, 1, "one wake");
+        bench.grant(bench.call(*next));
+        assert!(bench.calls().is_empty(), "the slot is taken");
+        (supplier, held) = (waiting[turn], *next);
+    }
+}
+
+/// A turn is never lost. A session passes it on at once if its call ends
+/// without an answer about room, or if it ends with its call out.
+#[test]
+fn a_turn_whose_call_took_no_slot_goes_to_the_next_in_line() {
+    let mut bench = Bench::new();
+    let sessions: Vec<SessionId> = (1..5).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, sessions[0], &sessions[1..]);
+    bench.not_found(sessions[0], ids[3]);
+    assert_eq!(called(&bench), vec![ids[0]]);
+    bench.answer(bench.call(ids[0]), Err(Unreserved::Pending));
+    assert_eq!(called(&bench), vec![ids[1]], "another caller fetches it");
+    bench.end(sessions[2]);
+    assert!(
+        bench.reserved(ids[2]),
+        "the session ended with its call out"
+    );
+}
+
+/// Two sessions wait with the same id, and one with another. Two slots come
+/// back in one step and call the first two. Only one of them can claim their
+/// id, so the other passes its turn to the third.
+#[test]
+fn a_turn_with_nothing_left_to_claim_goes_to_the_next_in_line() {
+    let mut bench = Bench::new();
+    let fetching = bench.join(1);
+    let held = [bench.id(10), bench.id(11)];
+    bench.have(fetching, &held);
+    for id in held {
+        bench.fetch(fetching, id);
+    }
+    let (same, other) = (bench.id(0), bench.id(1));
+    for (peer, id) in [(2, same), (3, same), (4, other)] {
+        let session = bench.join(peer);
+        bench.have(session, &[id]);
+        if let Some((call, _)) = bench.calls().first() {
+            bench.answer(*call, Err(Unreserved::NoRoom));
+        }
+    }
+    assert!(bench.calls().is_empty(), "the pool is full");
+    bench.end(fetching);
+    assert!(bench.reserved(same) && bench.reserved(other));
+}
+
+/// A turn that comes and a session that ends in the same step leave the
+/// turn to the next in line.
+#[test]
+fn the_end_of_the_session_first_in_line_keeps_the_turn() {
+    let mut bench = Bench::new();
+    let sessions: Vec<SessionId> = (1..4).map(|peer| bench.join(peer)).collect();
+    let ids = line_up(&mut bench, sessions[0], &sessions[1..]);
+    bench.end(sessions[1]);
+    // The session with the slot ends, which gives the slot back.
+    bench.end(sessions[0]);
+    assert!(bench.reserved(ids[1]));
 }
 
 /// A stopped core ends claiming for good, whichever `Stopped` answer tells
@@ -1064,27 +1187,30 @@ fn a_stopped_core_ends_claiming_and_an_inactive_one_waits_a_retry_delay() {
 /// The pool says another caller, such as the legacy adapter, is fetching X,
 /// so the claim waits out a retry delay. When that caller's attempt ends,
 /// the pool logs X as refused, and X is claimed again at once rather than
-/// at the end of the delay.
+/// at the end of the delay. A session outside the window, which reads the log
+/// later, claims it at once too.
 #[test]
 fn a_refusal_ends_a_retry_that_waited_for_another_caller() {
-    let mut bench = Bench::new();
-    let id = bench.id(0);
-    let session = bench.join(1);
-    bench.have(session, &[id]);
-    bench.answer(bench.call(id), Err(Unreserved::Pending));
-    assert!(bench.effects.is_empty(), "the retry waits");
-    let retry_at = bench
-        .machine
-        .wanted()
-        .entry(id)
-        .expect("still wanted")
-        .retry_at;
-    assert!(retry_at > bench.now);
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let sessions = [bench.join(1), bench.join(2)];
+    for (n, session) in (0..).zip(sessions) {
+        let id = bench.id(n);
+        bench.have(session, &[id]);
+        bench.answer(bench.call(id), Err(Unreserved::Pending));
+        assert!(bench.effects.is_empty(), "the retry waits");
+        let retry_at = bench
+            .machine
+            .wanted()
+            .entry(id)
+            .expect("still wanted")
+            .retry_at;
+        assert!(retry_at > bench.now);
 
-    // The other caller's fetch fails a tenth of a second later.
-    bench.now += Duration::from_millis(100);
-    bench.publish(vec![Change::Refused(id)]);
-    assert!(bench.reserved(id), "the id is claimed again at once");
+        // The other caller's fetch fails a tenth of a second later.
+        bench.now += Duration::from_millis(100);
+        bench.publish(vec![Change::Refused(id)]);
+        assert!(bench.reserved(id), "{session:?} claims it again at once");
+    }
 }
 
 /// A refusal ends only a retry that waited for another caller. A retry for
@@ -1390,6 +1516,14 @@ fn a_full_cooldown_table_closes_a_fresh_offender_and_keeps_every_cooldown() {
 
 // Announcing and serving.
 
+/// Pick distinct transactions that start the rotating window at this rank.
+fn for_rank(bench: &Bench, peers: u64, rank: u64, index: usize) -> u32 {
+    (0..1000)
+        .filter(|&n| bench.machine.shared.short_ids.of(&bench.id(n)) % peers == rank)
+        .nth(index)
+        .expect("a transaction for this rank")
+}
+
 /// Announce what the pool admits, once, and never back to its source:
 /// sessions inside the id's window announce at once, the rest after the
 /// advert delay, and the session whose peer supplied the body not at all.
@@ -1397,8 +1531,9 @@ fn a_full_cooldown_table_closes_a_fresh_offender_and_keeps_every_cooldown() {
 fn an_admission_is_announced_once_inside_the_window_at_once_and_the_rest_later() {
     let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
     let (first, supplier, last) = (bench.join(1), bench.join(2), bench.join(3));
-    let waiter = bench.supply(supplier, 0);
-    let id = bench.id(0);
+    let n = for_rank(&bench, 3, 0, 0);
+    let waiter = bench.supply(supplier, n);
+    let id = bench.id(n);
     bench.add(&[id]);
     assert_eq!(bench.adverts(), vec![(first, id)], "inside the window");
     bench.verdict(waiter, Verdict::Admitted);
@@ -1409,6 +1544,100 @@ fn an_admission_is_announced_once_inside_the_window_at_once_and_the_rest_later()
     bench.tick(ADVERT_DELAY);
     bench.resync();
     assert!(bench.adverts().is_empty(), "each session hears once");
+}
+
+/// A session outside the window reads the pool a few times in one advert
+/// delay. What one read finds is announced together, once the oldest waited
+/// the delay, so no advert waits longer.
+#[test]
+fn a_session_outside_the_window_announces_what_one_read_found_together() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (first, last) = (bench.join(1), bench.join(2));
+    let ids: Vec<UnminedTxId> = (0..3)
+        .map(|n| bench.id(for_rank(&bench, 2, 0, n)))
+        .collect();
+    let start = Duration::from_secs(1);
+    let step = MS * 6;
+    for (n, id) in (0..).zip(&ids) {
+        bench.now = start + step * n;
+        bench.add(&[*id]);
+        assert_eq!(bench.adverts(), vec![(first, *id)], "inside the window");
+    }
+    let mut late = Vec::new();
+    while bench.now < start + ADVERT_DELAY * 2 && bench.next() {
+        late.extend(
+            bench
+                .adverts()
+                .into_iter()
+                .map(|advert| (bench.now, advert)),
+        );
+    }
+    let due = |n| start + step * n + ADVERT_DELAY;
+    assert_eq!(
+        late,
+        vec![
+            (due(0), (last, ids[0])),
+            (due(1), (last, ids[1])),
+            (due(1), (last, ids[2])),
+        ],
+        "the last two came in one read"
+    );
+}
+
+#[test]
+fn a_rotating_session_batches_admissions_for_at_most_25_ms() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (_first, last) = (bench.join(1), bench.join(2));
+    let ids = [0, 1, 2].map(|i| bench.id(for_rank(&bench, 2, 1, i)));
+    bench.now = Duration::from_secs(1);
+    bench.add(&ids[..1]);
+    assert_eq!(bench.adverts(), vec![(last, ids[0])]);
+    for id in &ids[1..] {
+        bench.now += MS;
+        bench.add(&[*id]);
+        assert!(bench.adverts().is_empty());
+    }
+    bench.tick(MS * 22);
+    assert!(bench.adverts().is_empty());
+    bench.tick(MS);
+    assert_eq!(bench.adverts(), vec![(last, ids[1]), (last, ids[2])]);
+}
+
+/// A session that enters the window reads what it left unread at once, and
+/// announces it at once.
+#[test]
+fn a_session_that_enters_the_window_reads_the_pool_at_once() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (first, last) = (bench.join(1), bench.join(2));
+    let id = bench.id(for_rank(&bench, 2, 0, 0));
+    bench.now = MS;
+    bench.add(&[id]);
+    assert_eq!(
+        bench.adverts(),
+        vec![(first, id)],
+        "the other reads it later"
+    );
+    bench.end(first);
+    assert_eq!(bench.adverts(), vec![(last, id)]);
+}
+
+/// A `NotFound` for an id the pool admitted since the session last read it
+/// lets the advert go once the delay from the admission passed.
+#[test]
+fn a_not_found_counts_the_delay_from_an_admission_not_read_yet() {
+    let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
+    let (_, last) = (bench.join(1), bench.join(2));
+    let id = bench.id(for_rank(&bench, 2, 0, 0));
+    bench.have(last, &[id]);
+    bench.fetch(last, id);
+    bench.now = MS;
+    bench.add(&[id]);
+    bench.now = MS * 2;
+    bench.not_found(last, id);
+    bench.tick(ADVERT_DELAY - MS * 2);
+    assert!(advertised(&bench, id).is_empty());
+    bench.tick(MS);
+    assert_eq!(advertised(&bench, id), vec![last]);
 }
 
 /// A `Have` goes only while the data writer keeps room for every body the
@@ -1519,9 +1748,7 @@ fn a_zero_advert_delay_announces_to_everyone_at_once() {
     assert_eq!(advertised(&bench, resynced), sessions);
 }
 
-/// The fan-out ranks sessions by the round-trip times their routines
-/// report, lowest first, from the next ranking on: with a window of one, an
-/// admission goes at once only to the session placed first.
+/// Both transactions select rank zero. The ranking changes only on refresh.
 #[test]
 fn the_lowest_round_trip_time_hears_first_once_the_ranking_refreshes() {
     let mut bench = Bench::with(one_at_once(ADVERT_DELAY), true, &[]);
@@ -1529,7 +1756,7 @@ fn the_lowest_round_trip_time_hears_first_once_the_ranking_refreshes() {
     for (session, ms) in sessions.iter().zip([90, 60, 30]) {
         bench.rtt(*session, Duration::from_millis(ms));
     }
-    let before = bench.id(0);
+    let before = bench.id(for_rank(&bench, 3, 0, 0));
     bench.add(&[before]);
     assert_eq!(
         advertised(&bench, before),
@@ -1538,7 +1765,7 @@ fn the_lowest_round_trip_time_hears_first_once_the_ranking_refreshes() {
     );
 
     bench.tick(RANK_INTERVAL);
-    let after = bench.id(1);
+    let after = bench.id(for_rank(&bench, 3, 0, 1));
     bench.add(&[after]);
     assert_eq!(
         advertised(&bench, after),
@@ -1990,4 +2217,73 @@ fn a_moved_timer_replaces_its_older_entry() {
         timers.pop_first();
     }
     assert!(timers.latest.is_empty());
+}
+
+#[cfg(not(zakura_sim))]
+#[tokio::test(start_paused = true)]
+async fn parity_pause_defers_adverts_and_crossed_pool_grants() {
+    use crate::zakura::tx_relay::pause::Pause;
+    use zakura_chain::block::Hash;
+
+    let mut bench = Bench::new();
+    let (outbound, incoming, later) = (bench.id(1), bench.id(2), bench.id(3));
+    bench.add(&[outbound]);
+    let session = bench.join(1);
+    let pause = Pause::enabled();
+    bench.machine.machines.get_mut(&session).unwrap().pause = pause.clone();
+    bench.have(session, &[incoming]);
+    let call = bench.call(incoming);
+    let guard = pause.begin(Hash([1; 32]), Hash([2; 32])).unwrap();
+    let grant = bench.granted(false);
+    bench.answer(call, grant);
+    assert!(bench.asked().is_empty());
+    bench.have(session, &[later]);
+    bench.tick(HAVE_RETRY);
+    assert!(called(&bench).is_empty());
+    assert!(bench
+        .send_have(session, MAX_SERVES + 1, Paid::Now)
+        .is_empty());
+    drop(guard);
+    // A resume notification makes the routine step even without a timer.
+    bench.rtt(session, MS);
+    assert_eq!(
+        bench.send_have(session, MAX_SERVES + 1, Paid::Now),
+        vec![outbound]
+    );
+    assert!(called(&bench).contains(&incoming));
+    assert!(called(&bench).contains(&later));
+    bench.fetch(session, incoming);
+}
+
+#[cfg(not(zakura_sim))]
+#[tokio::test(start_paused = true)]
+async fn parity_pause_preserves_a_previous_advert_and_request() {
+    use crate::zakura::tx_relay::pause::Pause;
+    use zakura_chain::block::Hash;
+
+    let mut bench = Bench::new();
+    let (sent, requested) = (bench.id(1), bench.id(2));
+    bench.add(&[sent]);
+    let session = bench.join(1);
+    let pause = Pause::enabled();
+    bench.machine.machines.get_mut(&session).unwrap().pause = pause.clone();
+    assert_eq!(
+        bench.send_have(session, MAX_SERVES + 1, Paid::Now),
+        vec![sent]
+    );
+    bench.have(session, &[requested]);
+    bench.fetch(session, requested);
+    let _guard = pause.begin(Hash([3; 32]), Hash([4; 32])).unwrap();
+    bench.get_txs(session, sent);
+    assert_eq!(
+        bench.effects,
+        vec![RelayEffect::Serve { session, id: sent }]
+    );
+    bench.not_found(session, requested);
+    assert!(!bench
+        .machine
+        .session(session)
+        .unwrap()
+        .requests
+        .contains_key(&requested));
 }

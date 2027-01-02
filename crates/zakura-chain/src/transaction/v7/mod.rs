@@ -120,6 +120,18 @@ impl<'a> V7Ref<'a> {
         }
     }
 
+    /// Returns the exact serialized byte length of this v7 transaction,
+    /// including its 4-byte `header` field.
+    pub(crate) fn serialized_size(&self) -> std::io::Result<usize> {
+        match self
+            .checked_pq_shielded()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        {
+            Some(payment) => Ok(payment.signed().bytes().len()),
+            None => codec::serialized_size_after_header(self).map(|after| 4 + after),
+        }
+    }
+
     /// Returns the transaction identifier.
     pub(crate) fn txid(&self) -> Option<Hash> {
         Some(match self.checked_pq_shielded().ok()? {

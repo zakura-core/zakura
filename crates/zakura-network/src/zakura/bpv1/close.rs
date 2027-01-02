@@ -20,7 +20,7 @@
 //! - **Neutral closes stay neutral**: a repeat liveness stall or a stalled
 //!   control write closes without a row and records no fault.
 
-use super::wire::BPV1_STREAM_VERSION;
+use super::wire::W2_STREAM_VERSION;
 
 /// Active BPv1 protocol-violation close rows.
 ///
@@ -117,12 +117,12 @@ impl Bpv1CloseRow {
     }
 
     /// Builds the [`Bpv1CloseCause`] for this row on `stream_kind` at
-    /// [`BPV1_STREAM_VERSION`]. Rows 1 and 2 fire on either stream, so the
+    /// [`W2_STREAM_VERSION`]. Rows 1 and 2 fire on either stream, so the
     /// caller names the stream it read.
     pub const fn cause(self, stream_kind: u16) -> Bpv1CloseCause {
         Bpv1CloseCause {
             stream_kind,
-            stream_version: BPV1_STREAM_VERSION,
+            stream_version: W2_STREAM_VERSION,
             row: self,
         }
     }

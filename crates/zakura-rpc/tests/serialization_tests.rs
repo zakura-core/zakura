@@ -1369,6 +1369,8 @@ fn test_get_block_template_response() -> Result<(), Box<dyn std::error::Error>> 
         final_sapling_root_hash.into(),
         default_roots,
         transactions,
+        template.work_tx_count(),
+        template.work_tx_bytes(),
         coinbase_txn,
         long_poll_id,
         ExpandedDifficulty::from_bytes_in_display_order(&target),

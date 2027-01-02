@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use zakura_chain::block;
+use zakura_rt::sync::{downgrade, Mutex, PoisonError, Weak};
 
 use super::wire::{Message, Range, RangeEnding};
 use crate::zakura::{
@@ -146,6 +147,49 @@ impl<S: Source + ?Sized> Produce for Server<S> {
     }
 }
 
+type FrameCache = Mutex<Option<(u16, Weak<Vec<u8>>)>>;
+static CACHE: FrameCache = Mutex::new(None);
+
+// Compare the full payload so equal-height forks never share the wrong frame.
+fn shared_block(
+    cache: &FrameCache,
+    bytes: Vec<u8>,
+) -> Result<crate::zakura::transport::PreEncodedFrame, ServeEnd> {
+    use crate::zakura::{transport::PreEncodedFrame, wire_codec::encode_frame, FRAME_HEADER_BYTES};
+    // Bytes owns the vector for exactly as long as a response uses it.
+    // Comparing and encoding a large block must never hold the cache lock.
+    struct Shared(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Shared {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let cached = cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let (message_type, wire) = if let Some((kind, wire)) = cached
+        .and_then(|(kind, weak)| Some((kind, weak.upgrade()?)))
+        .filter(|(_, wire)| wire.get(FRAME_HEADER_BYTES + 1..) == Some(bytes.as_slice()))
+    {
+        metrics::counter!("sync.block.body.shared").increment(1);
+        (kind, wire)
+    } else {
+        let frame = encode_frame(&Message::Block(bytes))
+            .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
+        let wire = Arc::new(
+            frame
+                .encode(u32::MAX)
+                .map_err(|error| ServeEnd::LocalFault(error.to_string()))?,
+        );
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((frame.message_type, downgrade(&wire)));
+        (frame.message_type, wire)
+    };
+    Ok(PreEncodedFrame {
+        message_type,
+        payload_len: wire.len() - FRAME_HEADER_BYTES,
+        bytes: bytes::Bytes::from_owner(Shared(wire)),
+    })
+}
+
 /// Send the source's serialized blocks unchanged as a contiguous prefix of
 /// `requested`, within `max_blocks` and `max_body_bytes`, then end the response.
 #[cfg_attr(any(test, zakura_sim), allow(unreachable_code))]
@@ -178,8 +222,12 @@ fn encode_response(
         if len > u64::from(max_body_bytes).saturating_sub(body_bytes) {
             break;
         }
-        sink.send(&Message::Block(bytes))
-            .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
+        if len >= 1024 * 1024 {
+            sink.send_shared(shared_block(&CACHE, bytes)?)
+        } else {
+            sink.send(&Message::Block(bytes))
+        }
+        .map_err(|error| ServeEnd::LocalFault(error.to_string()))?;
         #[cfg(any(test, zakura_sim))]
         if let Some(observed) = &lease.observed {
             observed.frame(
@@ -234,4 +282,17 @@ fn ending(range: Range, returned: u32) -> Message {
     } else {
         RangeEnding::done(range.start(), returned)
     })
+}
+
+#[test]
+fn shared_body_distinguishes_forks_and_retains_old_readers() {
+    use crate::zakura::FRAME_HEADER_BYTES;
+    let cache = FrameCache::default();
+    let a = shared_block(&cache, vec![17; 4096]).unwrap();
+    let b = shared_block(&cache, vec![17; 4096]).unwrap();
+    assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
+    let other = shared_block(&cache, vec![18; 4096]).unwrap();
+    assert_ne!(a.bytes.as_ptr(), other.bytes.as_ptr());
+    assert_eq!(&a.bytes[FRAME_HEADER_BYTES + 1..], &[17; 4096]);
+    assert_eq!(&other.bytes[FRAME_HEADER_BYTES + 1..], &[18; 4096]);
 }

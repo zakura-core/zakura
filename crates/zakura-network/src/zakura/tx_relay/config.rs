@@ -21,26 +21,28 @@ pub struct ZakuraTxRelayConfig {
     /// of memory.
     pub enabled: bool,
 
-    /// How long a session outside a transaction's fan-out window waits before
-    /// it announces the transaction, unless its peer announced it first. Zero
-    /// announces to every session at once. Defaults to 2 seconds.
+    /// How long a session outside the fan-out window waits to announce a
+    /// transaction. Defaults to 2 seconds. Zero announces to all sessions
+    /// immediately. With a positive delay and more ranked sessions than
+    /// `advert_window_small_tx`, each transaction selects a rotating window.
+    /// Sessions outside the window wait for the delay.
     ///
     /// Experimental.
     #[serde(with = "zakura_chain::serialization::serde_adapters::duration")]
     pub advert_delay: Duration,
 
-    /// How many of the best-ranked sessions announce a transaction of the
+    /// How many sessions announce a transaction of the
     /// largest size, 2,000,000 bytes, or of unknown size, at once. The
     /// window grows in a straight line to `advert_window_small_tx` as the
     /// size falls to 10,000 bytes. At least 1, and at most
-    /// `advert_window_small_tx`. Defaults to 4.
+    /// `advert_window_small_tx`. Defaults to 8.
     ///
     /// Experimental.
     pub advert_window_full_tx: usize,
 
-    /// How many of the best-ranked sessions announce a transaction of
+    /// How many sessions announce a transaction of
     /// 10,000 bytes or less at once. At least `advert_window_full_tx`.
-    /// Defaults to 16.
+    /// Defaults to 10.
     ///
     /// Experimental.
     pub advert_window_small_tx: usize,

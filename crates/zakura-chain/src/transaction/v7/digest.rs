@@ -14,11 +14,11 @@ use blake2b_simd::State;
 use crate::{
     orchard,
     serialization::ZcashSerialize,
-    transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
         ZCASH_AUTH_PERSONALIZATION_PREFIX, ZCASH_TX_PERSONALIZATION_PREFIX,
     },
+    transaction::{serialize::header_field, AuthDigest, Transaction, UnminedTx},
 };
 
 use super::{
@@ -166,6 +166,10 @@ impl V7Ref<'_> {
 
     /// The `bundle_auth_digest` of each bundle in `mAuthBundles`, in encoding order.
     pub(super) fn auth_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
+        self.auth_digests_with(|| self.pq_auth_digest())
+    }
+
+    fn auth_digests_with(&self, pq_auth: impl FnOnce() -> [u8; 32]) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
         if self.has_transparent_auth() {
             // A.1.0 hashes each legacy input's sighashInfo and scriptSig, as they are
@@ -175,7 +179,7 @@ impl V7Ref<'_> {
                 BundleKind::Transparent,
                 hash_encoding(TRANSPARENT_AUTH_PERSONALIZATION, |w| {
                     self.write_transparent_auth(w)?;
-                    w.write_all(&self.pq_auth_digest())
+                    w.write_all(&pq_auth())
                 }),
             ));
         }
@@ -206,6 +210,59 @@ impl V7Ref<'_> {
         hash_encoding(PQ_AUTH_PERSONALIZATION, |w| self.write_pq_auth(w))
     }
 
+    /// Hash independent PQ records in parallel. Keep the serializer, bundle
+    /// order and root calculation shared with the single-transaction path.
+    pub(crate) fn batch_auth(group: &[(Transaction, usize)]) -> Option<Vec<AuthDigest>> {
+        use blake2b_simd::{
+            many::{hash_many, HashManyJob},
+            Params,
+        };
+
+        // Four records fill one AVX2 group. Limit scratch to eight 64 KiB
+        // transactions per worker, including records with long scripts.
+        if !(4..=UnminedTx::AUTH_BATCH_SIZE).contains(&group.len()) {
+            return None;
+        }
+        let views = group
+            .iter()
+            .map(|(tx, len)| {
+                if *len > 65_536 || tx.pq_inputs().len() != 1 || tx.contains_pq_shielded_bundles() {
+                    return None;
+                }
+                V7Ref::of(tx)
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        // The wire lengths bound the record bytes. A short buffer forces
+        // the caller to use the canonical single-transaction path.
+        let capacity = group.iter().map(|(_, len)| len).sum();
+        let mut bytes = vec![0; capacity];
+        let mut writer = bytes.as_mut_slice();
+        let mut ranges = Vec::with_capacity(group.len());
+        for view in &views {
+            let start = capacity - writer.len();
+            view.write_pq_auth(&mut writer).ok()?;
+            ranges.push(start..capacity - writer.len());
+        }
+
+        let mut params = Params::new();
+        params.hash_length(32).personal(PQ_AUTH_PERSONALIZATION);
+        let mut jobs: Vec<_> = ranges
+            .into_iter()
+            .map(|range| HashManyJob::new(&params, &bytes[range]))
+            .collect();
+        hash_many(&mut jobs);
+        views
+            .iter()
+            .zip(jobs)
+            .map(|(view, job)| {
+                let digest = job.to_hash().as_bytes().try_into().ok()?;
+                let bundles = view.auth_digests_with(|| digest);
+                Some(AuthDigest(view.auth_root(bundles)))
+            })
+            .collect()
+    }
+
     /// `txid_digest`: the transaction identifier.
     pub(super) fn txid_digest(&self) -> [u8; 32] {
         let mut effects = hasher(EFFECTS_BUNDLES_PERSONALIZATION);
@@ -226,8 +283,12 @@ impl V7Ref<'_> {
 
     /// `auth_digest`: the authorizing data commitment.
     pub(super) fn auth_digest(&self) -> [u8; 32] {
+        self.auth_root(self.auth_digests())
+    }
+
+    fn auth_root(&self, bundles: Vec<(BundleKind, [u8; 32])>) -> [u8; 32] {
         let mut auths = hasher(AUTH_BUNDLES_PERSONALIZATION);
-        for (bundle, digest) in self.auth_digests() {
+        for (bundle, digest) in bundles {
             write_bundle_id(&mut auths, bundle);
             auths.update(&digest);
         }

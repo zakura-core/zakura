@@ -1,7 +1,6 @@
 //! Tests for trusted preallocation during deserialization.
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     primitives::{redjubjub, Groth16Proof},
     sapling::{
         output::{Output, OutputPrefixInTransactionV5, OUTPUT_PREFIX_SIZE, OUTPUT_SIZE},
@@ -14,6 +13,7 @@ use crate::{
     serialization::{
         arbitrary::serialized_sizes_at_allocation_limit, TrustedPreallocate, ZcashSerialize,
     },
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 use proptest::prelude::*;
@@ -55,12 +55,12 @@ proptest! {
             serialized_sizes_at_allocation_limit(spend);
 
         // Check that our smallest_disallowed_vec is too big to send as a protocol message
-        // Note that a serialized block always includes at least one byte for the number of transactions,
-        // so any serialized Vec<Spend> at least MAX_BLOCK_BYTES long is too large to fit in a block.
-        prop_assert!((smallest_disallowed_serialized_len as u64) >= MAX_BLOCK_BYTES);
+        // Note that a transaction has its own header,
+        // so any serialized Vec<Spend> at least MAX_TRANSACTION_BYTES long is too large to fit in a transaction.
+        prop_assert!((smallest_disallowed_serialized_len as u64) >= MAX_TRANSACTION_BYTES);
 
         // Check that our largest_allowed_vec is small enough to send as a protocol message
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
     }
 
     /// Verify trusted preallocation for `Spend<SharedAnchor>` and its split fields
@@ -71,11 +71,11 @@ proptest! {
             serialized_sizes_at_allocation_limit(prefix);
 
         // Calculate the actual size of all required Spend fields
-        prop_assert!((smallest_disallowed_serialized_len as u64)/SHARED_ANCHOR_SPEND_PREFIX_SIZE*SHARED_ANCHOR_SPEND_SIZE >= MAX_BLOCK_BYTES);
-        prop_assert!((largest_allowed_serialized_len as u64)/SHARED_ANCHOR_SPEND_PREFIX_SIZE*SHARED_ANCHOR_SPEND_SIZE <= MAX_BLOCK_BYTES);
+        prop_assert!((smallest_disallowed_serialized_len as u64)/SHARED_ANCHOR_SPEND_PREFIX_SIZE*SHARED_ANCHOR_SPEND_SIZE >= MAX_TRANSACTION_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64)/SHARED_ANCHOR_SPEND_PREFIX_SIZE*SHARED_ANCHOR_SPEND_SIZE <= MAX_TRANSACTION_BYTES);
 
         // Now check the serialization limits
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         // And check the other fields
         let (_, largest_allowed_serialized_len) =
@@ -83,7 +83,7 @@ proptest! {
 
         // Proofs are special-cased, because a proof array is deserialized as
         // part of both spends and outputs.
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         // Regardless of where they are deserialized, proofs must not exceed the
         // greatest upper bound across spends and outputs.
@@ -96,7 +96,7 @@ proptest! {
             redjubjub::Signature::<redjubjub::SpendAuth>::max_allocation(),
             SpendPrefixInTransactionV5::max_allocation(),
         );
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
     }
 }
 
@@ -133,23 +133,23 @@ proptest! {
             serialized_sizes_at_allocation_limit(output.clone().into_v4());
 
         // Check that our smallest_disallowed_vec is too big to send as a protocol message
-        // Note that a serialized block always includes at least one byte for the number of transactions,
-        // so any serialized Vec<Spend> at least MAX_BLOCK_BYTES long is too large to fit in a block.
-        prop_assert!((smallest_disallowed_serialized_len as u64) >= MAX_BLOCK_BYTES);
+        // Note that a transaction has its own header,
+        // so any serialized Vec<Spend> at least MAX_TRANSACTION_BYTES long is too large to fit in a transaction.
+        prop_assert!((smallest_disallowed_serialized_len as u64) >= MAX_TRANSACTION_BYTES);
 
         // Check that our largest_allowed_vec is small enough to send as a protocol message
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         let (prefix, zkproof) = output.into_v5_parts();
         let (smallest_disallowed_serialized_len, largest_allowed_serialized_len) =
             serialized_sizes_at_allocation_limit(prefix);
 
         // Calculate the actual size of all required Output fields
-        prop_assert!((smallest_disallowed_serialized_len as u64)/OUTPUT_PREFIX_SIZE*OUTPUT_SIZE >= MAX_BLOCK_BYTES);
-        prop_assert!((largest_allowed_serialized_len as u64)/OUTPUT_PREFIX_SIZE*OUTPUT_SIZE <= MAX_BLOCK_BYTES);
+        prop_assert!((smallest_disallowed_serialized_len as u64)/OUTPUT_PREFIX_SIZE*OUTPUT_SIZE >= MAX_TRANSACTION_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64)/OUTPUT_PREFIX_SIZE*OUTPUT_SIZE <= MAX_TRANSACTION_BYTES);
 
         // Now check the serialization limits
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         // And check the other fields
         let (_, largest_allowed_serialized_len) =
@@ -157,7 +157,7 @@ proptest! {
 
         // Proofs are special-cased, because a proof array is deserialized as
         // part of both spends and outputs.
-        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_BLOCK_BYTES);
+        prop_assert!((largest_allowed_serialized_len as u64) <= MAX_TRANSACTION_BYTES);
 
         // Regardless of where they are deserialized, proofs must not exceed the
         // greatest upper bound across spends and outputs.

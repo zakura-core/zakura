@@ -113,6 +113,10 @@ pub(super) fn restore_backup(
                     "failed to commit non-finalized block from backup directory"
                 );
             }
+
+            // Otherwise the first reader or commit would index every restored block. Index each
+            // block here, because later blocks move its body to disk.
+            non_finalized_state.build_deferred_indexes();
         }
     }
 
@@ -198,12 +202,11 @@ pub(super) async fn run_backup_task(
 ) {
     let err = loop {
         let rate_limit = tokio::time::sleep(MIN_DURATION_BETWEEN_BACKUP_UPDATES);
-        let backup_blocks: HashMap<block::Hash, PathBuf> = {
+        let backup_blocks = {
             let backup_dir_path = backup_dir_path.clone();
             tokio::task::spawn_blocking(move || list_backup_dir_entries(&backup_dir_path))
                 .await
                 .expect("failed to join blocking task when reading in backup task")
-                .collect()
         };
 
         if let (Err(err), _) = tokio::join!(non_finalized_state_receiver.changed(), rate_limit) {
@@ -239,7 +242,7 @@ struct NonFinalizedBlockBackup {
 impl From<&ContextuallyVerifiedBlock> for NonFinalizedBlockBackup {
     fn from(cv_block: &ContextuallyVerifiedBlock) -> Self {
         Self {
-            block: cv_block.block.clone(),
+            block: cv_block.load_block(),
             deferred_pool_balance_change: DeferredPoolBalanceChange::new(
                 cv_block.chain_value_pool_change.deferred_amount(),
             )
@@ -254,23 +257,14 @@ impl NonFinalizedBlockBackup {
     ///
     /// The FDLDF change goes last so files written before it existed still decode.
     fn as_bytes(&self) -> Vec<u8> {
-        let block_bytes = self
-            .block
-            .zcash_serialize_to_vec()
+        let mut bytes =
+            Vec::with_capacity(2 * size_of::<Amount>() + self.block.zcash_serialized_size());
+        bytes.extend_from_slice(&self.deferred_pool_balance_change.value().as_bytes());
+        self.block
+            .zcash_serialize(&mut bytes)
             .expect("verified block header version should be valid");
-
-        [
-            self.deferred_pool_balance_change
-                .value()
-                .as_bytes()
-                .to_vec(),
-            block_bytes,
-            self.deferred_pool_balance_change
-                .fdldf_value()
-                .as_bytes()
-                .to_vec(),
-        ]
-        .concat()
+        bytes.extend_from_slice(&self.deferred_pool_balance_change.fdldf_value().as_bytes());
+        bytes
     }
 
     /// Constructs a new [`NonFinalizedBlockBackup`] from a vector of bytes.
@@ -323,10 +317,25 @@ fn write_backup_block(backup_dir_path: &Path, block: &ContextuallyVerifiedBlock)
     let backup_block_file_path = backup_dir_path.join(backup_block_file_name);
     let non_finalized_block_backup: NonFinalizedBlockBackup = block.into();
 
-    if let Err(err) = std::fs::write(
-        backup_block_file_path,
-        non_finalized_block_backup.as_bytes(),
-    ) {
+    let write = || -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(backup_block_file_path)?;
+        file.write_all(&non_finalized_block_backup.as_bytes())?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            file.sync_data()?;
+            // The worker owns this descriptor. Evict only clean backup pages.
+            #[allow(unsafe_code)]
+            let status =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            if status != 0 {
+                metrics::counter!("state.backup.advice_failed").increment(1);
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = write() {
         tracing::warn!(?err, "failed to write non-finalized state backup block");
     }
 }
@@ -364,6 +373,7 @@ fn read_non_finalized_blocks_from_backup<'a>(
     finalized_state: &'a ZakuraDb,
 ) -> impl Iterator<Item = SemanticallyVerifiedBlock> + 'a {
     list_backup_dir_entries(backup_dir_path)
+        .into_iter()
         // It's okay to leave the file here, the backup task will delete it as long as
         // the block is not added to the non-finalized state.
         .filter(|&(block_hash, _)| finalized_state.height(block_hash).is_none())
@@ -412,14 +422,18 @@ fn read_non_finalized_blocks_from_backup<'a>(
 /// Accepts a backup directory path, opens the directory, converts its entries
 /// filenames to block hashes, and deletes any entries with invalid file names.
 ///
+/// Reads the whole directory before it returns, so the caller's thread does all
+/// the blocking I/O. A lazy iterator returned from [`tokio::task::spawn_blocking`]
+/// would read the directory on the async worker that consumes it.
+///
 /// # Panics
 ///
 /// If the provided path cannot be opened as a directory.
 /// See [`read_backup_dir`] for more details.
-pub(super) fn list_backup_dir_entries(
-    backup_dir_path: &Path,
-) -> impl Iterator<Item = (block::Hash, PathBuf)> {
-    read_backup_dir(backup_dir_path).filter_map(process_backup_dir_entry)
+pub(super) fn list_backup_dir_entries(backup_dir_path: &Path) -> HashMap<block::Hash, PathBuf> {
+    read_backup_dir(backup_dir_path)
+        .filter_map(process_backup_dir_entry)
+        .collect()
 }
 
 /// Accepts a backup directory path and opens the directory.

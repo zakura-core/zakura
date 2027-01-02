@@ -164,7 +164,7 @@ mod tests {
             config
                 .connection_memory(&Network::Mainnet, &[])
                 .admitted_bytes,
-            CONNECTION + 4 * MIB + 64 * KIB + 8 * MIB + 512 * KIB
+            CONNECTION + 4 * MIB + 64 * KIB + 8 * MIB + 512 * KIB + 4 * 600_008
         );
     }
 

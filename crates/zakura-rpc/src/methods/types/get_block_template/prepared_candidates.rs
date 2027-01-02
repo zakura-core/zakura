@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io,
     mem::size_of,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -32,8 +33,7 @@ type EntryId = u64;
 /// The server templates' byte bound for a block size cap of `max_block_bytes`.
 ///
 /// The bound holds 48 MiB at the 2 MB [`MAX_BLOCK_BYTES`]. A larger cap gets
-/// 32 MiB per MB, so the bound keeps at least as many templates if
-/// `MAX_BLOCK_BYTES` grows. A miner can solve a template
+/// 32 MiB per MB up to 1.5 GiB including accounting overhead. A miner can solve a template
 /// many refreshes old, and the resolver cannot rebuild the compact
 /// submission of an evicted template.
 const fn server_max_bytes(max_block_bytes: u64) -> usize {
@@ -44,7 +44,9 @@ const fn server_max_bytes(max_block_bytes: u64) -> usize {
         max_block_bytes.div_ceil(1_000_000).saturating_mul(32 * MIB)
     };
     // Widening usize to u64 is lossless on supported targets.
-    if bytes > usize::MAX as u64 {
+    if bytes > 1536 * MIB {
+        1536 * 1024 * 1024
+    } else if bytes > usize::MAX as u64 {
         usize::MAX
     } else {
         // The check above keeps `bytes` within usize, so the cast is lossless.
@@ -86,15 +88,24 @@ pub(crate) enum ResolvePreparedCandidateError {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedCandidate {
     pub(crate) block: Arc<Block>,
-    /// Canonical bytes from the same server template as the block's transactions.
-    pub(crate) server_transaction_bytes: Option<Arc<[u8]>>,
+    /// The serialized size of the block's transaction list, including its count, if the block
+    /// comes from a prepared server template.
+    pub(crate) server_transactions_size: Option<usize>,
     /// The solved header keeps the time its work ID was prepared with. Preparation checked that
     /// header against its parent's median-time-past and difficulty rules, so on the same parent
     /// only the nonce and Equihash solution are new. A changed time can break those rules.
     pub(crate) keeps_prepared_time: bool,
 }
 
+struct PendingTemplate {
+    work_id: String,
+    block: Arc<Block>,
+    size: usize,
+    expires_at: Instant,
+}
+
 struct CacheInner {
+    pending: VecDeque<PendingTemplate>,
     server: Partition,
     proposals: Partition,
 }
@@ -102,10 +113,11 @@ struct CacheInner {
 impl Default for CacheInner {
     fn default() -> Self {
         Self {
+            pending: VecDeque::new(),
             server: Partition::new(PartitionLimits {
                 max_entries: SERVER_MAX_ENTRIES,
                 max_work_ids: SERVER_MAX_WORK_IDS,
-                max_bytes: SERVER_MAX_BYTES,
+                max_bytes: SERVER_MAX_BYTES * 3 / 4,
             }),
             proposals: Partition::new(PartitionLimits {
                 max_entries: PROPOSAL_MAX_ENTRIES,
@@ -135,9 +147,10 @@ struct Partition {
 struct Entry {
     id: EntryId,
     block: Arc<Block>,
-    /// The serialized transaction list of `block`, including its count, as a submitted block
-    /// carries it after the header.
-    transaction_bytes: Arc<[u8]>,
+    /// The serialized size of `block`'s transaction list, including its count, as a submitted
+    /// block carries it after the header. A solve needs only this size, so the entry holds no
+    /// serialized copy of the transactions.
+    transactions_size: usize,
     size: usize,
     expires_at: Instant,
 }
@@ -158,6 +171,63 @@ impl PreparedCandidateResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The worker can skip a template while a miner still solves it. Keep its
+    /// body without granting any of the privileges of a prepared candidate.
+    pub(crate) fn remember_template(&self, work_id: &str, block: Arc<Block>) {
+        let size = usize::try_from(block.attributed_memory_size_bytes())
+            .unwrap_or(usize::MAX)
+            .saturating_add(size_of::<PendingTemplate>())
+            .saturating_add(work_id.len());
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.prune_expired(now);
+        if size > inner.server.limits.max_bytes / 3
+            || inner.pending.iter().any(|item| item.work_id == work_id)
+            || inner.find_work_id(work_id).is_some()
+        {
+            return;
+        }
+        inner.pending.push_back(PendingTemplate {
+            work_id: work_id.to_owned(),
+            block,
+            size,
+            expires_at: now + ENTRY_TTL,
+        });
+        inner.trim_pending();
+    }
+
+    /// A miner needs the full transaction list if the byte limit excluded this template.
+    pub(super) fn retains_template(&self, work_id: &str) -> bool {
+        let mut inner = self.lock();
+        inner.prune_expired(Instant::now());
+        inner.pending.iter().any(|item| item.work_id == work_id)
+            || inner.server.entry_for_work_id(work_id).is_some()
+    }
+
+    pub(crate) fn resolve_pending(
+        &self,
+        work_id: &str,
+        header: Header,
+    ) -> Result<ResolvedCandidate, ResolvePreparedCandidateError> {
+        let inner = self.lock();
+        let item = inner
+            .pending
+            .iter()
+            .find(|item| item.work_id == work_id && item.expires_at > Instant::now())
+            .ok_or(ResolvePreparedCandidateError::StaleWork)?;
+        if !preserved_header_fields_match(&item.block.header, &header) {
+            return Err(ResolvePreparedCandidateError::CandidateMismatch);
+        }
+        Ok(ResolvedCandidate {
+            block: Arc::new(Block {
+                header: Arc::new(header),
+                transactions: item.block.transactions.clone(),
+            }),
+            server_transactions_size: None,
+            keeps_prepared_time: false,
+        })
+    }
+
     /// Retains a candidate and its work ID without deriving consensus verification state.
     ///
     /// Equivalent candidates share one block within each source. An existing alias cannot be
@@ -170,7 +240,7 @@ impl PreparedCandidateResolver {
         source: PreparedCandidateSource,
         _network: &Network,
     ) {
-        let transaction_bytes = serialized_transactions(&block);
+        let transactions_size = block.transactions.zcash_serialized_size();
         let size = candidate_size(&block);
         let prepared_time = block.header.time;
         let alias_size = work_id_alias_size(work_id);
@@ -178,6 +248,11 @@ impl PreparedCandidateResolver {
         let mut inner = self.lock();
         inner.prune_expired(now);
 
+        if source == PreparedCandidateSource::ClientProposal
+            && inner.pending.iter().any(|item| item.work_id == work_id)
+        {
+            return;
+        }
         let limits = inner.partition(source).limits;
         if limits.max_entries == 0
             || limits.max_work_ids == 0
@@ -220,13 +295,16 @@ impl PreparedCandidateResolver {
             entry_id
         } else {
             let Some(entry_id) =
-                partition.insert_candidate(block, transaction_bytes, size, alias_size, now)
+                partition.insert_candidate(block, transactions_size, size, alias_size, now)
             else {
                 return;
             };
             entry_id
         };
         partition.insert_work_id(work_id, entry_id, prepared_time, now);
+        if source == PreparedCandidateSource::ServerTemplate {
+            inner.pending.retain(|item| item.work_id != work_id);
+        }
     }
 
     /// Reconstructs a block while allowing changes only to time, nonce, and Equihash solution.
@@ -244,7 +322,8 @@ impl PreparedCandidateResolver {
             return Err(ResolvePreparedCandidateError::CandidateMismatch);
         }
         let partition = match source {
-            PreparedCandidateSource::ServerTemplate => &inner.server,
+            PreparedCandidateSource::ServerTemplate
+            | PreparedCandidateSource::SpeculativeTemplate => &inner.server,
             PreparedCandidateSource::ClientProposal => &inner.proposals,
         };
         let keeps_prepared_time = partition
@@ -257,8 +336,8 @@ impl PreparedCandidateResolver {
                 header: Arc::new(solved_header),
                 transactions: entry.block.transactions.clone(),
             }),
-            server_transaction_bytes: (source == PreparedCandidateSource::ServerTemplate)
-                .then(|| entry.transaction_bytes.clone()),
+            server_transactions_size: (source == PreparedCandidateSource::ServerTemplate)
+                .then_some(entry.transactions_size),
         })
     }
 }
@@ -268,7 +347,7 @@ impl PreparedCandidateResolver {
     /// its parsed transactions. It can evict only candidates without live work IDs; if those cannot
     /// make enough room, the new candidate is not retained.
     pub(crate) fn retain(&self, block: Arc<Block>, source: PreparedCandidateSource) {
-        let transaction_bytes = serialized_transactions(&block);
+        let transactions_size = block.transactions.zcash_serialized_size();
         let size = candidate_size(&block);
         let now = Instant::now();
         let mut inner = self.lock();
@@ -285,7 +364,7 @@ impl PreparedCandidateResolver {
         match existing {
             Some(entry_id) => partition.touch_candidate(entry_id, now),
             None => {
-                partition.insert_candidate(block, transaction_bytes, size, 0, now);
+                partition.insert_candidate(block, transactions_size, size, 0, now);
             }
         }
     }
@@ -305,15 +384,22 @@ impl PreparedCandidateResolver {
         }
         let mut transaction_bytes = bytes;
         let header = Header::zcash_deserialize(&mut transaction_bytes).ok()?;
-        let inner = self.lock();
-        let transactions = [&inner.server, &inner.proposals]
-            .into_iter()
-            .flat_map(|partition| &partition.entries)
-            .find(|entry| {
-                preserved_header_fields_match(&entry.block.header, &header)
-                    && *entry.transaction_bytes == *transaction_bytes
-            })?
-            .block
+        let candidates: Vec<Arc<Block>> = {
+            let inner = self.lock();
+            [&inner.server, &inner.proposals]
+                .into_iter()
+                .flat_map(|partition| &partition.entries)
+                .filter(|entry| {
+                    preserved_header_fields_match(&entry.block.header, &header)
+                        && entry.transactions_size == transaction_bytes.len()
+                })
+                .map(|entry| entry.block.clone())
+                .collect()
+        };
+        // Comparing serializes up to a full block, so it runs without the lock.
+        let transactions = candidates
+            .iter()
+            .find(|candidate| transactions_serialize_to(candidate, transaction_bytes))?
             .transactions
             .clone();
         Some(Arc::new(Block {
@@ -324,14 +410,25 @@ impl PreparedCandidateResolver {
 }
 
 impl CacheInner {
+    fn trim_pending(&mut self) {
+        while self.pending.len() > self.server.limits.max_entries
+            || self.pending.iter().map(|item| item.size).sum::<usize>()
+                > self.server.limits.max_bytes / 3
+        {
+            self.pending.pop_front();
+        }
+    }
+
     fn prune_expired(&mut self, now: Instant) {
+        self.pending.retain(|item| item.expires_at > now);
         self.server.prune_expired(now);
         self.proposals.prune_expired(now);
     }
 
     fn partition(&mut self, source: PreparedCandidateSource) -> &mut Partition {
         match source {
-            PreparedCandidateSource::ServerTemplate => &mut self.server,
+            PreparedCandidateSource::ServerTemplate
+            | PreparedCandidateSource::SpeculativeTemplate => &mut self.server,
             PreparedCandidateSource::ClientProposal => &mut self.proposals,
         }
     }
@@ -389,7 +486,7 @@ impl Partition {
     fn insert_candidate(
         &mut self,
         block: Arc<Block>,
-        transaction_bytes: Arc<[u8]>,
+        transactions_size: usize,
         size: usize,
         alias_size: usize,
         now: Instant,
@@ -420,7 +517,7 @@ impl Partition {
         self.entries.push_back(Entry {
             id,
             block,
-            transaction_bytes,
+            transactions_size,
             size,
             expires_at: now + ENTRY_TTL,
         });
@@ -531,20 +628,35 @@ fn preserved_header_fields_match(cached: &Header, submitted: &Header) -> bool {
         && cached.difficulty_threshold == submitted.difficulty_threshold
 }
 
-/// The serialized transaction list of `block`, as a submitted block carries it after the header.
-fn serialized_transactions(block: &Block) -> Arc<[u8]> {
-    block
-        .transactions
-        .zcash_serialize_to_vec()
-        .expect("serialization to memory cannot fail")
-        .into()
+/// Whether `bytes` is the serialized transaction list of `block`, as a submitted block carries it
+/// after the header.
+fn transactions_serialize_to(block: &Block, bytes: &[u8]) -> bool {
+    /// Accepts only the bytes it still expects, so the comparison needs no serialized copy and
+    /// stops at the first difference.
+    struct Expected<'a>(&'a [u8]);
+
+    impl io::Write for Expected<'_> {
+        fn write(&mut self, written: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .strip_prefix(written)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(written.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut expected = Expected(bytes);
+    block.transactions.zcash_serialize(&mut expected).is_ok() && expected.0.is_empty()
 }
 
-/// The memory an entry for `block` retains: the parsed block and its serialized transactions.
+/// The memory an entry for `block` retains.
 fn candidate_size(block: &Block) -> usize {
     size_of::<Entry>()
         .saturating_add(usize::try_from(block.attributed_memory_size_bytes()).unwrap_or(usize::MAX))
-        .saturating_add(block.transactions.zcash_serialized_size())
 }
 
 fn work_id_alias_size(work_id: &str) -> usize {
@@ -589,6 +701,7 @@ mod tests {
 
     fn with_limits(limits: PartitionLimits) -> PreparedCandidateResolver {
         PreparedCandidateResolver(Arc::new(Mutex::new(CacheInner {
+            pending: VecDeque::new(),
             server: Partition::new(limits),
             proposals: Partition::new(limits),
         })))
@@ -622,6 +735,49 @@ mod tests {
         block
             .zcash_serialize_to_vec()
             .expect("serialization to memory cannot fail")
+    }
+
+    #[test]
+    fn pending_work_can_reconstruct_but_cannot_publish_early() {
+        let cache = PreparedCandidateResolver::default();
+        let block = test_block();
+        assert!(!cache.retains_template("pending"));
+        cache.remember_template("pending", block.clone());
+        assert!(cache.retains_template("pending"));
+        let header = *block.header;
+        assert_eq!(cache.resolve("pending", header), Err(StaleWork));
+        assert_eq!(
+            cache.resolve_pending("pending", *distinct_block(1).header),
+            Err(CandidateMismatch)
+        );
+        let solved = cache.resolve_pending("pending", header).unwrap();
+        assert_eq!(solved.block, block);
+        assert!(!solved.keeps_prepared_time);
+        assert!(solved.server_transactions_size.is_none());
+        insert(&cache, &block, "pending", ServerTemplate);
+        assert!(cache.retains_template("pending"));
+        assert_eq!(cache.resolve_pending("pending", header), Err(StaleWork));
+        assert!(
+            cache
+                .resolve("pending", header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+    }
+
+    #[test]
+    fn pending_work_expires_and_evicts_the_oldest() {
+        let cache = PreparedCandidateResolver::default();
+        let block = test_block();
+        for id in 0..=SERVER_MAX_ENTRIES {
+            cache.remember_template(&id.to_string(), block.clone());
+        }
+        assert_eq!(cache.resolve_pending("0", *block.header), Err(StaleWork));
+        assert!(cache.resolve_pending("1", *block.header).is_ok());
+        assert!(!cache.retains_template("0"));
+        cache.lock().pending[0].expires_at = Instant::now();
+        assert!(!cache.retains_template("1"));
+        assert_eq!(cache.resolve_pending("1", *block.header), Err(StaleWork));
     }
 
     #[test]
@@ -760,8 +916,21 @@ mod tests {
 
         let limit = usize::try_from(MAX_BLOCK_BYTES).expect("the block limit fits in memory");
         for submitted_size in [limit - 1, limit, limit + 1] {
-            let cache = PreparedCandidateResolver::default();
+            let cache = with_limits(PartitionLimits {
+                max_entries: 1,
+                max_work_ids: 1,
+                max_bytes: SERVER_MAX_BYTES,
+            });
             let mut solved = Block::clone(&test_block());
+            // Split padding across transactions when the private block limit exceeds 2 MB.
+            if MAX_BLOCK_BYTES > zakura_chain::transaction::MAX_TRANSACTION_BYTES {
+                let mut padding = solved.transactions[0].clone();
+                Arc::make_mut(&mut padding).outputs_mut()[0].lock_script =
+                    Script::new(&vec![0; 1_000_000]);
+                solved
+                    .transactions
+                    .resize(limit.div_ceil(1_000_000), padding);
+            }
             // Keep the script's CompactSize prefix width fixed while sizing the block.
             let script_len = 65_536;
             Arc::make_mut(&mut solved.transactions[0]).outputs_mut()[0].lock_script =
@@ -846,22 +1015,16 @@ mod tests {
             &solved.block.transactions[0],
             &block.transactions[0]
         ));
-        let bytes = solved.server_transaction_bytes.unwrap();
-        assert!(Arc::ptr_eq(
-            &bytes,
-            &cache.lock().server.entries[0].transaction_bytes
-        ));
-        assert_eq!(bytes, serialized_transactions(&block));
-        // Mined-block submission sizes a resolved block from the solved header and these bytes.
+        // Mined-block submission sizes a resolved block from the solved header and this size.
         assert_eq!(
-            solved.block.header.zcash_serialized_size() + bytes.len(),
+            solved.block.header.zcash_serialized_size() + solved.server_transactions_size.unwrap(),
             solved.block.zcash_serialized_size()
         );
         insert(&cache, &block, "client", ClientProposal);
         assert!(cache
             .resolve("client", header)
             .unwrap()
-            .server_transaction_bytes
+            .server_transactions_size
             .is_none());
         assert_eq!(cache.resolve("missing", header), Err(StaleWork));
     }
@@ -1311,15 +1474,12 @@ mod tests {
     #[test]
     fn server_bytes_scale_with_the_block_size_cap() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(server_max_bytes(MAX_BLOCK_BYTES), 48 * MIB);
-        // A larger cap keeps at least as many templates as `MAX_BLOCK_BYTES` does.
-        for factor in [4_u16, 16] {
-            assert!(
-                server_max_bytes(u64::from(factor) * MAX_BLOCK_BYTES)
-                    >= server_max_bytes(MAX_BLOCK_BYTES) * usize::from(factor),
-                "{factor} times MAX_BLOCK_BYTES"
-            );
-        }
+        assert_eq!(server_max_bytes(2_000_000), 48 * MIB);
+        assert_eq!(server_max_bytes(8_000_000), 256 * MIB);
+        assert_eq!(server_max_bytes(16_000_000), 512 * MIB);
+        assert_eq!(server_max_bytes(32_000_000), 1024 * MIB);
+        assert_eq!(server_max_bytes(128_000_000), 1536 * MIB);
+        assert_eq!(server_max_bytes(256_000_000), 1536 * MIB);
     }
 
     #[test]
@@ -1329,7 +1489,7 @@ mod tests {
         assert_eq!(inner.server.limits.max_entries, 24);
         assert_eq!(inner.server.limits.max_work_ids, 3_072);
         assert_eq!(
-            inner.server.limits.max_bytes,
+            inner.server.limits.max_bytes + inner.server.limits.max_bytes / 3,
             server_max_bytes(MAX_BLOCK_BYTES)
         );
         assert_eq!(inner.proposals.limits.max_entries, 8);

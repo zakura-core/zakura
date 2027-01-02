@@ -38,7 +38,13 @@
 //! Readers follow the pool without asking the core for work: the latest
 //! [`PoolSnapshot`] and the numbered [`ChangeEntry`] log.
 
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use zakura_chain::{
     block,
@@ -51,30 +57,52 @@ use zakura_rt::{
     time::{self, error::Elapsed, Instant},
 };
 
-use super::TransactionDependencies;
-use crate::block_memory::TransactionHandle;
+use super::{EvictionCost, TransactionDependencies};
+use crate::{block_memory::TransactionHandle, shared_map::SharedMap};
+
+mod parity_cache;
+pub use parity_cache::{ParitySymbol, PARITY_CACHE_BYTES, PARITY_DOMAIN, PARITY_SYMBOL_BYTES};
 
 #[cfg(test)]
 mod tests;
 
-/// Undecided transactions the core holds at once, node-wide. Today's
-/// `MAX_INBOUND_CONCURRENCY`.
-pub const MAX_PENDING: usize = 500;
+/// Private profiles scale the pool to the measured 3.2 billion cost units
+/// at 256 MB. The stock ZIP-401 limit remains the floor.
+pub const DEFAULT_TX_COST_LIMIT: u64 = match block::MAX_BLOCK_BYTES {
+    2_000_000 => 80_000_000,
+    bytes => bytes * 25 / 2,
+};
+
+/// Undecided transactions the core holds at once, node-wide. Leaves room for
+/// local submissions and legacy peers beside full [`MAX_READMITTING`] and
+/// [`MAX_RELAYED`] shares.
+pub const MAX_PENDING: usize = 4_096;
 
 /// Slots that pooled transactions can hold while they are verified again
 /// after a reset. The rest of [`MAX_PENDING`] stays free for new admissions.
 /// Provisional.
-pub const MAX_READMITTING: usize = 400;
+pub const MAX_READMITTING: usize = 1_024;
 
 /// Slots that `tx-relay` fetches can hold at once, so a fetch window held
 /// open by peers never takes the slots local submissions, legacy peers and
-/// re-admissions need. Provisional.
-pub const MAX_RELAYED: usize = 250;
+/// re-admissions need.
+///
+/// A fetch holds its slot from the request to the verdict, so this limit
+/// divided by that time is the most transactions per second that the node can
+/// admit. A node that admits fewer than its peers announce never catches up.
+/// 128 MB of 8 kB transactions every 12 seconds is about 1,350 per second,
+/// which this limit admits while each takes up to 1.5 seconds. The memory
+/// pool's `Consumer::Tx`, not this limit, bounds the bytes of fetched bodies.
+pub const MAX_RELAYED: usize = 2_048;
 
-/// Entries the change log keeps. A reader that falls further behind
-/// resynchronizes from the snapshot. The pool's 8,000 transactions plus a
-/// ring of 16,384 removals.
-pub const CHANGE_LOG_CAPACITY: usize = 24_384;
+/// A reader that falls further behind must resynchronize from the snapshot.
+/// Reserve roughly 2,048 changes per MB of block capacity for larger blocks.
+pub const CHANGE_LOG_CAPACITY: usize = match zakura_chain::block::MAX_BLOCK_BYTES {
+    256_000_000 => 524_288,
+    128_000_000 => 262_144,
+    32_000_000 => 65_536,
+    _ => 24_384,
+};
 
 /// How long one verification can take. Provisional.
 pub const T_VERIFY: Duration = Duration::from_secs(60);
@@ -406,6 +434,14 @@ pub struct ConnectedBlock {
 pub enum ChainEvent {
     /// The best chain grew by this one block.
     Grow(ConnectedBlock),
+    /// A single tip left the chain. Its verified replacement shares the
+    /// same parent and can include one additional block.
+    Reorg {
+        /// The former tip, including its transactions for readmission.
+        disconnected: ConnectedBlock,
+        /// The winning branch in height order.
+        connected: Vec<ConnectedBlock>,
+    },
     /// The tip changed some other way: a reorg, several blocks at once, or a
     /// block whose successor is verified under new rules. Nothing names the
     /// blocks that changed, so the core checks every pooled and parked
@@ -550,6 +586,64 @@ impl ChangeLog {
     }
 }
 
+/// BPv1 uses the first six hash bytes of the mined ID and authorization digest.
+/// A collision forces recovery. The receiver authenticates every hit against the source root.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TxHint(pub [u8; 6]);
+
+impl From<UnminedTxId> for TxHint {
+    fn from(id: UnminedTxId) -> Self {
+        let mut hasher = TX_HINT_HASHER.clone();
+        hasher.update(&id.mined_id().0);
+        if let Some(auth_digest) = id.auth_digest() {
+            hasher.update(&auth_digest.0);
+        }
+        let hash = *hasher.finalize().as_bytes();
+        Self(*hash.first_chunk().expect("a BLAKE3 hash has 32 bytes"))
+    }
+}
+
+/// The hasher of every [`TxHint`], with its context already absorbed.
+static TX_HINT_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key("Zakura BPv1 tx-hint-v1"));
+
+#[derive(Clone, Debug)]
+enum PrefixEntry {
+    Unique(transaction::Hash),
+    Ambiguous(Vec<transaction::Hash>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct PrefixIndex {
+    entries: SharedMap<TxHint, PrefixEntry>,
+}
+
+impl PrefixIndex {
+    fn add(&mut self, key: TxHint, id: transaction::Hash) {
+        match self.entries.get_mut(&key) {
+            Some(entry) => match entry {
+                PrefixEntry::Unique(old) => *entry = PrefixEntry::Ambiguous(vec![*old, id]),
+                PrefixEntry::Ambiguous(ids) => ids.push(id),
+            },
+            None => {
+                self.entries.insert(key, PrefixEntry::Unique(id));
+            }
+        }
+    }
+
+    fn remove(&mut self, key: TxHint, id: transaction::Hash) {
+        if let Some(PrefixEntry::Ambiguous(ids)) = self.entries.get_mut(&key) {
+            ids.retain(|&other| other != id);
+            if let [only] = ids.as_slice() {
+                let remaining = *only;
+                self.entries.insert(key, PrefixEntry::Unique(remaining));
+            }
+        } else {
+            self.entries.remove(&key);
+        }
+    }
+}
+
 /// The pool at one moment. Immutable once published.
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
@@ -563,16 +657,17 @@ pub struct PoolSnapshot {
     pub last_change: ChangeSeq,
     /// The dependencies between the transactions.
     pub dependencies: TransactionDependencies,
-    /// Mined ids, in mining order.
-    order: Vec<transaction::Hash>,
-    /// Bodies are shared, so a later snapshot copies only these pointers.
-    by_mined_id: HashMap<transaction::Hash, Arc<VerifiedUnminedTx>>,
-    spent: HashSet<transparent::OutPoint>,
+    /// A later snapshot shares every partition its changes leave alone, so
+    /// publishing one costs the size of the change, not of the pool.
+    by_mined_id: SharedMap<transaction::Hash, Arc<VerifiedUnminedTx>>,
+    prefixes: PrefixIndex,
+    parity: parity_cache::ParityCache,
+    transaction_bytes: usize,
+    spent: SharedMap<transparent::OutPoint, ()>,
 }
 
 impl PoolSnapshot {
-    /// Build a snapshot of `transactions`, given in mining order, and its
-    /// lookup indexes.
+    /// Build a snapshot of `transactions` and its lookup indexes.
     pub fn new(
         tip: ChainTip,
         last_change: ChangeSeq,
@@ -584,12 +679,13 @@ impl PoolSnapshot {
             tip,
             last_change,
             dependencies,
-            order: Vec::with_capacity(transactions.len()),
-            by_mined_id: HashMap::with_capacity(transactions.len()),
-            spent: HashSet::new(),
+            by_mined_id: SharedMap::default(),
+            prefixes: PrefixIndex::default(),
+            parity: parity_cache::ParityCache::default(),
+            transaction_bytes: 0,
+            spent: SharedMap::default(),
         };
         for tx in transactions {
-            snapshot.order.push(tx.transaction.id().mined_id());
             snapshot.insert(Arc::new(tx));
         }
         snapshot
@@ -597,10 +693,9 @@ impl PoolSnapshot {
 
     /// The snapshot after `changes`, built from `self`, the one before them.
     ///
-    /// Only the transactions `changes` add or remove are touched, and the
-    /// rest keep their bodies, so this copies `self`'s indexes but no
-    /// transaction. `pooled` looks up a transaction the pool now holds, and
-    /// `order` is every pooled mined id in mining order.
+    /// Only the transactions `changes` add or remove are touched. The rest
+    /// stay shared with `self`. `pooled` looks up a transaction the pool now
+    /// holds.
     ///
     /// # Panics
     ///
@@ -612,9 +707,28 @@ impl PoolSnapshot {
         last_change: ChangeSeq,
         changes: &[Change],
         pooled: impl Fn(&transaction::Hash) -> Option<&'a VerifiedUnminedTx>,
-        order: Vec<transaction::Hash>,
         dependencies: TransactionDependencies,
     ) -> Self {
+        let mut next = self.clone();
+        next.apply_changes(tip, last_change, changes, pooled, dependencies);
+        next
+    }
+
+    /// Updates `self` in place with `changes`, keeping untouched entries and
+    /// their shared transaction bodies. See [`Self::after`].
+    ///
+    /// # Panics
+    ///
+    /// If `pooled` lacks a transaction that `changes` add and don't remove
+    /// again.
+    pub fn apply_changes<'a>(
+        &mut self,
+        tip: ChainTip,
+        last_change: ChangeSeq,
+        changes: &[Change],
+        pooled: impl Fn(&transaction::Hash) -> Option<&'a VerifiedUnminedTx>,
+        dependencies: TransactionDependencies,
+    ) {
         // Only where a transaction ends up counts: one step can add and
         // remove the same one.
         let mut pooled_now: HashMap<transaction::Hash, bool> = HashMap::new();
@@ -625,63 +739,122 @@ impl PoolSnapshot {
                 Change::Refused(_) => None,
             };
         }
-        let mut next = Self {
-            active: true,
-            tip,
-            last_change,
-            dependencies,
-            order,
-            by_mined_id: self.by_mined_id.clone(),
-            spent: self.spent.clone(),
-        };
+        self.active = true;
+        self.tip = tip;
+        self.last_change = last_change;
+        self.dependencies = dependencies;
         // Every old entry goes before any new one: a transaction that
         // leaves can share an outpoint with one that arrives in its place.
         for id in pooled_now.keys() {
-            if let Some(old) = next.by_mined_id.remove(id) {
+            if let Some(old) = self.by_mined_id.remove(id) {
+                self.transaction_bytes -= old.transaction.size();
+                self.parity.remove(&old.transaction.id());
                 for outpoint in old.transaction.transaction().spent_outpoints() {
-                    next.spent.remove(&outpoint);
+                    self.spent.remove(&outpoint);
                 }
+                let hint = old.transaction.id().into();
+                self.prefixes.remove(hint, *id);
             }
         }
         for (id, now_pooled) in pooled_now {
             if now_pooled {
                 let tx = pooled(&id).expect("a transaction the log added and kept is pooled");
-                next.insert(Arc::new(tx.clone()));
+                self.insert(Arc::new(tx.clone()));
             }
         }
-        debug_assert_eq!(
-            next.order.len(),
-            next.by_mined_id.len(),
-            "the mining order names every pooled transaction once"
-        );
-        next
     }
 
-    /// Indexes `tx`, but doesn't place it in the mining order.
+    /// Indexes `tx`.
     fn insert(&mut self, tx: Arc<VerifiedUnminedTx>) {
-        self.spent
-            .extend(tx.transaction.transaction().spent_outpoints());
-        self.by_mined_id.insert(tx.transaction.id().mined_id(), tx);
+        for outpoint in tx.transaction.transaction().spent_outpoints() {
+            self.spent.insert(outpoint, ());
+        }
+        let id = tx.transaction.id();
+        let hint = id.into();
+        self.prefixes.add(hint, id.mined_id());
+        self.parity.insert(&tx.transaction);
+        self.transaction_bytes += tx.transaction.size();
+        if let Some(old) = self.by_mined_id.insert(id.mined_id(), tx) {
+            self.transaction_bytes -= old.transaction.size();
+        }
     }
 
-    /// The transactions, in mining order.
-    pub fn transactions(&self) -> impl ExactSizeIterator<Item = &VerifiedUnminedTx> + '_ {
-        self.order.iter().map(|id| {
-            &**self
-                .by_mined_id
+    /// The pooled transaction that `hint` names, if it names one alone.
+    pub fn hinted(&self, hint: &TxHint) -> Option<&VerifiedUnminedTx> {
+        match self.prefixes.entries.get(hint)? {
+            PrefixEntry::Unique(id) => self.transaction(id),
+            PrefixEntry::Ambiguous(_) => None,
+        }
+    }
+
+    /// The transactions, in no particular order.
+    pub fn transactions(&self) -> impl Iterator<Item = &VerifiedUnminedTx> + '_ {
+        self.by_mined_id.iter().map(|(_, tx)| &**tx)
+    }
+
+    /// Total serialized bytes of the transactions in this snapshot.
+    pub fn transaction_bytes(&self) -> usize {
+        self.transaction_bytes
+    }
+
+    /// The transactions, in the order block templates consider them: by
+    /// descending ancestor-package fee per cost, then ascending insertion
+    /// time and mined id.
+    ///
+    /// Each package is the transaction and its distinct unconfirmed
+    /// ancestors. The order does not itself put parents before children.
+    ///
+    /// This sorts the whole pool. Only the reader that needs the order pays
+    /// for it, not every admission.
+    pub fn transactions_by_mining_priority(&self) -> Vec<&Arc<VerifiedUnminedTx>> {
+        let mut scored = Vec::with_capacity(self.len());
+        scored.extend(
+            self.by_mined_id
+                .iter()
+                .map(|(id, tx)| ((Reverse(self.package_score(id, tx)), tx.time, id), tx)),
+        );
+        scored.sort_unstable_by_key(|&(key, _)| key);
+        scored.into_iter().map(|(_, tx)| tx).collect()
+    }
+
+    /// The fee per cost of `tx`, whose mined id is `id`, and its distinct
+    /// unconfirmed ancestors together.
+    fn package_score(&self, id: &transaction::Hash, tx: &VerifiedUnminedTx) -> EvictionCost {
+        let score = |tx: &VerifiedUnminedTx| EvictionCost::new(tx.miner_fee.into(), tx.cost());
+        let parents = |id| {
+            self.dependencies
+                .dependencies()
                 .get(id)
-                .expect("the mining order names only pooled transactions")
-        })
+                .into_iter()
+                .flatten()
+        };
+        let mut total = score(tx);
+        // Admission bounds a dependency group to a few transactions, so this
+        // walk and its linear lookups are short.
+        let mut ancestors: Vec<&transaction::Hash> = parents(id).collect();
+        let mut next = 0;
+        while let Some(&ancestor) = ancestors.get(next) {
+            next += 1;
+            if let Some(tx) = self.transaction(ancestor) {
+                total = total.combine(score(tx));
+            }
+            for parent in parents(ancestor) {
+                if !ancestors.contains(&parent) {
+                    ancestors.push(parent);
+                }
+            }
+        }
+        total
     }
 
     /// How many transactions the pool holds.
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.by_mined_id.len()
     }
 
     /// Whether the pool holds no transaction.
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.by_mined_id.is_empty()
     }
 
     /// The snapshot of a pool that is off. The core publishes one when it
@@ -717,7 +890,7 @@ impl PoolSnapshot {
 
     /// Whether a pooled transaction spends `outpoint`.
     pub fn spends(&self, outpoint: &transparent::OutPoint) -> bool {
-        self.spent.contains(outpoint)
+        self.spent.contains_key(outpoint)
     }
 }
 
@@ -1214,5 +1387,24 @@ impl PoolInbox {
         }
         let snapshot = Arc::new(build(last));
         self.snapshot.send_replace(Some(snapshot));
+    }
+
+    /// Publish several batches, in order, updating the stored snapshot slot in
+    /// place via `update`. See [`Self::publish_batches`].
+    pub fn publish_batches_in_place<C: IntoIterator<Item = Change>>(
+        &self,
+        batches: impl IntoIterator<Item = C>,
+        update: impl FnOnce(&mut Option<Arc<PoolSnapshot>>, ChangeSeq),
+    ) {
+        let mut log = self
+            .shared
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = log.last();
+        for changes in batches {
+            last = log.append(changes);
+        }
+        self.snapshot.send_modify(|slot| update(slot, last));
     }
 }

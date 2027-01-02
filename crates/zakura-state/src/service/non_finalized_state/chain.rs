@@ -4,27 +4,28 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    mem,
     num::NonZeroU64,
     ops::{Deref, DerefMut, RangeBounds, RangeInclusive},
+    path::PathBuf,
     sync::Arc,
 };
 use zakura_node_services::block_memory::TransactionHandle;
 
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use tracing::instrument;
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::{self, Height},
+    block::{self, BlockRef, Height},
     block_info::BlockInfo,
     history_tree::HistoryTree,
     ironwood, orchard,
     parallel::tree::NoteCommitmentTrees,
     parameters::{Network, NetworkUpgrade},
     recovery_tree::{Ironwood, Orchard, CLOSED_POOL_DEPTH, IRONWOOD_DEPTH},
-    sapling,
-    serialization::ZcashSerialize as _,
-    sprout,
+    sapling, sprout,
     subtree::{NoteCommitmentSubtree, NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
     transaction, transparent,
     value_balance::ValueBalance,
@@ -43,16 +44,13 @@ use crate::service::finalized_state::update_note_commitment_trees;
 use self::{
     counted_set::CountedSet,
     height_map::HeightMap,
-    index::{AddressBlockTransfers, AddressKey, BlockTransparentTransfers},
+    index::{
+        AddressBlockTransfers, AddressKey, BlockTransparentTransfers, DeferredTransparentTransfers,
+    },
+    layered_index::LayeredIndex,
     recovery_trees::ChainRecoveryTrees,
 };
-use super::{shared_map::PARTITIONS as SHARED_MAP_PARTITIONS, SharedMap};
-
-/// The `tx_loc_by_hash` and `spent_utxos` partitions swept for each finalized root block.
-///
-/// Leaves at most `SHARED_MAP_PARTITIONS / FINALIZED_PARTITIONS_PER_ROOT` = 64 finalized
-/// blocks' entries in those indexes, and copies at most 4/256 of each per finalized block.
-const FINALIZED_PARTITIONS_PER_ROOT: usize = 4;
+use super::{SharedMap, SpillStore, NON_FINALIZED_IN_MEMORY_BODY_DEPTH};
 
 #[cfg(test)]
 mod chunked_height_map_tests;
@@ -61,6 +59,7 @@ mod height_map;
 #[cfg(feature = "internal-bench")]
 pub use height_map::benchmark::{benchmark_height_map, HeightMapBenchmarkSample};
 mod index;
+mod layered_index;
 mod recovery_trees;
 pub(in crate::service) use recovery_trees::ChainRecoveryPool;
 #[cfg(feature = "internal-bench")]
@@ -103,6 +102,13 @@ pub struct Chain {
     /// queries then fail before reading this chain, so its partial index would never be read.
     /// Forks and clones keep the setting.
     skips_transparent_address_index: bool,
+
+    /// Shared witness-stripping flat-file spill store for blocks older than
+    /// [`NON_FINALIZED_IN_MEMORY_BODY_DEPTH`].
+    ///
+    /// Local storage plumbing, not consensus chain state, so forks and clones share one store
+    /// and it is excluded from [`Chain::eq_internal_state`].
+    body_spill: Arc<SpillStore>,
 }
 
 /// Spending transaction id type when the `indexer` feature is selected.
@@ -128,23 +134,13 @@ pub struct ChainInner {
     pub(crate) height_by_hash: SharedMap<block::Hash, block::Height>,
 
     /// An index of [`TransactionLocation`]s for each transaction hash in `blocks`.
-    ///
-    /// Finalizing a root block leaves its entries here, so the chains sharing this index
-    /// don't each copy it. [`Chain::transaction_location`] ignores them, and
-    /// [`Chain::pop_root`] sweeps them out a few partitions at a time.
-    pub(super) tx_loc_by_hash: SharedMap<transaction::Hash, TransactionLocation>,
+    pub(super) tx_loc_by_hash: LayeredIndex<transaction::Hash, TransactionLocation>,
 
     // Transparent outputs and spends
     //
     /// The spends of [`transparent::OutPoint`]s by `blocks`, including spent outputs created
     /// by earlier transactions or blocks in the chain.
-    ///
-    /// Like `tx_loc_by_hash`, this keeps finalized root blocks' entries until a sweep removes
-    /// them. [`Chain::spent_utxo`] ignores them.
-    pub(super) spent_utxos: SharedMap<transparent::OutPoint, ChainSpend>,
-
-    /// The next `tx_loc_by_hash` and `spent_utxos` partition [`Chain::pop_root`] sweeps.
-    finalized_entry_sweep: usize,
+    pub(super) spent_utxos: LayeredIndex<transparent::OutPoint, ChainSpend>,
 
     // Note commitment trees
     //
@@ -270,10 +266,11 @@ pub struct ChainInner {
     // Transparent Transfers
     // TODO: move to the transparent section
     //
-    /// The transparent address index of each block in `blocks` with indexed transfers.
+    /// The transparent address index of each block in `blocks`, unless this chain skips it.
     ///
-    /// Each block's index is built once and shared by every chain containing the block.
-    pub(super) transparent_transfers_by_height: HeightMap<Arc<BlockTransparentTransfers>>,
+    /// Each block's index is built once and shared by every chain containing the block. Read it
+    /// with [`Chain::block_transfers`], which builds an index that nothing has read.
+    pub(super) transparent_transfers_by_height: HeightMap<Arc<DeferredTransparentTransfers>>,
 
     // Chain Work
     //
@@ -314,7 +311,6 @@ impl Chain {
             height_by_hash: Default::default(),
             tx_loc_by_hash: Default::default(),
             spent_utxos: Default::default(),
-            finalized_entry_sweep: 0,
             sprout_anchors: CountedSet::new(),
             sprout_anchors_by_height: Default::default(),
             sprout_trees_by_anchor: Default::default(),
@@ -349,6 +345,7 @@ impl Chain {
             inner,
             precious: None,
             skips_transparent_address_index: false,
+            body_spill: Arc::default(),
         };
 
         chain.add_sprout_tree_and_anchor(finalized_tip_height, sprout_note_commitment_tree);
@@ -372,6 +369,20 @@ impl Chain {
         self
     }
 
+    /// Returns this chain with the bodies of its older blocks spilled to files in `dir`.
+    ///
+    /// Without a directory, a chain keeps every body in memory.
+    pub(crate) fn with_body_spill_dir(mut self, dir: PathBuf) -> Self {
+        self.body_spill = Arc::new(SpillStore::new(dir));
+        self
+    }
+
+    /// Waits for all queued off-thread body spills on this chain to complete.
+    #[cfg(test)]
+    pub(crate) fn flush_body_spills(&self) {
+        self.body_spill.flush();
+    }
+
     /// Is the internal state of `self` the same as `other`?
     ///
     /// [`Chain`] has custom [`Eq`] and [`Ord`] implementations based on proof of work,
@@ -382,30 +393,9 @@ impl Chain {
     ///
     /// If the internal states are different, it returns `false`,
     /// even if the blocks in the two chains are equal.
-    ///
-    /// Finalized entries that are still waiting for a sweep, and the sweep position, are
-    /// ignored, because no lookup returns them.
     #[cfg(any(test, feature = "proptest-impl"))]
     pub fn eq_internal_state(&self, other: &Chain) -> bool {
-        self.without_finalized_entries() == other.without_finalized_entries()
-    }
-
-    /// Returns a copy of the internal state with every finalized entry swept.
-    #[cfg(any(test, feature = "proptest-impl"))]
-    fn without_finalized_entries(&self) -> ChainInner {
-        let mut inner = self.inner.clone();
-        if let Some(root) = inner.blocks.first_key_value().map(|(height, _)| *height) {
-            for partition in 0..SHARED_MAP_PARTITIONS {
-                inner
-                    .tx_loc_by_hash
-                    .retain_partition(partition, |_, location| location.height >= root);
-                inner
-                    .spent_utxos
-                    .retain_partition(partition, |_, spend| spend.height >= root);
-            }
-        }
-        inner.finalized_entry_sweep = 0;
-        inner
+        self.inner == other.inner
     }
 
     /// Push a contextually valid non-finalized block into this chain as the new tip.
@@ -414,13 +404,23 @@ impl Chain {
     ///
     /// Note: a [`ContextuallyVerifiedBlock`] isn't actually contextually valid until
     /// [`Self::update_chain_tip_with`] returns success.
-    #[instrument(level = "debug", skip(self, block), fields(block = %block.block))]
+    #[instrument(level = "debug", skip(self, block), fields(height = ?block.height, hash = %block.hash))]
     pub fn push(mut self, block: ContextuallyVerifiedBlock) -> Result<Chain, ValidateContextError> {
         // update cumulative data members
         self.update_chain_tip_with(&block)?;
 
-        tracing::debug!(block = %block.block, "adding block to chain");
-        self.blocks.insert(block.height, Arc::new(block));
+        let tip_height = block.height;
+        tracing::debug!(height = ?tip_height, hash = %block.hash, "adding block to chain");
+        self.blocks.insert(tip_height, Arc::new(block));
+
+        // Spill the body of the block that this push moved out of the in-memory window.
+        let spilled_height = tip_height
+            .0
+            .checked_sub(NON_FINALIZED_IN_MEMORY_BODY_DEPTH)
+            .map(Height);
+        if let Some(aged_block) = spilled_height.and_then(|height| self.blocks.get(&height)) {
+            self.body_spill.enqueue_spill(aged_block.body_cell());
+        }
 
         Ok(self)
     }
@@ -458,7 +458,6 @@ impl Chain {
 
             tx_loc_by_hash: _,
             spent_utxos: _,
-            finalized_entry_sweep: _,
             sprout_trees_by_anchor: _,
             sprout_trees_by_height: _,
             sapling_trees_by_height: _,
@@ -504,13 +503,11 @@ impl Chain {
             .remove(&height)
             .expect("the tip height indexes the prepared tip block");
         assert_eq!(
-            solved.block.header().previous_block_hash,
-            prepared.block.header().previous_block_hash,
+            solved.header.previous_block_hash, prepared.header.previous_block_hash,
             "a solved block extends the same parent as the proposal it was mined from",
         );
         assert_eq!(
-            solved.block.header().difficulty_threshold,
-            prepared.block.header().difficulty_threshold,
+            solved.header.difficulty_threshold, prepared.header.difficulty_threshold,
             "this keeps the chain's cumulative work, so the solved block must claim the \
              proposal's difficulty threshold",
         );
@@ -530,11 +527,12 @@ impl Chain {
         // The history tree leaf reads the block hash, time, and difficulty threshold, so the
         // prepared entry describes the proposal rather than the solved block. Rebuild it by
         // appending the solved block to the parent's tree, exactly as the chain update does.
+        let solved_block = solved.load_block();
         let mut history_tree = parent_history_tree.clone();
         Arc::make_mut(&mut history_tree)
             .push(
                 &self.network,
-                &solved.block,
+                &solved_block,
                 &sapling_root,
                 &orchard_root,
                 &ironwood_root,
@@ -549,7 +547,7 @@ impl Chain {
         // transactions, and its size comes out the same, because a proposal's placeholder
         // solution has the same encoded length as the solution that replaces it. Deriving it
         // again rather than carrying it over keeps that out of the reuse contract.
-        let size = solved.block.zcash_serialized_size();
+        let size = solved.serialized_size();
         // Cast is safe: a block that deserialized is far below the 2 MB block size limit, and a
         // serialized size that did not fit in a `u32` could not have been read from the network.
         let size = size as u32;
@@ -599,31 +597,8 @@ impl Chain {
 
         // Update cumulative data members.
         self.revert_chain_with(block.as_ref(), RevertPosition::Root);
-        self.sweep_finalized_entries();
 
         (block, treestate)
-    }
-
-    /// Removes finalized root blocks' entries from a few `tx_loc_by_hash` and `spent_utxos`
-    /// partitions.
-    ///
-    /// A published snapshot shares these partitions, so removing an entry copies its
-    /// partition. Sweeping a bounded number per finalized block keeps that copy small, and
-    /// visits every partition every `SHARED_MAP_PARTITIONS / FINALIZED_PARTITIONS_PER_ROOT`
-    /// finalized blocks.
-    fn sweep_finalized_entries(&mut self) {
-        let Some(root) = self.blocks.first_key_value().map(|(height, _)| *height) else {
-            // An empty chain is dropped by its caller.
-            return;
-        };
-        for _ in 0..FINALIZED_PARTITIONS_PER_ROOT {
-            let partition = self.finalized_entry_sweep;
-            self.finalized_entry_sweep = (partition + 1) % SHARED_MAP_PARTITIONS;
-            self.tx_loc_by_hash
-                .retain_partition(partition, |_, location| location.height >= root);
-            self.spent_utxos
-                .retain_partition(partition, |_, spend| spend.height >= root);
-        }
     }
 
     /// Returns the block at the provided height and all of its descendant blocks.
@@ -715,10 +690,7 @@ impl Chain {
         &self,
         hash: &transaction::Hash,
     ) -> Option<TransactionLocation> {
-        self.tx_loc_by_hash
-            .get(hash)
-            .filter(|location| self.blocks.contains_key(&location.height))
-            .copied()
+        self.tx_loc_by_hash.get(hash).copied()
     }
 
     /// Returns this chain's spend of `outpoint`, if a block in this chain spends it.
@@ -730,7 +702,6 @@ impl Chain {
     ) -> Option<&SpendingTransactionId> {
         self.spent_utxos
             .get(outpoint)
-            .filter(|spend| self.blocks.contains_key(&spend.height))
             .map(|spend| &spend.spending_transaction)
     }
 
@@ -740,13 +711,13 @@ impl Chain {
         hash: transaction::Hash,
     ) -> Option<(TransactionHandle, block::Height, DateTime<Utc>)> {
         self.transaction_location(&hash).map(|tx_loc| {
+            let block = &self.blocks[&tx_loc.height];
             (
-                self.blocks[&tx_loc.height]
-                    .block
-                    .transaction(tx_loc.index.as_usize())
+                block
+                    .load_transaction(tx_loc.index.as_usize())
                     .expect("transaction location indexes its retained block"),
                 tx_loc.height,
-                self.blocks[&tx_loc.height].block.header().time,
+                block.header.time,
             )
         })
     }
@@ -1780,8 +1751,6 @@ impl Chain {
         outpoint: &transparent::OutPoint,
     ) -> Option<&transparent::OrderedUtxo> {
         let location = self.tx_loc_by_hash.get(&outpoint.hash)?;
-        // A location without a block is a finalized entry waiting for a sweep, as in
-        // `transaction_location`. Reading the block checks that with the same lookup.
         self.blocks.get(&location.height)?.new_outputs.get(outpoint)
     }
 
@@ -1802,6 +1771,35 @@ impl Chain {
 
     // Address index queries
 
+    /// Returns the transparent transfers of this chain's blocks within `heights`, with the
+    /// height of each block.
+    fn block_transfers(
+        &self,
+        heights: impl RangeBounds<Height>,
+    ) -> impl Iterator<Item = (Height, &BlockTransparentTransfers)> {
+        self.transparent_transfers_by_height
+            .range(heights)
+            .map(|(height, transfers)| {
+                let block = self
+                    .blocks
+                    .get(height)
+                    .expect("a chain adds and removes each block together with its transfers");
+                (*height, transfers.get_or_build(block, &self.network))
+            })
+    }
+
+    /// Builds the indexes that pushing a block defers, and merges the ones it adds to.
+    ///
+    /// Call this after publishing a chain. It changes no query's result, only how long later
+    /// queries take. Skips the blocks that are already indexed.
+    pub(crate) fn build_deferred_indexes(&self) {
+        self.block_transfers(..).for_each(drop);
+        rayon::join(
+            || self.tx_loc_by_hash.merge_layers(),
+            || self.spent_utxos.merge_layers(),
+        );
+    }
+
     /// Returns the transparent transfers for `addresses` in this chain's blocks within
     /// `heights`, with the height of each block.
     fn address_transfers(
@@ -1812,12 +1810,12 @@ impl Chain {
         // Each block's index is a separate map, so hash the addresses once for all of them.
         let addresses: Vec<_> = addresses.iter().copied().map(AddressKey::new).collect();
         let mut found = Vec::new();
-        for (height, transfers) in self.transparent_transfers_by_height.range(heights) {
+        for (height, transfers) in self.block_transfers(heights) {
             found.extend(
                 addresses
                     .iter()
                     .filter_map(|address| transfers.get(address))
-                    .map(|transfers| (*height, transfers)),
+                    .map(|transfers| (height, transfers)),
             );
         }
         found
@@ -1867,7 +1865,7 @@ impl Chain {
             .iter()
             .flat_map(|(height, transfers)| {
                 transfers
-                    .created(self.blocks[height].block.view())
+                    .created_from_outputs(self.blocks[height].as_ref())
                     .map(|(location, output)| (location, output.clone()))
             })
             .collect();
@@ -1929,11 +1927,11 @@ impl Chain {
         heights: impl RangeBounds<Height>,
     ) -> Vec<(Height, &AddressBlockTransfers)> {
         let mut found = Vec::new();
-        for (height, transfers) in self.transparent_transfers_by_height.range(heights) {
+        for (height, transfers) in self.block_transfers(heights) {
             found.extend(
                 keys.iter()
                     .filter_map(|key| transfers.get_pq(key))
-                    .map(|transfers| (*height, transfers)),
+                    .map(|transfers| (height, transfers)),
             );
         }
         found
@@ -1957,9 +1955,7 @@ impl Chain {
         let created_utxos = transfers
             .iter()
             .flat_map(|(height, transfers)| {
-                transfers
-                    .created_pq(self.blocks[height].block.view())
-                    .map(|(location, output)| (location, *output))
+                transfers.created_pq_from_outputs(self.blocks[height].as_ref())
             })
             .collect();
 
@@ -2027,6 +2023,7 @@ impl Chain {
         contextually_valid: &ContextuallyVerifiedBlock,
     ) -> Result<(), ValidateContextError> {
         let height = contextually_valid.height;
+        let block = contextually_valid.load_block();
 
         // Prepare data for parallel execution
         let mut nct = NoteCommitmentTrees {
@@ -2039,39 +2036,41 @@ impl Chain {
             ironwood_subtree: self.ironwood_subtree_for_tip(),
         };
 
-        let mut tree_result = None;
-        let mut partial_result = None;
+        if contextually_valid.shielded_nullifiers.has_shielded_data {
+            let mut tree_result = None;
+            let mut partial_result = None;
 
-        // Run 4 tasks in parallel:
-        // - sprout, sapling, orchard, and Ironwood tree updates and root calculations
-        // - the rest of the Chain updates
-        rayon::in_place_scope_fifo(|scope| {
-            // Spawn the other chain updates before updating the trees on this thread. The trees
-            // run to completion here, so spawning afterwards would run the two in sequence.
-            scope.spawn_fifo(|_scope| {
-                partial_result =
-                    Some(self.update_chain_tip_with_block_except_trees(contextually_valid));
+            // Run 4 tasks in parallel:
+            // - sprout, sapling, orchard, and Ironwood tree updates and root calculations
+            // - the rest of the Chain updates
+            rayon::in_place_scope_fifo(|scope| {
+                // Spawn the other chain updates before updating the trees on this thread. The trees
+                // run to completion here, so spawning afterwards would run the two in sequence.
+                scope.spawn_fifo(|_scope| {
+                    partial_result = Some(
+                        self.update_chain_tip_with_block_except_trees(contextually_valid, &block),
+                    );
+                });
+
+                // Spawns a separate rayon task for each note commitment tree
+                tree_result = Some(update_note_commitment_trees(&mut nct, &block));
             });
 
-            // Spawns a separate rayon task for each note commitment tree
-            tree_result = Some(update_note_commitment_trees(
-                &mut nct,
-                &contextually_valid.block.clone(),
-            ));
-        });
-
-        tree_result.expect("scope has already finished")?;
-        partial_result.expect("scope has already finished")?;
+            tree_result.expect("scope has already finished")?;
+            partial_result.expect("scope has already finished")?;
+        } else {
+            // A block without shielded data has no note commitments, so updating the trees would
+            // scan every transaction and leave `nct` unchanged.
+            self.update_chain_tip_with_block_except_trees(contextually_valid, &block)?;
+        }
 
         // Update the note commitment trees in the chain.
         self.add_sprout_tree_and_anchor(height, nct.sprout);
         self.add_sapling_tree_and_anchor(height, nct.sapling);
         self.add_orchard_tree_and_anchor(height, nct.orchard);
         self.add_ironwood_tree_and_anchor(height, nct.ironwood);
-        self.orchard_recovery_trees
-            .add_block(height, &contextually_valid.block);
-        self.ironwood_recovery_trees
-            .add_block(height, &contextually_valid.block);
+        self.orchard_recovery_trees.add_block(height, &block);
+        self.ironwood_recovery_trees.add_block(height, &block);
 
         if let Some(subtree) = nct.sapling_subtree {
             self.sapling_subtrees
@@ -2096,7 +2095,7 @@ impl Chain {
         history_tree_mut
             .push(
                 &self.network,
-                &contextually_valid.block,
+                &block,
                 &sapling_root,
                 &orchard_root,
                 &ironwood_root,
@@ -2113,24 +2112,23 @@ impl Chain {
     ///
     /// Used to implement `update_chain_tip_with::<ContextuallyVerifiedBlock>`.
     #[instrument(
-        skip(self, contextually_valid),
+        skip(self, contextually_valid, block),
         fields(height = ?contextually_valid.height, hash = %contextually_valid.hash)
     )]
     #[allow(clippy::unwrap_in_result)]
     fn update_chain_tip_with_block_except_trees(
         &mut self,
         contextually_valid: &ContextuallyVerifiedBlock,
+        block: &BlockRef,
     ) -> Result<(), ValidateContextError> {
-        let (block, hash, height, transaction_hashes, chain_value_pool_change) = (
-            contextually_valid.block.view(),
+        let (hash, height, chain_value_pool_change) = (
             contextually_valid.hash,
             contextually_valid.height,
-            &contextually_valid.transaction_hashes,
             &contextually_valid.chain_value_pool_change,
         );
 
-        let block_work = block
-            .header()
+        let block_work = contextually_valid
+            .header
             .difficulty_threshold
             .to_work()
             .expect("work has already been validated");
@@ -2151,62 +2149,110 @@ impl Chain {
         // add work to partial cumulative work
         self.partial_cumulative_work = partial_cumulative_work;
 
-        // for each transaction in block
-        for (transaction_index, (transaction, transaction_hash)) in block
-            .transactions()
-            .zip(transaction_hashes.iter().cloned())
-            .enumerate()
-        {
-            // Shielded-data updates run before the transparent updates and
-            // the `tx_loc_by_hash` insert so that a duplicate transaction
-            // (same hash → same nullifiers) is rejected with a clean
-            // `Duplicate{Sprout|Sapling|Orchard|Ironwood}Nullifier` error by
-            // the nullifier insertion helpers before reaching the
-            // defense-in-depth assertions on `tx_loc_by_hash` and
-            // `spent_utxos` below.
-            {
-                #[cfg(not(feature = "indexer"))]
-                let transaction_hash = ();
+        // Index the transactions and their spends while this thread updates the shielded data.
+        // The indexes are separate from the shielded data, so take them out of the chain.
+        let mut tx_loc_by_hash = mem::take(&mut self.tx_loc_by_hash);
+        let mut spent_utxos = mem::take(&mut self.spent_utxos);
+        let (shielded_result, (transactions_are_unique, spends_are_unique)) = rayon::join(
+            || {
+                if contextually_valid.shielded_nullifiers.has_shielded_data {
+                    self.update_chain_tip_with_shielded_data(contextually_valid, block)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                rayon::join(
+                    || tx_loc_by_hash.add_block(height, transaction_locations(contextually_valid)),
+                    || spent_utxos.add_block(height, chain_spends(contextually_valid, block)),
+                )
+            },
+        );
+        self.tx_loc_by_hash = tx_loc_by_hash;
+        self.spent_utxos = spent_utxos;
 
-                self.update_chain_tip_with(&(transaction, &transaction_hash))?;
-            }
-
-            // add key `transaction.hash` and value `(height, tx_index)` to `tx_loc_by_hash`
-            let transaction_location = TransactionLocation::from_usize(height, transaction_index);
-            let prior_location = self
-                .tx_loc_by_hash
-                .insert(transaction_hash, transaction_location);
-            // Only entries below the root are finalized residue. Entries from
-            // earlier in this block are not in `blocks` yet, but are duplicates.
-            assert!(
-                prior_location.is_none_or(|prior| {
-                    prior.height
-                        < self
-                            .blocks
-                            .first_key_value()
-                            .map_or(height, |(root, _)| *root)
-                }),
-                "transactions must be unique within a single chain"
-            );
-
-            // index the utxos this consumed, legacy and PQ
-            self.update_chain_tip_with(&(transaction, &transaction_hash, height))?;
-        }
+        // A repeated transaction with shielded data repeats its nullifiers, so return its
+        // `Duplicate{Sprout|Sapling|Orchard|Ironwood}Nullifier` error before reaching the
+        // defense-in-depth assertions below.
+        shielded_result?;
+        assert!(
+            transactions_are_unique,
+            "transactions must be unique within a single chain"
+        );
+        assert!(
+            spends_are_unique,
+            "unexpected duplicate spent output: should be checked earlier"
+        );
 
         if !self.skips_transparent_address_index {
-            let transfers = BlockTransparentTransfers::new(contextually_valid, &self.network);
-            if !transfers.is_empty() {
-                self.transparent_transfers_by_height
-                    .insert(height, Arc::new(transfers));
-            }
+            self.transparent_transfers_by_height
+                .insert(height, Arc::default());
         }
 
         // update the chain value pool balances
-        let size = block.zcash_serialized_size();
+        let size = contextually_valid.serialized_size();
         self.update_chain_tip_with(&(*chain_value_pool_change, height, size))?;
 
         Ok(())
     }
+
+    /// Adds the nullifiers of the `contextually_valid` block to the chain.
+    fn update_chain_tip_with_shielded_data(
+        &mut self,
+        contextually_valid: &ContextuallyVerifiedBlock,
+        block: &BlockRef,
+    ) -> Result<(), ValidateContextError> {
+        for (transaction, transaction_hash) in block
+            .transactions()
+            .zip(contextually_valid.transaction_hashes.iter())
+        {
+            #[cfg(not(feature = "indexer"))]
+            let (transaction_hash, _) = (&(), transaction_hash);
+
+            self.update_chain_tip_with(&(transaction, transaction_hash))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Returns the location of every transaction in `block`, by transaction hash.
+fn transaction_locations(
+    block: &ContextuallyVerifiedBlock,
+) -> Vec<(transaction::Hash, TransactionLocation)> {
+    block
+        .transaction_hashes
+        .iter()
+        .enumerate()
+        .map(|(index, hash)| (*hash, TransactionLocation::from_usize(block.height, index)))
+        .collect()
+}
+
+/// Returns the transparent coins that `block` spends, legacy and PQ.
+fn chain_spends(
+    contextually_valid: &ContextuallyVerifiedBlock,
+    block: &BlockRef,
+) -> Vec<(transparent::OutPoint, ChainSpend)> {
+    contextually_valid
+        .transaction_hashes
+        .par_iter()
+        .enumerate()
+        .with_min_len(check::utxo::TRANSACTIONS_PER_TASK)
+        .flat_map_iter(|(index, _hash)| {
+            let spend = ChainSpend {
+                height: contextually_valid.height,
+                #[cfg(feature = "indexer")]
+                spending_transaction: *_hash,
+                #[cfg(not(feature = "indexer"))]
+                spending_transaction: (),
+            };
+            block
+                .transaction_at(index)
+                .expect("a verified block has one hash for each transaction")
+                .spent_outpoints()
+                .map(move |outpoint| (outpoint, spend.clone()))
+        })
+        .collect()
 }
 
 impl Deref for Chain {
@@ -2300,18 +2346,24 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         contextually_valid: &ContextuallyVerifiedBlock,
         position: RevertPosition,
     ) {
-        let (block, hash, height, transaction_hashes, chain_value_pool_change) = (
-            contextually_valid.block.view(),
+        let (hash, height, chain_value_pool_change) = (
             contextually_valid.hash,
             contextually_valid.height,
-            &contextually_valid.transaction_hashes,
             &contextually_valid.chain_value_pool_change,
         );
 
-        // A finalized root's transparent entries stay until `sweep_finalized_entries`, so
-        // reverting a large root doesn't copy every partition of every chain sharing it.
-        let reverts_transparent_indexes = position == RevertPosition::Tip;
-
+        match position {
+            RevertPosition::Root => {
+                let new_root = (height + 1).expect("a finalized block is below the maximum height");
+                self.tx_loc_by_hash.remove_below(new_root);
+                self.spent_utxos.remove_below(new_root);
+            }
+            RevertPosition::Tip => {
+                let new_tip = (height - 1).expect("a chain's tip is above the genesis block");
+                self.tx_loc_by_hash.remove_above(new_tip);
+                self.spent_utxos.remove_above(new_tip);
+            }
+        }
         self.transparent_transfers_by_height.remove(&height);
 
         // remove the blocks hash from `height_by_hash`
@@ -2322,33 +2374,38 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
 
         // TODO: move this to a Work or block header UpdateWith.revert...()?
         // remove work from partial_cumulative_work
-        let block_work = block
-            .header()
+        let block_work = contextually_valid
+            .header
             .difficulty_threshold
             .to_work()
             .expect("work has already been validated");
         self.partial_cumulative_work -= block_work;
 
-        // for each transaction in block
-        for (transaction, transaction_hash) in block.transactions().zip(transaction_hashes.iter()) {
-            if reverts_transparent_indexes {
-                // reset the utxos this consumed, legacy and PQ
-                self.revert_chain_with(&(transaction, transaction_hash, height), position);
-
-                // TODO: move this to the history tree UpdateWith.revert...()?
-                // remove `transaction.hash` from `tx_loc_by_hash`
-                assert!(
-                    self.tx_loc_by_hash.remove(transaction_hash).is_some(),
-                    "transactions must be present if block was added to chain"
-                );
-            }
-
-            // remove the shielded data
-
-            #[cfg(not(feature = "indexer"))]
-            let transaction_hash = &();
-
-            self.revert_chain_with(&(transaction, transaction_hash), position);
+        // The cached nullifiers avoid a disk read when the block's body is spilled.
+        let nullifiers = &contextually_valid.shielded_nullifiers;
+        if !nullifiers.sprout.is_empty() {
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.sprout_nullifiers,
+                nullifiers.sprout.iter(),
+            );
+        }
+        if !nullifiers.sapling.is_empty() {
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.sapling_nullifiers,
+                nullifiers.sapling.iter(),
+            );
+        }
+        if !nullifiers.orchard.is_empty() {
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.orchard_nullifiers,
+                nullifiers.orchard.iter(),
+            );
+        }
+        if !nullifiers.ironwood.is_empty() {
+            check::nullifier::remove_from_non_finalized_chain(
+                &mut self.ironwood_nullifiers,
+                nullifiers.ironwood.iter(),
+            );
         }
 
         // TODO: move these to the shielded UpdateWith.revert...()?
@@ -2376,75 +2433,6 @@ pub(crate) struct ChainSpend {
 
     /// The spending transaction, if the `indexer` feature tracks it.
     spending_transaction: SpendingTransactionId,
-}
-
-// Spent transparent coins, legacy and PQ
-impl
-    UpdateWith<(
-        // A transaction in this block, whose spent outpoints these are
-        &transaction::Transaction,
-        // The hash of the transaction that the inputs are from
-        // (not the transaction the spent output was created by)
-        &transaction::Hash,
-        // The height of this block
-        Height,
-    )> for Chain
-{
-    fn update_chain_tip_with(
-        &mut self,
-        &(spending_tx, spending_tx_hash, height): &(
-            &transaction::Transaction,
-            &transaction::Hash,
-            Height,
-        ),
-    ) -> Result<(), ValidateContextError> {
-        #[cfg(not(feature = "indexer"))]
-        let _ = spending_tx_hash;
-
-        for spent_outpoint in spending_tx.spent_outpoints() {
-            let spend = ChainSpend {
-                height,
-                #[cfg(feature = "indexer")]
-                spending_transaction: *spending_tx_hash,
-                #[cfg(not(feature = "indexer"))]
-                spending_transaction: (),
-            };
-
-            // Index the spent outpoint in the chain
-            let prior_spend = self.spent_utxos.insert(spent_outpoint, spend);
-            assert!(
-                prior_spend.is_none_or(|prior| {
-                    prior.height
-                        < self
-                            .blocks
-                            .first_key_value()
-                            .map_or(height, |(root, _)| *root)
-                }),
-                "unexpected duplicate spent output: should be checked earlier"
-            );
-        }
-
-        Ok(())
-    }
-
-    fn revert_chain_with(
-        &mut self,
-        &(spending_tx, _spending_tx_hash, _height): &(
-            &transaction::Transaction,
-            &transaction::Hash,
-            Height,
-        ),
-        _position: RevertPosition,
-    ) {
-        for spent_outpoint in spending_tx.spent_outpoints() {
-            // Revert the spent outpoint in the chain
-            let was_spent_outpoint_removed = self.spent_utxos.remove(&spent_outpoint).is_some();
-            assert!(
-                was_spent_outpoint_removed,
-                "spent_utxos must be present if block was added to chain"
-            );
-        }
-    }
 }
 
 // Finalized storage and both directions of a fork use the same spend iterators.

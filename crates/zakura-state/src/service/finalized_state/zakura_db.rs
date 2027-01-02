@@ -95,6 +95,10 @@ struct ReadCapacity {
     /// Admission reserved for bounded chain-tip and depth queries.
     control_workers: crate::request::ReadWorkerPool,
 
+    /// Admission for block verification's parent input checks.
+    block_workers: crate::request::ReadWorkerPool,
+    serving_workers: crate::request::ReadWorkerPool,
+
     /// Retained bytes of disk results until their final holders drop them.
     memory: ReadMemoryBudget,
 
@@ -108,10 +112,14 @@ struct ReadCapacity {
 impl ReadCapacity {
     fn new(config: &Config) -> Self {
         Self {
-            workers: crate::request::ReadWorkerPool::new(usize::from(
-                config.read_concurrency_limit.get(),
-            )),
+            workers: crate::request::ReadWorkerPool::new(config.general_read_worker_count()),
             control_workers: crate::request::ReadWorkerPool::new(
+                crate::constants::CONTROL_READ_CONCURRENCY,
+            ),
+            serving_workers: crate::request::ReadWorkerPool::new(
+                config.serving_read_worker_count(),
+            ),
+            block_workers: crate::request::ReadWorkerPool::new(
                 crate::constants::CONTROL_READ_CONCURRENCY,
             ),
             memory: ReadMemoryBudget::new(config.read_result_byte_limit()),
@@ -411,6 +419,16 @@ impl ZakuraDb {
     /// Return the admission pool that bulk reads cannot occupy.
     pub(crate) fn control_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
         self.read_capacity.control_workers.clone()
+    }
+
+    /// Keep peer range reads separate from validation and mempool reads.
+    pub(crate) fn serving_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
+        self.read_capacity.serving_workers.clone()
+    }
+
+    /// Reserve workers for block verification.
+    pub(crate) fn block_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
+        self.read_capacity.block_workers.clone()
     }
 
     /// Publish the read memory budget's retained bytes and refused reservations,

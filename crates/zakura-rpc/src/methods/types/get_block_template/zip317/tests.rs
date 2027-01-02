@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_in_result)]
 
+use std::sync::Arc;
+
 use zcash_transparent::address::TransparentAddress;
 
 use zakura_chain::{
@@ -63,8 +65,18 @@ fn with_serialized_size(
 fn reserves_network_specific_header_and_transaction_count_sizes() {
     let regtest = Network::new_regtest(Default::default());
 
-    assert_eq!(block_template_overhead_bytes(&Network::Mainnet), 1_490);
-    assert_eq!(block_template_overhead_bytes(&regtest), 180);
+    use zakura_chain::serialization::TrustedPreallocate;
+    // A transaction count above 65,535 needs a five-byte CompactSize prefix.
+    let prefix = if transaction::Transaction::max_allocation() > u64::from(u16::MAX) {
+        5
+    } else {
+        3
+    };
+    assert_eq!(
+        block_template_overhead_bytes(&Network::Mainnet),
+        1_487 + prefix
+    );
+    assert_eq!(block_template_overhead_bytes(&regtest), 177 + prefix);
 }
 
 #[test]
@@ -96,7 +108,7 @@ fn selects_transaction_at_400_zatoshis_per_action() {
         Height(1_000_000),
         &miner_params,
         None,
-        vec![verified_tx],
+        vec![Arc::new(verified_tx)],
         TransactionDependencies::default(),
         None,
     )
@@ -161,7 +173,7 @@ fn reserves_serialized_block_and_pool_tag_overhead() {
             height,
             &miner_params,
             None,
-            vec![transaction],
+            vec![Arc::new(transaction)],
             TransactionDependencies::default(),
             None,
         )
@@ -202,7 +214,7 @@ fn excludes_tx_with_unselected_dependencies() {
                 [0x7e; 20]
             ))),
             None,
-            vec![unmined_tx],
+            vec![Arc::new(unmined_tx)],
             mempool_tx_deps,
             None,
         )
@@ -246,7 +258,7 @@ fn includes_tx_with_selected_dependencies() {
             [0x7e; 20],
         ))),
         None,
-        unmined_txs.clone(),
+        unmined_txs.iter().cloned().map(Arc::new).collect(),
         mempool_tx_deps.clone(),
         None,
     )
@@ -651,7 +663,10 @@ fn reserves_exact_46_bytes_for_bpv1_coinbase_null_data_at_block_limit() {
         height,
         &miner_params,
         None,
-        vec![with_serialized_size(base_tx.clone(), max_tx_with_bpv1)],
+        vec![Arc::new(with_serialized_size(
+            base_tx.clone(),
+            max_tx_with_bpv1,
+        ))],
         TransactionDependencies::default(),
         Some(BPV1_COMMITMENT_NULL_DATA_LEN),
     )
@@ -667,7 +682,10 @@ fn reserves_exact_46_bytes_for_bpv1_coinbase_null_data_at_block_limit() {
         height,
         &miner_params,
         None,
-        vec![with_serialized_size(base_tx, max_tx_with_bpv1 + 1)],
+        vec![Arc::new(with_serialized_size(
+            base_tx,
+            max_tx_with_bpv1 + 1,
+        ))],
         TransactionDependencies::default(),
         Some(BPV1_COMMITMENT_NULL_DATA_LEN),
     )
@@ -728,9 +746,9 @@ fn excludes_txs_in_frozen_pools() {
             &miner_params,
             None,
             vec![
-                sapling_tx.clone(),
-                independent_tx.clone(),
-                dependent_tx.clone(),
+                Arc::new(sapling_tx.clone()),
+                Arc::new(independent_tx.clone()),
+                Arc::new(dependent_tx.clone()),
             ],
             mempool_tx_deps.clone(),
             None,
@@ -852,12 +870,12 @@ fn check_recovery_selection(pool: ShieldedPool) {
                 [0x7e; 20],
             ))),
             needs_nu9.then(Amount::zero),
-            all.map(Clone::clone).to_vec(),
+            all.into_iter().cloned().map(Arc::new).collect(),
             mempool_tx_deps.clone(),
             None,
         )
         .expect("the transparent coinbase is valid");
-        let selected: Vec<_> = selected.iter().map(|(_, tx)| tx).collect();
+        let selected: Vec<_> = selected.iter().map(|(_, tx)| tx.as_ref()).collect();
         ids(&selected)
     };
 
@@ -959,7 +977,7 @@ fn recovery_snapshot_waits_for_both_nu9_and_recovery() {
                 Height(100),
                 &miner,
                 Some(Amount::zero()),
-                vec![payment.clone()],
+                vec![Arc::new(payment.clone())],
                 TransactionDependencies::default(),
                 None,
             )

@@ -1159,7 +1159,7 @@ fn holder_rotation_preserves_reply_priority() {
 #[test]
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
-    check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
+    check_layout_carries_family::<Bpv1Message>(&super::wire::W2_STREAMS);
 }
 
 /// The control stream outranks the data stream (spec: "The control stream
@@ -1174,7 +1174,8 @@ fn bpv1_streams_outrank_the_other_services() {
         block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
         tx_relay::wire::TX_RELAY_STREAMS,
     };
-    let [control, data] = BPV1_STREAMS;
+    let [control, data, metadata] = BPV1_STREAMS;
+    assert_eq!(data.priority, metadata.priority);
     assert!(control.priority > data.priority);
     let header_sync = CommonMessage::LAYOUT[0].priority;
     assert!(data.priority > header_sync);

@@ -1347,14 +1347,14 @@ fn legacy_sigop_script(count: u32) -> transparent::Script {
     transparent::Script::new(&bytes)
 }
 
-/// Exercises the 20,000 block sigop limit end-to-end through `SemanticBlockVerifier`
+/// Exercises the configured block sigop limit end-to-end through `SemanticBlockVerifier`
 /// (`Request::CheckProposal`) and the real `transaction::Verifier` with real signed Bonsai PQ
-/// inputs: 1-of-1, 2-of-2, and 3-of-3 spends crossing 19,999 / 20,000 / 20,001; a 1-of-3
+/// inputs: 1-of-1, 2-of-2, and 3-of-3 spends crossing the limit; a 1-of-3
 /// threshold input (budget 1 -> count 1); and a 25-opcode PQ script capped at 20 checks.
 ///
 /// Properties: N-T4, PP-91, PP-92.
 #[tokio::test]
-async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_20001() {
+async fn block_proposal_sigop_limit_counts_real_pq_inputs() {
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
 
     let _init_guard = zakura_test::init();
@@ -1437,8 +1437,16 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
         }
     };
 
-    // 1. 1-of-1, 2-of-2, and 3-of-3 real Bonsai spends paired with 19,998 legacy sigops:
-    //    totals 19,999 (accept), 20,000 (accept), and 20,001 (reject).
+    const LIMIT: u32 = crate::block::MAX_BLOCK_SIGOPS;
+    const OVER: u32 = LIMIT + 1;
+    if zakura_chain::block::MAX_BLOCK_BYTES == 256_000_000 {
+        assert_eq!(LIMIT, 32_768);
+        check_case(single_body.clone(), 1, 0, 32_038, 1)
+            .await
+            .expect("the private 256 MB profile accepts 32,039 signature operations");
+    } else {
+        assert_eq!(LIMIT, 20_000);
+    }
     let pk_push = push(&key.public_key());
     let mut body_2_of_2 = pk_push.clone();
     body_2_of_2.push(OP_CHECKPQSIGVERIFY);
@@ -1449,39 +1457,39 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
     body_3_of_3.push(OP_CHECKPQSIGVERIFY);
     body_3_of_3.extend_from_slice(&body_2_of_2);
 
-    check_case(single_body.clone(), 1, 0, 19_998, 1)
+    check_case(single_body.clone(), 1, 0, LIMIT - 2, 1)
         .await
-        .expect("19,998 legacy + 1 PQ = 19,999 sigops must pass");
-    check_case(Code(body_2_of_2), 2, 0, 19_998, 2)
+        .expect("the configured sigop limit permits this spend");
+    check_case(Code(body_2_of_2), 2, 0, LIMIT - 2, 2)
         .await
-        .expect("19,998 legacy + 2 PQ = 20,000 sigops must pass");
-    let over_3 = check_case(Code(body_3_of_3), 3, 0, 19_998, 3).await;
+        .expect("the configured sigop limit permits this spend");
+    let over_3 = check_case(Code(body_3_of_3), 3, 0, LIMIT - 2, 3).await;
     assert!(
         matches!(
             over_3,
             Err(VerifyBlockError::Block {
-                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: OVER, .. }
             })
         ),
-        "19,998 legacy + 3 PQ = 20,001 sigops must reject: {over_3:?}"
+        "one sigop over the configured limit must fail: {over_3:?}"
     );
 
     // 2. Threshold 1-of-3 PQ input: 3 OP_CHECKPQSIG opcodes in the body, 1 real Bonsai signature
     //    -> CheckBudget = 1 -> counted as min(3, 1) = 1 sigop.
     let mut threshold_1_of_3 = vec![0x00, 0x63, OP_CHECKPQSIG, OP_CHECKPQSIG, 0x68];
     threshold_1_of_3.extend_from_slice(&single_body.0);
-    check_case(Code(threshold_1_of_3.clone()), 1, 0, 19_999, 1)
+    check_case(Code(threshold_1_of_3.clone()), 1, 0, LIMIT - 1, 1)
         .await
-        .expect("19,999 legacy + 1-of-3 PQ (1 check) = 20,000 sigops must pass");
-    let over_threshold = check_case(Code(threshold_1_of_3), 1, 0, 20_000, 1).await;
+        .expect("the configured sigop limit permits this spend");
+    let over_threshold = check_case(Code(threshold_1_of_3), 1, 0, LIMIT, 1).await;
     assert!(
         matches!(
             over_threshold,
             Err(VerifyBlockError::Block {
-                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: OVER, .. }
             })
         ),
-        "20,000 legacy + 1-of-3 PQ (1 check) = 20,001 sigops must reject: {over_threshold:?}"
+        "one sigop over the configured limit must fail: {over_threshold:?}"
     );
 
     // 3. 25 OP_CHECKPQSIG opcodes with budget 20 (1 real signature + 19 max-size filler pushes
@@ -1492,18 +1500,18 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
     body_25_ops.extend(std::iter::repeat_n(OP_CHECKPQSIG, 24));
     body_25_ops.push(0x68); // OP_ENDIF
     body_25_ops.extend_from_slice(&single_body.0);
-    check_case(Code(body_25_ops.clone()), 1, 19, 19_980, 20)
+    check_case(Code(body_25_ops.clone()), 1, 19, LIMIT - 20, 20)
         .await
-        .expect("19,980 legacy + 25-opcode PQ capped at 20 = 20,000 sigops must pass");
-    let over_cap = check_case(Code(body_25_ops), 1, 19, 19_981, 20).await;
+        .expect("the configured sigop limit permits this spend");
+    let over_cap = check_case(Code(body_25_ops), 1, 19, LIMIT - 19, 20).await;
     assert!(
         matches!(
             over_cap,
             Err(VerifyBlockError::Block {
-                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: OVER, .. }
             })
         ),
-        "19,981 legacy + 25-opcode PQ capped at 20 = 20,001 sigops must reject: {over_cap:?}"
+        "one sigop over the configured limit must fail: {over_cap:?}"
     );
 }
 

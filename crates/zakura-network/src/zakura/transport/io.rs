@@ -11,14 +11,67 @@
 //! After an application receiver closes, incoming frames still pass transport
 //! checks and are discarded until the session retires.
 
+use bytes::Bytes;
 use zakura_rt::sync::mpsc;
 
 use super::{
     lifetime::{frame_wire_bytes, FrameGate, FrameGrant},
     Frame,
 };
-use crate::zakura::regulation::{PrecheckSlot, ResponsePrecheck, SlotBudget, SlotPermit};
+use crate::zakura::{
+    handshake::FRAME_HEADER_BYTES,
+    regulation::{PrecheckSlot, ResponsePrecheck, SlotBudget, SlotPermit},
+};
 use std::sync::{Arc, OnceLock};
+
+/// A pre-encoded complete wire frame (8-byte Zakura header + payload) backed
+/// by reference-counted [`Bytes`] so fanning one frame out to many peers does
+/// zero allocations and zero copies.
+#[derive(Clone, Debug)]
+pub(crate) struct PreEncodedFrame {
+    pub(crate) bytes: Bytes,
+    pub(crate) message_type: u16,
+    pub(crate) payload_len: usize,
+}
+
+/// Either an unencoded [`Frame`] or a shared [`PreEncodedFrame`].
+#[derive(Clone, Debug)]
+pub(crate) enum OutboundFrame {
+    Frame(Frame),
+    PreEncoded(PreEncodedFrame),
+}
+
+impl OutboundFrame {
+    pub(crate) fn payload_len(&self) -> usize {
+        match self {
+            Self::Frame(frame) => frame.payload.len(),
+            Self::PreEncoded(pre) => pre.payload_len,
+        }
+    }
+
+    fn into_frame(self) -> Frame {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::PreEncoded(pre) => {
+                let flags = if pre.bytes.len() >= 4 {
+                    u16::from_le_bytes([pre.bytes[2], pre.bytes[3]])
+                } else {
+                    0
+                };
+                let payload = pre
+                    .bytes
+                    .get(FRAME_HEADER_BYTES..)
+                    .unwrap_or_default()
+                    .to_vec();
+                Frame {
+                    message_type: pre.message_type,
+                    flags,
+                    payload,
+                }
+            }
+        }
+    }
+}
 
 /// Why a persistent stream ended before local cancellation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -351,7 +404,19 @@ impl FramedSend {
         frame: Frame,
     ) -> impl std::future::Future<Output = Result<(), mpsc::error::SendError<Frame>>> + Send + '_
     {
-        let bytes = frame_wire_bytes(frame.payload.len());
+        let fut = self.queue_outbound(OutboundFrame::Frame(frame));
+        async move {
+            fut.await
+                .map_err(|error| mpsc::error::SendError(error.0.into_frame()))
+        }
+    }
+
+    fn queue_outbound(
+        &self,
+        frame: OutboundFrame,
+    ) -> impl std::future::Future<Output = Result<(), mpsc::error::SendError<OutboundFrame>>> + Send + '_
+    {
+        let bytes = frame_wire_bytes(frame.payload_len());
         let admitted = self.output.as_ref().and_then(|gate| gate.try_admit(bytes));
         async move {
             let queue = &self.queue;
@@ -371,13 +436,29 @@ impl FramedSend {
             };
             queue
                 .frames
-                .send(QueuedFrame::plain(frame, output, slot))
-                .map_err(|error| mpsc::error::SendError(error.0.into_parts().0))
+                .send(QueuedFrame::plain_outbound(frame, output, slot))
+                .map_err(|error| mpsc::error::SendError(error.0.frame))
         }
     }
 
     /// Try to queue a frame without waiting for capacity.
     pub fn try_send(&self, frame: Frame) -> Result<(), mpsc::error::TrySendError<Frame>> {
+        self.try_send_outbound(OutboundFrame::Frame(frame))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(f) => {
+                    mpsc::error::TrySendError::Full(f.into_frame())
+                }
+                mpsc::error::TrySendError::Closed(f) => {
+                    mpsc::error::TrySendError::Closed(f.into_frame())
+                }
+            })
+    }
+
+    /// Try to queue an unencoded or pre-encoded frame without waiting.
+    pub(crate) fn try_send_outbound(
+        &self,
+        frame: OutboundFrame,
+    ) -> Result<(), mpsc::error::TrySendError<OutboundFrame>> {
         let queue = &self.queue;
         let slot = match queue.try_slot() {
             Ok(slot) => slot,
@@ -390,15 +471,15 @@ impl FramedSend {
         };
         let output = match &self.output {
             None => None,
-            Some(gate) => match gate.try_admit(frame_wire_bytes(frame.payload.len())) {
+            Some(gate) => match gate.try_admit(frame_wire_bytes(frame.payload_len())) {
                 Some(grant) => Some(grant),
                 None => return Err(mpsc::error::TrySendError::Full(frame)),
             },
         };
         queue
             .frames
-            .send(QueuedFrame::plain(frame, output, slot))
-            .map_err(|error| mpsc::error::TrySendError::Closed(error.0.into_parts().0))
+            .send(QueuedFrame::plain_outbound(frame, output, slot))
+            .map_err(|error| mpsc::error::TrySendError::Closed(error.0.frame))
     }
 
     /// Reserve queue space before encoding a response or sharing its ownership.
@@ -523,7 +604,7 @@ impl GuardedFrameSlot<'_> {
             return false;
         }
         let sent = self.sender.send(QueuedFrame {
-            frame,
+            frame: OutboundFrame::Frame(frame),
             owner: FrameOwner::Claim(claim),
             queue_slot: Some(self.slot),
         });
@@ -542,8 +623,15 @@ impl ResponseFrameSlot<'_> {
     /// Sends `frame` as [`GuardedFrameSlot::send`] does, with the response
     /// permit held by its guard.
     pub(crate) fn send(self, frame: Frame, guard: FrameGuard) -> Queued {
-        self.slot
-            .send(frame, FrameGuard::new(Arc::new((guard, self.response))))
+        self.send_outbound(OutboundFrame::Frame(frame), guard)
+    }
+
+    pub(crate) fn send_outbound(self, frame: OutboundFrame, guard: FrameGuard) -> Queued {
+        queued(self.slot.sender.send(QueuedFrame {
+            frame,
+            owner: FrameOwner::Guard(FrameGuard::new(Arc::new((guard, self.response)))),
+            queue_slot: Some(self.slot.slot),
+        }))
     }
 }
 
@@ -588,6 +676,7 @@ enum FrameOwner {
     /// an output gate.
     Output { _grant: Option<FrameGrant> },
     /// Another owner's capacity funds this frame until its write ends.
+    #[allow(dead_code)]
     Guard(FrameGuard),
     /// This request's owner claims it before its first byte.
     Claim(Arc<dyn FrameWriteClaim>),
@@ -596,7 +685,7 @@ enum FrameOwner {
 /// Frame plus the ownership retained through its transport write.
 #[derive(Debug)]
 pub(crate) struct QueuedFrame {
-    frame: Frame,
+    frame: OutboundFrame,
     owner: FrameOwner,
     /// This frame's place in the queue, which ends when the receiver dequeues
     /// it. A terminal frame's exchange slot funds its place instead.
@@ -612,10 +701,14 @@ impl QueuedFrame {
             }
             claim.written();
         }
-        Some(self.frame)
+        Some(self.frame.into_frame())
     }
 
-    fn plain(frame: Frame, output: Option<FrameGrant>, queue_slot: SlotPermit) -> Self {
+    fn plain_outbound(
+        frame: OutboundFrame,
+        output: Option<FrameGrant>,
+        queue_slot: SlotPermit,
+    ) -> Self {
         Self {
             frame,
             owner: FrameOwner::Output { _grant: output },
@@ -625,19 +718,20 @@ impl QueuedFrame {
 
     fn guarded(frame: Frame, guard: FrameGuard, queue_slot: Option<SlotPermit>) -> Self {
         Self {
-            frame,
+            frame: OutboundFrame::Frame(frame),
             owner: FrameOwner::Guard(guard),
             queue_slot,
         }
     }
 
     /// Split the frame from its guard while retaining both in the caller.
+    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (Frame, Option<FrameGuard>) {
         let guard = match self.owner {
             FrameOwner::Guard(guard) => Some(guard),
             FrameOwner::Output { .. } | FrameOwner::Claim(_) => None,
         };
-        (self.frame, guard)
+        (self.frame.into_frame(), guard)
     }
 
     /// Run the transport write while retaining this frame's guard.
@@ -656,6 +750,7 @@ impl QueuedFrame {
     /// `encode` runs before the claim, so a frame that fails to encode starts
     /// nothing: its exchange stays unstarted, and retiring its session leaves
     /// the connection up.
+    #[cfg(test)]
     pub(crate) async fn encode_and_write_with<P, E, Enc, F, Fut>(
         self,
         encode: Enc,
@@ -663,6 +758,22 @@ impl QueuedFrame {
     ) -> Result<(), E>
     where
         Enc: FnOnce(Frame) -> Result<P, E>,
+        F: FnOnce(P) -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        self.encode_outbound_and_write_with(|outbound| encode(outbound.into_frame()), write)
+            .await
+    }
+
+    /// Like [`Self::encode_and_write_with`], handing the caller the
+    /// [`OutboundFrame`] directly so pre-encoded frames bypass re-encoding.
+    pub(crate) async fn encode_outbound_and_write_with<P, E, Enc, F, Fut>(
+        self,
+        encode: Enc,
+        write: F,
+    ) -> Result<(), E>
+    where
+        Enc: FnOnce(OutboundFrame) -> Result<P, E>,
         F: FnOnce(P) -> Fut,
         Fut: std::future::Future<Output = Result<(), E>>,
     {
@@ -1118,12 +1229,12 @@ mod tests {
         let mut next = Box::pin(sender.send(frame(5)));
         assert!(futures::poll!(&mut next).is_pending());
         for byte in 1..=4 {
-            let queued = receiver.recv().await.unwrap();
-            assert_eq!(queued.frame, frame(byte));
-            drop(queued);
+            let (received, guard) = receiver.recv().await.unwrap().into_parts();
+            assert_eq!(received, frame(byte));
+            drop(guard);
         }
         next.await.expect("the first dequeue freed the slot");
-        assert_eq!(receiver.recv().await.unwrap().frame, frame(5));
+        assert_eq!(receiver.recv().await.unwrap().into_parts().0, frame(5));
         assert_eq!(Arc::strong_count(&owner), 1);
     }
 
@@ -1199,9 +1310,19 @@ mod tests {
         let mut next = [0u16; PRODUCERS as usize];
         while let Some(queued) = receiver.recv().await {
             assert!(budget.granted() <= capacity);
-            let producer = usize::from(queued.frame.message_type);
-            let payload = &queued.frame.payload;
-            let sequence = u16::from_le_bytes([payload[0], payload[1]]);
+            let (producer, sequence) = match &queued.frame {
+                OutboundFrame::Frame(frame) => (
+                    usize::from(frame.message_type),
+                    u16::from_le_bytes([frame.payload[0], frame.payload[1]]),
+                ),
+                OutboundFrame::PreEncoded(pre) => {
+                    let payload = &pre.bytes[FRAME_HEADER_BYTES..];
+                    (
+                        usize::from(pre.message_type),
+                        u16::from_le_bytes([payload[0], payload[1]]),
+                    )
+                }
+            };
             assert_eq!(
                 sequence, next[producer],
                 "producer {producer} kept its order"

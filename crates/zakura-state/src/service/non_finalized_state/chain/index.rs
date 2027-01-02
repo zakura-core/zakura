@@ -8,7 +8,6 @@ use std::{
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::BlockRef,
     parameters::Network,
     transparent,
 };
@@ -17,9 +16,50 @@ use crate::{
     request::ContextuallyVerifiedBlock, OutputLocation, TransactionIndex, TransactionLocation,
 };
 
+/// The transparent transfers of one non-finalized block, built the first time they are read.
+///
+/// No contextual check reads the transfers, so committing a block doesn't wait for them. The
+/// write task builds them after it publishes the block. A reader that comes first builds them
+/// itself, so no reader can observe a block without its transfers.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredTransparentTransfers(OnceLock<BlockTransparentTransfers>);
+
+impl DeferredTransparentTransfers {
+    /// Returns the transfers of `block`, building them if nothing has yet.
+    ///
+    /// Every call must supply a block with the same transactions.
+    pub(crate) fn get_or_build(
+        &self,
+        block: &ContextuallyVerifiedBlock,
+        network: &Network,
+    ) -> &BlockTransparentTransfers {
+        self.0
+            .get_or_init(|| BlockTransparentTransfers::new(block, network))
+    }
+
+    /// Returns true if nothing has read or built the transfers.
+    #[cfg(test)]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.0.get().is_none()
+    }
+}
+
+/// The blocks of a chain determine its transfers, and comparing chains compares their blocks.
+/// So transfers that nothing has built equal any others.
+impl PartialEq for DeferredTransparentTransfers {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0.get(), other.0.get()) {
+            (Some(transfers), Some(other)) => transfers == other,
+            (None, _) | (_, None) => true,
+        }
+    }
+}
+
+impl Eq for DeferredTransparentTransfers {}
+
 /// The transparent transfers of one non-finalized block, by address and by PQ key.
 ///
-/// Built once when the block is pushed. Every chain containing the block shares it, so
+/// Built once for each block. Every chain containing the block shares it, so
 /// finalizing or forking never copies another chain's address index. A reorg removes it with
 /// its block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -104,7 +144,8 @@ impl BlockTransparentTransfers {
         let mut by_address: HashMap<_, AddressBlockTransfers, _> = HashMap::default();
         let mut by_pq_key: HashMap<_, AddressBlockTransfers> = HashMap::default();
 
-        for (transaction_index, transaction) in block.block.view().transactions().enumerate() {
+        let loaded_block = block.load_block();
+        for (transaction_index, transaction) in loaded_block.view().transactions().enumerate() {
             let transaction_location =
                 TransactionLocation::from_usize(block.height, transaction_index);
 
@@ -203,11 +244,6 @@ impl BlockTransparentTransfers {
         }
     }
 
-    /// Returns true if the block has no transparent transfers to indexed addresses or PQ keys.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_address.is_empty() && self.by_pq_key.is_empty()
-    }
-
     /// Returns `address`'s transfers in this block, if it has any.
     pub(crate) fn get(&self, address: &AddressKey) -> Option<&AddressBlockTransfers> {
         self.by_address.get(address)
@@ -253,43 +289,44 @@ impl AddressBlockTransfers {
         self.received
     }
 
-    /// Returns the outputs `block` sent to the address, in block order.
-    ///
-    /// `block` must be the block this index was built from. Some of the outputs might be
-    /// spent later in the chain.
-    pub(crate) fn created<'a>(
+    /// Returns the outputs `block` sent to the address, in block order, directly from
+    /// `block.new_outputs` (zero disk I/O even when `block`'s body has been spilled).
+    pub(crate) fn created_from_outputs<'a>(
         &'a self,
-        block: &'a BlockRef,
+        block: &'a ContextuallyVerifiedBlock,
     ) -> impl Iterator<Item = (OutputLocation, &'a transparent::Output)> + 'a {
         self.created.iter().map(move |location| {
-            let transaction = block
-                .transaction_at(location.transaction_index().as_usize())
-                .expect("address index locations refer to the block's transactions");
-            let output = usize::try_from(location.output_index().index())
-                .ok()
-                .and_then(|index| transaction.outputs().get(index))
-                .expect("address index locations refer to the block's outputs");
-            (*location, output)
+            let outpoint = transparent::OutPoint {
+                hash: block.transaction_hashes[location.transaction_index().as_usize()],
+                index: location.output_index().index(),
+            };
+            let utxo = block
+                .new_outputs
+                .get(&outpoint)
+                .expect("address index locations refer to the block's created outputs");
+            (*location, &utxo.utxo.output)
         })
     }
 
-    /// Returns the PQ outputs `block` locked to the key, in block order.
-    ///
-    /// `block` must be the block this index was built from, and these must be a PQ key's
-    /// transfers. Some of the outputs might be spent later in the chain.
-    pub(crate) fn created_pq<'a>(
+    /// Returns the PQ outputs `block` locked to the key, in block order, directly from
+    /// `block.new_outputs` (zero disk I/O even when `block`'s body has been spilled).
+    pub(crate) fn created_pq_from_outputs<'a>(
         &'a self,
-        block: &'a BlockRef,
-    ) -> impl Iterator<Item = (OutputLocation, &'a transparent::PqOutput)> + 'a {
+        block: &'a ContextuallyVerifiedBlock,
+    ) -> impl Iterator<Item = (OutputLocation, transparent::PqOutput)> + 'a {
         self.created.iter().map(move |location| {
-            let transaction = block
-                .transaction_at(location.transaction_index().as_usize())
-                .expect("PQ key index locations refer to the block's transactions");
-            let output = usize::try_from(location.output_index().index())
-                .ok()
-                .and_then(|index| index.checked_sub(transaction.outputs().len()))
-                .and_then(|pq_index| transaction.pq_outputs().get(pq_index))
-                .expect("PQ key index locations refer to the block's PQ outputs");
+            let outpoint = transparent::OutPoint {
+                hash: block.transaction_hashes[location.transaction_index().as_usize()],
+                index: location.output_index().index(),
+            };
+            let utxo = block
+                .new_outputs
+                .get(&outpoint)
+                .expect("PQ key index locations refer to the block's created outputs");
+            let output = utxo
+                .utxo
+                .pq_output()
+                .expect("PQ key index locations refer to PQ outputs");
             (*location, output)
         })
     }

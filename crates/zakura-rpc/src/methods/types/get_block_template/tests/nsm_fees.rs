@@ -83,7 +83,7 @@ fn nsm_fee_templates_pay_miner_and_credit_balance_once() {
                     Arc::new(vec![spent_output]),
                 )
                 .unwrap();
-                mempool.push((0, verified));
+                mempool.push((0, Arc::new(verified)));
             }
             let mut pools = ValueBalance::zero();
             pools.set_nsm_value_balance_amount(balance.constrain().unwrap());

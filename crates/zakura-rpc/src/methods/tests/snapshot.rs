@@ -1406,13 +1406,14 @@ pub async fn test_mining_rpcs<State, ReadState>(
     );
 
     let mut server_preparation_verifier = mock_block_verifier_router.clone();
-    rpc_mock_state_verifier.prepare_template_in_background(&server_template);
+    rpc_mock_state_verifier
+        .prepare_template_in_background(QueuedTemplate::new(&server_template, network));
     server_preparation_verifier
         .expect_request_that(|request| {
             matches!(
                 request,
                 zakura_consensus::Request::Prepare {
-                    source: zakura_consensus::PreparedCandidateSource::ServerTemplate,
+                    source: zakura_consensus::PreparedCandidateSource::SpeculativeTemplate,
                     ..
                 }
             )

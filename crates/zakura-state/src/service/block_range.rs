@@ -18,7 +18,7 @@ use zakura_node_services::block_memory::{AdmissionFailure, BlockHandle};
 use futures::future::BoxFuture;
 use tower::ServiceExt;
 use tracing::Span;
-use zakura_chain::{block, diagnostic::CodeTimer, serialization::ZcashSerialize};
+use zakura_chain::{block, diagnostic::CodeTimer};
 
 use super::{finalized_state::ZakuraDb, non_finalized_state::Chain, read, ReadStateService};
 use crate::{request::TimedSpan, BoxError, ReadRequest};
@@ -69,10 +69,10 @@ impl BlockRangeSnapshot {
                 }) {
                     return None;
                 }
-                let bytes = contextual
-                    .block
-                    .zcash_serialize_to_vec()
-                    .expect("a committed block serializes because writing to a Vec is infallible");
+                if contextual.serialized_size() > max_bytes {
+                    return None;
+                }
+                let bytes = contextual.load_raw_block();
                 return (bytes.len() <= max_bytes).then_some(bytes);
             }
         }
@@ -175,7 +175,9 @@ impl ReadStateService {
         ReadRequest::BlocksByHeightRange { start, count }.count_metric();
         let state = self.clone();
         spawn_owned_block_range(
-            self.db.read_worker_capacity(),
+            self.db
+                .serving_read_worker_capacity()
+                .for_request("blocks_by_height_range"),
             start,
             count,
             max_response_bytes,

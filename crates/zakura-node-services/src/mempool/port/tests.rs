@@ -9,17 +9,17 @@ use zakura_chain::{
 
 use super::{
     pool_port, ChainTip, Change, ChangeLog, ChangeSeq, ChangesSince, LocalFault, PoolCommand,
-    PoolSnapshot, ReservationId, Unreserved, Verdict, CHANGE_LOG_CAPACITY, COMMAND_QUEUE,
+    PoolSnapshot, ReservationId, TxHint, Unreserved, Verdict, CHANGE_LOG_CAPACITY, COMMAND_QUEUE,
 };
 use crate::mempool::TransactionDependencies;
 
-fn hash(n: u16) -> transaction::Hash {
+fn hash(n: u32) -> transaction::Hash {
     let mut bytes = [0; 32];
-    bytes[..2].copy_from_slice(&n.to_le_bytes());
+    bytes[..4].copy_from_slice(&n.to_le_bytes());
     transaction::Hash(bytes)
 }
 
-fn id(n: u16) -> UnminedTxId {
+fn id(n: u32) -> UnminedTxId {
     UnminedTxId::Legacy(hash(n))
 }
 
@@ -94,7 +94,7 @@ fn change_log_numbers_entries_in_order_across_batches() {
 #[test]
 fn change_log_resyncs_a_reader_that_fell_off() {
     let mut log = ChangeLog::default();
-    let total = u16::try_from(CHANGE_LOG_CAPACITY + 2).expect("the capacity fits the test's ids");
+    let total = u32::try_from(CHANGE_LOG_CAPACITY + 2).expect("the capacity fits the test's ids");
     for n in 0..total {
         log.append([Change::Added(id(n))]);
     }
@@ -111,7 +111,7 @@ fn change_log_resyncs_a_reader_that_fell_off() {
 #[test]
 fn change_log_reads_start_at_the_cursor_after_eviction() {
     let mut log = ChangeLog::default();
-    let total = u16::try_from(CHANGE_LOG_CAPACITY + 100).expect("the capacity fits the test's ids");
+    let total = u32::try_from(CHANGE_LOG_CAPACITY + 100).expect("the capacity fits the test's ids");
     for n in 0..total {
         log.append([Change::Added(id(n))]);
     }
@@ -358,7 +358,7 @@ fn a_snapshot_says_whether_the_pool_is_on() {
 /// The outpoint `n` names.
 fn outpoint(n: u16) -> zakura_chain::transparent::OutPoint {
     zakura_chain::transparent::OutPoint {
-        hash: hash(n),
+        hash: hash(n.into()),
         index: 0,
     }
 }
@@ -431,7 +431,6 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
         ChangeSeq(5),
         &changes,
         |id| pool.iter().find(|tx| mined(tx) == *id),
-        vec![mined(&c), mined(&b)],
         TransactionDependencies::default(),
     );
 
@@ -441,14 +440,47 @@ fn a_snapshot_after_changes_matches_one_built_from_scratch() {
         vec![c.clone(), b.clone()],
         TransactionDependencies::default(),
     );
-    assert!(after.transactions().eq(fresh.transactions()));
+    assert_eq!(
+        after.transaction_bytes(),
+        b.transaction.size() + c.transaction.size()
+    );
+    assert_eq!(
+        before.transaction_bytes(),
+        a.transaction.size() + b.transaction.size()
+    );
+    assert_eq!(after.transaction_bytes(), fresh.transaction_bytes());
+    assert_eq!(
+        after.transactions_by_mining_priority(),
+        fresh.transactions_by_mining_priority()
+    );
     for (n, tx) in [(1, &a), (2, &b), (3, &c), (4, &d)] {
         assert_eq!(after.spends(&outpoint(n)), fresh.spends(&outpoint(n)));
         assert_eq!(after.transaction(&mined(tx)), fresh.transaction(&mined(tx)));
+        let hint = tx.transaction.id().into();
+        assert_eq!(after.hinted(&hint), after.transaction(&mined(tx)));
     }
     // The earlier snapshot still reads as it was published.
-    assert!(before.transactions().eq([&a, &b]));
+    assert_eq!(before.len(), 2);
+    for tx in [&a, &b] {
+        assert_eq!(before.transaction(&mined(tx)), Some(tx));
+        assert_eq!(before.hinted(&tx.transaction.id().into()), Some(tx));
+    }
+    assert_eq!(before.hinted(&c.transaction.id().into()), None);
     assert!(before.spends(&outpoint(1)) && !before.spends(&outpoint(3)));
+}
+
+/// A hint covers the auth digest, so it tells two signatures of one
+/// transaction apart.
+#[test]
+fn a_hint_depends_on_the_auth_digest() {
+    let id = |auth| {
+        UnminedTxId::Witnessed(transaction::WtxId {
+            id: hash(5),
+            auth_digest: transaction::AuthDigest([auth; 32]),
+        })
+    };
+    assert_ne!(TxHint::from(id(3)), TxHint::from(id(4)));
+    assert_ne!(TxHint::from(id(3)), UnminedTxId::Legacy(hash(5)).into());
 }
 
 #[test]
@@ -481,10 +513,129 @@ fn a_spender_replaced_in_one_step_keeps_its_outpoint_spent() {
             ChangeSeq(3),
             &changes,
             |id| (mined(&b) == *id).then_some(&b),
-            vec![mined(&b)],
             TransactionDependencies::default(),
         );
         assert!(after.spends(&outpoint(1)), "b still spends the outpoint");
         assert!(after.transaction(&mined(&a)).is_none());
     }
+}
+
+#[test]
+fn publish_batches_in_place_reuses_unshared_snapshot_and_cows_for_readers() {
+    use std::sync::Arc;
+
+    let tip = ChainTip {
+        hash: zakura_chain::block::Hash([0; 32]),
+        height: Height(100),
+    };
+    let mined = |tx: &zakura_chain::transaction::VerifiedUnminedTx| tx.transaction.id().mined_id();
+    let (a, b, c) = (
+        spending_until(1, 1_000_000),
+        spending_until(2, 1_000_001),
+        spending_until(3, 1_000_002),
+    );
+    let (handle, inbox) = super::pool_port();
+    inbox.publish([Change::Added(a.transaction.id())], |last_change| {
+        PoolSnapshot::new(
+            tip,
+            last_change,
+            vec![a.clone()],
+            TransactionDependencies::default(),
+        )
+    });
+    let initial_ptr = Arc::as_ptr(&inbox.published().expect("published"));
+
+    // No external reader holds the snapshot, so `publish_batches_in_place`
+    // mutates the `Arc<PoolSnapshot>` in place without cloning its maps.
+    let pool_ab = [a.clone(), b.clone()];
+    inbox.publish_batches_in_place(
+        [[Change::Added(b.transaction.id())]],
+        |slot, last_change| {
+            let snapshot = slot.as_mut().expect("snapshot already published");
+            Arc::make_mut(snapshot).apply_changes(
+                tip,
+                last_change,
+                &[Change::Added(b.transaction.id())],
+                |id| pool_ab.iter().find(|tx| mined(tx) == *id),
+                TransactionDependencies::default(),
+            );
+        },
+    );
+    let reader_snapshot = handle.snapshot().expect("snapshot published");
+    assert_eq!(
+        Arc::as_ptr(&reader_snapshot),
+        initial_ptr,
+        "unshared snapshot must update in place without reallocating"
+    );
+    assert!(reader_snapshot.spends(&outpoint(1)) && reader_snapshot.spends(&outpoint(2)));
+
+    // Now a reader holds `reader_snapshot`: the next in-place publish must
+    // copy-on-write so `reader_snapshot` stays immutable.
+    let pool_bc = [b.clone(), c.clone()];
+    let changes = [
+        Change::Removed {
+            id: a.transaction.id(),
+            reason: super::RemovalReason::Evicted,
+        },
+        Change::Added(c.transaction.id()),
+    ];
+    inbox.publish_batches_in_place([changes], |slot, last_change| {
+        let snapshot = slot.as_mut().expect("snapshot already published");
+        Arc::make_mut(snapshot).apply_changes(
+            tip,
+            last_change,
+            &changes,
+            |id| pool_bc.iter().find(|tx| mined(tx) == *id),
+            TransactionDependencies::default(),
+        );
+    });
+    let latest = handle.snapshot().expect("latest snapshot");
+    assert_ne!(Arc::as_ptr(&latest), Arc::as_ptr(&reader_snapshot));
+    assert!(reader_snapshot.spends(&outpoint(1)) && !reader_snapshot.spends(&outpoint(3)));
+    assert!(!latest.spends(&outpoint(1)) && latest.spends(&outpoint(3)));
+}
+
+#[test]
+fn parity_prefix_collision_and_removal_preserve_snapshot_isolation() {
+    let (a, b) = (spending(1), spending(2));
+    let mut pool = snapshot_at(ChangeSeq(0));
+    pool.insert(std::sync::Arc::new(a.clone()));
+    pool.insert(std::sync::Arc::new(b.clone()));
+    let hint: TxHint = a.transaction.id().into();
+    let old = pool.clone();
+    let id = b.transaction.id().mined_id();
+    pool.prefixes.add(hint, id);
+    let ambiguous = pool.clone();
+    assert_eq!(pool.hinted(&hint), None);
+    assert_eq!(old.hinted(&hint), Some(&a));
+    pool.prefixes.remove(hint, id);
+    assert_eq!(pool.hinted(&hint), Some(&a));
+    assert_eq!(ambiguous.hinted(&hint), None);
+    pool.prefixes.remove(hint, a.transaction.id().mined_id());
+    assert_eq!(pool.hinted(&hint), None);
+}
+
+#[test]
+fn parity_cache_pads_canonical_bytes_and_preserves_old_snapshots() {
+    use zakura_chain::serialization::ZcashSerialize;
+    let tx = spending(1);
+    let id = tx.transaction.id();
+    let mut bytes = tx
+        .transaction
+        .transaction()
+        .zcash_serialize_to_vec()
+        .unwrap();
+    bytes.resize(super::PARITY_SYMBOL_BYTES, 0);
+    let mut pool = snapshot_at(ChangeSeq(0));
+    pool.insert(std::sync::Arc::new(tx));
+    let old = pool.clone();
+    pool.parity.remove(&id);
+    assert!(pool.parity_symbol(id).is_none());
+    let symbol = old.parity_symbol(id).unwrap();
+    assert_eq!(symbol.bytes(), bytes.as_slice());
+    let mut hash = blake3::Hasher::new();
+    hash.update(super::PARITY_DOMAIN)
+        .update(&[4])
+        .update(&bytes);
+    assert_eq!(symbol.digest(), hash.finalize().as_bytes());
 }

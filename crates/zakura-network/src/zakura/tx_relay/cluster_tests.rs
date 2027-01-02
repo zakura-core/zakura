@@ -1533,11 +1533,8 @@ async fn an_idle_peer_hears_of_an_admission() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Fan-out: with 40 peers, a small transaction goes at once to the 16
-/// sessions of its window and to the other 24 after the advert delay.
-///
-/// Which 16 depends on the round-trip times QUIC measures on loopback, so
-/// only the counts are checked.
+/// QUIC round-trip times and the transaction ID select the first window.
+/// Check its size and the remaining peers' delay without assuming ranks.
 #[tokio::test]
 async fn a_small_transaction_reaches_the_window_at_once_and_the_rest_after_the_delay(
 ) -> Result<(), BoxError> {

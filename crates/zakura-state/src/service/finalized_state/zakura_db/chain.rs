@@ -18,7 +18,7 @@ use std::{
 
 use zakura_chain::{
     amount::NonNegative,
-    block::Height,
+    block::{BlockRef, Height},
     block_info::BlockInfo,
     history_tree::HistoryTree,
     serialization::{CompactSizeMessage, ZcashSerialize as _},
@@ -45,6 +45,16 @@ use crate::{
 ///
 /// This constant should be used so the compiler can detect typos.
 pub const HISTORY_TREE: &str = "history_tree";
+
+/// Returns the serialized size of `block`, whose serialized transactions have
+/// `transactions_size` bytes together.
+pub(crate) fn serialized_block_size(block: &BlockRef, transactions_size: usize) -> usize {
+    let tx_count_size = CompactSizeMessage::try_from(block.transactions().len())
+        .expect("block must have a valid transaction count")
+        .zcash_serialized_size();
+
+    block.header().zcash_serialized_size() + tx_count_size + transactions_size
+}
 
 /// The type for reading history trees from the database.
 ///
@@ -361,11 +371,8 @@ impl DiskWriteBatch {
                         .map(|transaction| transaction.zcash_serialized_size())
                         .sum()
                 };
-            let tx_count_size = CompactSizeMessage::try_from(transaction_count)
-                .expect("block must have a valid transaction count")
-                .zcash_serialized_size();
 
-            finalized.block.header().zcash_serialized_size() + tx_count_size + transactions_size
+            serialized_block_size(block_view, transactions_size)
         };
 
         let _ = db.block_info_cf().with_batch_for_writing(self).zs_insert(

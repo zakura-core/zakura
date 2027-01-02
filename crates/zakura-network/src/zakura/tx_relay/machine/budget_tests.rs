@@ -9,15 +9,15 @@ use zakura_chain::transaction::{self, UnminedTxId};
 
 use std::collections::{BTreeMap, VecDeque};
 
-use zakura_node_services::mempool::port::{RejectionScope, ReservationId};
-use zakura_rt::collections::HashSet;
+use zakura_node_services::mempool::port::{Change, RejectionScope, ReservationId};
+use zakura_rt::collections::{HashMap, HashSet};
 
 use super::{
     peer::{max_span, PeerState},
     tests::{body, hello, on, script_len, SIZE},
     CallId, CloseReason, Granted, Mail, Mirror, PeerKey, PeerMachine, RelayConfig, RelayEffect,
-    RelayMachine, SessionId, Shared, Unreserved, Violation, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT,
-    MAX_SERVES, NO_ROOM_FIRST,
+    RelayMachine, SessionId, Shared, Unreserved, Verdict, Violation, GRANT_INTERVAL, GRANT_MIN,
+    HAVE_CREDIT, MAX_SERVES, NO_ROOM_FIRST,
 };
 use crate::zakura::tx_relay::wire::MAX_HAVE_ENTRIES;
 
@@ -87,22 +87,30 @@ fn refused_reserves_per_backoff_stay_within_those_in_flight_plus_the_probe() {
     }
     assert_eq!(refused + probes, in_flight.len() + 3);
 
-    // Room again: the probe's grant clears the backoff and every session
-    // reserves again.
+    // Room again: each grant to the probe passes it on, until every session
+    // had its turn and nobody waits. No time passes.
     now += backoff;
     machine.tick(now);
-    let probe = reserves(&machine.take_effects());
-    assert_eq!(probe.len(), 1);
-    machine.reserve_answer(
-        probe[0],
-        Ok(Granted {
-            has_room: true,
-            reservation: zakura_node_services::mempool::port::ReservationId(1),
-            cancelled: false,
-        }),
-        now,
-    );
-    assert!(reserves(&machine.take_effects()).len() > 1);
+    let mut granted = 0;
+    loop {
+        let calls = reserves(&machine.take_effects());
+        if calls.is_empty() {
+            break;
+        }
+        for call in calls {
+            granted += 1;
+            machine.reserve_answer(
+                call,
+                Ok(Granted {
+                    has_room: true,
+                    reservation: zakura_node_services::mempool::port::ReservationId(granted),
+                    cancelled: false,
+                }),
+                now,
+            );
+        }
+    }
+    assert_eq!(granted, SESSIONS * 5, "every id is fetched");
     machine.assert_invariants();
 }
 
@@ -536,7 +544,8 @@ fn a_decided_id_frees_its_slot_when_its_session_reads_it() {
     let now = Duration::ZERO;
     let mut holder = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     holder.hello(&mut shared, &pool, hello(), now);
-    holder.have(&mut shared, &pool, &ids, now);
+    let heard = holder.hear(&pool, ids.clone()).expect("within the credit");
+    holder.have(&mut shared, &pool, &heard, now);
     assert_eq!(holder.state.slots(), ids.len());
     assert_eq!(holder.state.granted, HAVE_CREDIT - ids.len());
     shared.effects.clear();
@@ -578,7 +587,8 @@ fn waiting_ids_hold_their_slots_through_the_go() {
     first.hello(&mut shared, &pool, hello(), now);
     let mut second = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     second.hello(&mut shared, &pool, hello(), now);
-    second.have(&mut shared, &pool, &ids, now);
+    let heard = second.hear(&pool, ids.clone()).expect("within the credit");
+    second.have(&mut shared, &pool, &heard, now);
     assert_eq!(second.state.waiting.len(), ids.len(), "it waits for the go");
     assert_eq!(second.state.slots() + second.state.granted, HAVE_CREDIT);
 
@@ -669,7 +679,8 @@ fn a_have_past_the_credit_closes() {
 
 /// A session grants only once [`GRANT_MIN`] slots are free, all of them in
 /// one grant, and at most once per [`GRANT_INTERVAL`]: a grant that has to
-/// wait sets the timer that sends it.
+/// wait sets the timer that sends it. While its peer is short of credit, it
+/// looks for decided ids once per interval.
 #[test]
 fn grants_wait_for_grant_min_and_their_interval() {
     let config = RelayConfig {
@@ -684,7 +695,8 @@ fn grants_wait_for_grant_min_and_their_interval() {
         .collect();
     let mut machine = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     machine.hello(&mut shared, &pool, hello(), now);
-    machine.have(&mut shared, &pool, &ids, now);
+    let heard = machine.hear(&pool, ids.clone()).expect("within the credit");
+    machine.have(&mut shared, &pool, &heard, now);
     let session = machine.session();
     let decide = |shared: &mut Shared, ids: &[(UnminedTxId, u32)]| {
         for (id, _) in ids {
@@ -706,7 +718,13 @@ fn grants_wait_for_grant_min_and_their_interval() {
     decide(&mut shared, &ids[..GRANT_MIN - 1]);
     machine.tick(&mut shared, &pool, now);
     assert!(grants(&mut shared).is_empty(), "fewer than GRANT_MIN wait");
-    assert!(machine.next_deadline(&shared).is_none(), "with no timer");
+    let look = machine
+        .next_deadline(&shared)
+        .expect("it is short of credit");
+    assert_eq!(
+        look, GRANT_INTERVAL,
+        "only the next read of the ring is due"
+    );
     decide(&mut shared, &ids[GRANT_MIN - 1..GRANT_MIN]);
     machine.tick(&mut shared, &pool, now);
     let min = u32::try_from(GRANT_MIN).expect("small");
@@ -722,6 +740,15 @@ fn grants_wait_for_grant_min_and_their_interval() {
     assert_eq!(grants(&mut shared), [min], "when the interval ends");
     assert_eq!(machine.state.granted, 2 * GRANT_MIN);
     assert_eq!(machine.session(), session);
+
+    // Nothing wakes the session for a decision, so it looks by itself.
+    decide(&mut shared, &ids[2 * GRANT_MIN..3 * GRANT_MIN]);
+    let look = machine
+        .next_deadline(&shared)
+        .expect("it is short of credit");
+    assert_eq!(look, due + GRANT_INTERVAL);
+    machine.tick(&mut shared, &pool, look);
+    assert_eq!(grants(&mut shared), [min], "what was decided is free");
 }
 
 /// A grant outside the rule is refused and leaves the credit alone: below
@@ -773,4 +800,153 @@ fn withdrawing_and_requeuing_preserves_dependency_order() {
     peer.mark_known(parent, 1, 4);
     assert!(peer.announced.is_sent(&parent));
     assert_eq!(peer.announced.queued(), 0);
+}
+
+/// A pool of `slots` slots that admits every body `HELD` after it granted
+/// the slot, against sessions that all announce every id: a backlog at
+/// first, then one id each `every`.
+struct Load {
+    slots: usize,
+    backlog: u32,
+    arrivals: u32,
+    every: Duration,
+}
+
+/// What a [`Load`] cost the pool until it admitted every id.
+#[derive(Debug, Default)]
+struct Cost {
+    admitted: usize,
+    refused: usize,
+    took: Duration,
+}
+
+impl Load {
+    /// The round trip to the peer and the verification.
+    const HELD: Duration = Duration::from_millis(500);
+
+    fn run(&self, machine: &mut RelayMachine, sessions: &[SessionId]) -> Cost {
+        let script = script_len();
+        let announce = |machine: &mut RelayMachine, ns: std::ops::Range<u32>, now| {
+            let entries: Vec<_> = ns.map(|n| (body(n, script).id(), SIZE)).collect();
+            for session in sessions {
+                machine.have(*session, &entries, now);
+            }
+        };
+        let bodies: HashMap<UnminedTxId, u32> = (0..self.backlog + self.arrivals)
+            .map(|n| (body(n, script).id(), n))
+            .collect();
+        let mut cost = Cost::default();
+        let (mut now, mut free, mut reservations) = (Duration::ZERO, self.slots, 0);
+        let mut arrived = 0;
+        let mut asked = VecDeque::new();
+        announce(machine, 0..self.backlog, now);
+        loop {
+            // The pool answers calls in the order they reach it.
+            let mut effects = VecDeque::from(machine.take_effects());
+            while let Some(effect) = effects.pop_front() {
+                match effect {
+                    RelayEffect::Reserve { call, .. } => {
+                        let answer = if free == 0 {
+                            cost.refused += 1;
+                            Err(Unreserved::NoRoom)
+                        } else {
+                            free -= 1;
+                            reservations += 1;
+                            Ok(Granted {
+                                has_room: true,
+                                reservation: ReservationId(reservations),
+                                cancelled: false,
+                            })
+                        };
+                        machine.reserve_answer(call, answer, now);
+                    }
+                    RelayEffect::Ask { session, id } => {
+                        asked.push_back((now + Self::HELD, session, id));
+                    }
+                    RelayEffect::Submit { waiter, body, .. } => {
+                        free += 1;
+                        cost.admitted += 1;
+                        let id = body.id();
+                        machine.pool_changed(vec![Change::Added(id)], on(vec![(id, SIZE)]), now);
+                        machine.verdict(waiter, Verdict::Admitted, now);
+                    }
+                    RelayEffect::Release { .. } | RelayEffect::FetchFailed { .. } => free += 1,
+                    _ => {}
+                }
+                effects.extend(machine.take_effects());
+            }
+            if cost.admitted == bodies.len() {
+                cost.took = now;
+                return cost;
+            }
+            let arrival = (arrived < self.arrivals).then(|| self.every * (arrived + 1));
+            let answer = asked.front().map(|(at, ..)| *at);
+            now = [arrival, answer, machine.next_deadline()]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("an id that is still wanted has something due");
+            if arrival == Some(now) {
+                let next = self.backlog + arrived;
+                announce(machine, next..next + 1, now);
+                arrived += 1;
+            } else if answer == Some(now) {
+                let (_, session, id) = asked.pop_front().expect("one is due");
+                machine.tx(session, id, body(bodies[&id], script), now);
+            } else {
+                machine.tick(now);
+            }
+        }
+    }
+}
+
+/// `count` sessions of a pool with nothing in it.
+fn sessions_of(count: u64) -> (RelayMachine, Vec<SessionId>) {
+    let config = RelayConfig {
+        fan_out: super::FanOut::default(),
+        short_id_key: 7,
+    };
+    let mut machine = RelayMachine::new(config, on(Vec::new()), Vec::new());
+    let sessions = (0..count)
+        .map(|peer| {
+            let session = machine.connect(PeerKey(peer), false, Duration::ZERO);
+            machine.hello(session, hello(), Duration::ZERO);
+            session
+        })
+        .collect();
+    (machine, sessions)
+}
+
+/// A backlog that keeps the pool full drains at the rate the pool admits,
+/// while new ids arrive. Each admission calls one of the 79 waiting
+/// sessions, and the pool refuses hardly any call.
+#[test]
+fn a_full_pool_drains_a_backlog_and_calls_one_session_for_each_slot() {
+    let (mut machine, sessions) = sessions_of(79);
+    let load = Load {
+        slots: 25,
+        backlog: 100,
+        arrivals: 200,
+        every: Duration::from_millis(25),
+    };
+    let cost = load.run(&mut machine, &sessions);
+    machine.assert_invariants();
+    assert_eq!(cost.admitted, 300);
+    assert!(machine.wanted().len() == 0, "nothing is wanted any more");
+    // 25 slots of half a second each admit 50 a second. The first backoff can
+    // hide slots from this node for its length.
+    let least = Load::HELD * 300 / 25;
+    assert!(
+        cost.took <= least + 2 * NO_ROOM_FIRST,
+        "{cost:?}, least {least:?}"
+    );
+    // The calls in flight when the pool filled, then a probe a second.
+    let first = 79 * super::INITIAL_WINDOW;
+    let probes = usize::try_from(cost.took.as_secs() + 1).expect("small");
+    assert!(cost.refused <= first + probes, "{cost:?}");
+    let called = machine.called();
+    assert!(
+        called <= cost.admitted + 2 * probes,
+        "{called} turns, {cost:?}"
+    );
 }

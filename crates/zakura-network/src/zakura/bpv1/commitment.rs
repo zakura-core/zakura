@@ -145,25 +145,14 @@ pub fn verify_commitment(
     binding: &CoinbaseBinding,
     fields: &CommitmentFields,
 ) -> Result<Transaction, CommitmentError> {
-    // decision-9: post-NU7 blocks only (v6 coinbases under NU5+ hashBlockCommitments).
-    if NetworkUpgrade::current(network, admitted_height) < NetworkUpgrade::Nu7 {
-        return Err(CommitmentError::UnsupportedNetworkUpgrade);
-    }
-
-    let coinbase = verify_txid_path(header, binding, fields.coding.tx_count)?;
-
-    check_block_commitments(
+    let (coinbase, found_c) = verify_binding(
+        network,
+        admitted_height,
         header,
-        &coinbase,
-        &binding.auth_siblings,
-        binding.light_client_root,
+        binding,
+        fields.coding.tx_count,
+        1 + u8::from(fields.compact.is_some()),
     )?;
-
-    // check-4: exactly one recognized commitment output (bpv1-70).
-    let (version, found_c) = versioned_commitment(&coinbase)?;
-    if version != 1 + u8::from(fields.compact.is_some()) {
-        return Err(CommitmentError::CommitmentHashMismatch);
-    }
 
     // check-5: recompute `C` and compare.
     let expected_c = commit_hash(fields);
@@ -181,6 +170,37 @@ pub fn verify_commitment(
     }
 
     Ok(coinbase)
+}
+
+pub(super) fn verify_binding(
+    network: &Network,
+    admitted_height: Height,
+    header: &Header,
+    binding: &CoinbaseBinding,
+    tx_count: u32,
+    expected: u8,
+) -> Result<(Transaction, [u8; 32]), CommitmentError> {
+    // decision-9: post-NU7 blocks only (v6 coinbases under NU5+ hashBlockCommitments).
+    if NetworkUpgrade::current(network, admitted_height) < NetworkUpgrade::Nu7 {
+        return Err(CommitmentError::UnsupportedNetworkUpgrade);
+    }
+
+    let coinbase = verify_txid_path(header, binding, tx_count)?;
+
+    check_block_commitments(
+        header,
+        &coinbase,
+        &binding.auth_siblings,
+        binding.light_client_root,
+    )?;
+
+    // check-4: exactly one recognized commitment output (bpv1-70).
+    let (version, found_c) = versioned_commitment(&coinbase)?;
+    if version != expected {
+        return Err(CommitmentError::CommitmentHashMismatch);
+    }
+
+    Ok((coinbase, found_c))
 }
 
 /// check-2: decodes the binding's coinbase and checks that its txid at index 0
@@ -285,7 +305,7 @@ pub fn check_block_commitments(
 /// Returns `C` from the coinbase's only recognized commitment output (check-4,
 /// bpv1-70).
 ///
-/// Readers ignore outputs outside formats 01 and 02. With no
+/// Readers recognize versions 01, 02 and 04 to reject duplicate commitments. With no
 /// commitment, or with two or more, the coinbase has no binding.
 pub fn extract_single_commitment(coinbase: &Transaction) -> Result<[u8; 32], CommitmentError> {
     versioned_commitment(coinbase).map(|(_, hash)| hash)
@@ -313,7 +333,7 @@ fn commitment_from_output(output: &Output) -> Option<(u8, [u8; 32])> {
     if !output.value.is_zero() {
         return None;
     }
-    let [version @ (1 | 2), hash @ ..] = output
+    let [version @ (1 | 2 | 4), hash @ ..] = output
         .lock_script
         .as_raw_bytes()
         .strip_prefix(&COMMITMENT_SCRIPT_PREFIX[..4])?

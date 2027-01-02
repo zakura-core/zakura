@@ -394,7 +394,11 @@ pub fn subsidy_is_valid(
         if Some(height) == NetworkUpgrade::Nu6_1.activation_height(net) {
             let lockbox_disbursements = net.lockbox_disbursements(height);
 
-            if lockbox_disbursements.is_empty() {
+            // Mainnet and the default Testnet hard-code their disbursements. Regtest and other
+            // configured networks can define none, which leaves nothing to pay.
+            let must_have_disbursements =
+                matches!(net, Network::Mainnet) || net.is_default_testnet();
+            if lockbox_disbursements.is_empty() && must_have_disbursements {
                 Err(BlockError::Other(
                     "missing lockbox disbursements for NU6.1 activation block".to_string(),
                 ))?;

@@ -16,7 +16,7 @@ use crate::{
     block::merkle::{auth_digest_or_placeholder, AuthDataRoot, AUTH_DIGEST_PLACEHOLDER},
     fmt::DisplayToDebug,
     ironwood,
-    memory::{inline_size_bytes, vec_capacity_bytes, AttributedMemorySize},
+    memory::{inline_size_bytes, vec_capacity_bytes},
     orchard,
     parameters::{subsidy::halving_block_subsidy, Network, NetworkUpgrade},
     sapling,
@@ -29,6 +29,11 @@ use crate::{
 
 /// The smallest transaction count that repays parallel hashing overhead in measured block mixes.
 const PARALLEL_TRANSACTION_HASHES_MIN: usize = 64;
+
+/// Minimum variable-length script/unlock payload bytes across a multi-transaction block
+/// that repays parallel hashing even when transaction count is below
+/// [`PARALLEL_TRANSACTION_HASHES_MIN`] (e.g., 18 large padded transactions).
+const PARALLEL_TRANSACTION_BYTES_MIN: usize = 256 * 1024;
 
 mod commitment;
 mod error;
@@ -54,7 +59,6 @@ pub use header::{
     BlockTimeError, CountedHeader, Header, MAX_SERIALIZED_HEADER_BYTES, ZCASH_BLOCK_VERSION,
 };
 pub use height::{Height, HeightDiff, TryIntoHeight};
-pub(crate) use serialize::check_max_block_bytes;
 pub use serialize::{SerializedBlock, MAX_BLOCK_BYTES};
 
 /// Re-assert the signed Zcash block-header version rule on an in-memory header.
@@ -89,6 +93,19 @@ pub struct AuthDataDigests {
 }
 
 impl AuthDataDigests {
+    /// The digests that `ids` hold, for a block whose transactions have these IDs in block order.
+    pub fn from_unmined_ids(ids: &[UnminedTxId]) -> Self {
+        Self::new(ids.iter().map(UnminedTxId::auth_digest).collect())
+    }
+
+    fn new(digests: Vec<Option<AuthDigest>>) -> Self {
+        let root = digests
+            .iter()
+            .map(|auth_digest| auth_digest.unwrap_or(AUTH_DIGEST_PLACEHOLDER))
+            .collect();
+        Self { digests, root }
+    }
+
     /// Each transaction's unmined ID, pairing `hashes` with these digests in block order.
     ///
     /// # Panics
@@ -135,6 +152,10 @@ impl crate::serialization::ZcashSerialize for BlockRef {
         writer: &mut W,
     ) -> Result<(), std::io::Error> {
         self.0.zcash_serialize(writer)
+    }
+
+    fn zcash_serialized_size(&self) -> usize {
+        self.0.zcash_serialized_size()
     }
 }
 
@@ -197,19 +218,21 @@ impl BlockRef {
     /// control blocks, temporary allocations, external library/runtime
     /// overhead, and allocations made by downstream verifiers.
     pub fn attributed_memory_size_bytes(&self) -> u64 {
-        self.0
-            .transactions
-            .iter()
-            .map(|transaction| {
-                inline_size_bytes::<Transaction>()
-                    .saturating_add(transaction.attributed_memory_size_bytes())
-            })
-            .fold(
-                inline_size_bytes::<Block>()
-                    .saturating_add(inline_size_bytes::<Header>())
-                    .saturating_add(vec_capacity_bytes(&self.0.transactions)),
-                u64::saturating_add,
-            )
+        self.attributed_memory_size_with(
+            self.transactions()
+                .map(Transaction::decoded_memory_size_bytes),
+        )
+    }
+
+    /// Returns [`Self::attributed_memory_size_bytes`] for a caller that already knows what
+    /// [`Transaction::decoded_memory_size_bytes`] returns for each transaction.
+    pub fn attributed_memory_size_with(&self, transactions: impl Iterator<Item = u64>) -> u64 {
+        transactions.fold(
+            inline_size_bytes::<Block>()
+                .saturating_add(inline_size_bytes::<Header>())
+                .saturating_add(vec_capacity_bytes(&self.0.transactions)),
+            u64::saturating_add,
+        )
     }
 
     /// Return the block height reported in the coinbase transaction, if any.
@@ -421,10 +444,11 @@ impl BlockRef {
         utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
     ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
-        self.chain_value_pool_change_from_utxos(
+        self.chain_value_pool_change_from_transaction_balances(
             network,
+            self.transactions()
+                .map(|transaction| transaction.value_balance(utxos)),
             deferred_pool_balance_change,
-            |transaction| transaction.value_balance(utxos),
         )
     }
 
@@ -446,31 +470,37 @@ impl BlockRef {
         utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
     ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
-        self.chain_value_pool_change_from_utxos(
+        self.chain_value_pool_change_from_transaction_balances(
             network,
+            self.transactions()
+                .map(|transaction| transaction.value_balance_from_ordered_utxos(utxos)),
             deferred_pool_balance_change,
-            |transaction| transaction.value_balance_from_ordered_utxos(utxos),
         )
     }
 
-    fn chain_value_pool_change_from_utxos<F>(
+    /// Returns the overall chain value pool change using the value balance of every
+    /// transaction in this block, in block order.
+    ///
+    /// Callers that already have the balances use this to avoid computing them again.
+    ///
+    /// The NSM seed is excluded, as in [`Self::chain_value_pool_change`].
+    pub fn chain_value_pool_change_from_transaction_balances(
         &self,
         network: &Network,
+        transaction_value_balances: impl IntoIterator<
+            Item = Result<ValueBalance<NegativeAllowed>, ValueBalanceError>,
+        >,
         deferred_pool_balance_change: Option<DeferredPoolBalanceChange>,
-        mut transaction_value_balance: F,
-    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError>
-    where
-        F: FnMut(&Transaction) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError>,
-    {
-        // `Result<T, E>` implements `IntoIterator`, so a `flat_map(|t| t.value_balance(utxos))`
-        // would silently drop transactions whose value balance returns `Err`. Use `try_fold`
-        // to propagate the first error instead.
-        let tx_pool_sum = self
-            .0
-            .transactions
-            .iter()
-            .try_fold(ValueBalance::<NegativeAllowed>::zero(), |acc, tx| {
-                acc + transaction_value_balance(tx)?
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
+        // `Result<T, E>` implements `IntoIterator`, so flattening the balances would silently
+        // drop transactions whose value balance is `Err`. Use `try_fold` to propagate the
+        // first error instead.
+        //
+        // Each partial sum must be in range, so add the balances in block order.
+        let tx_pool_sum = transaction_value_balances
+            .into_iter()
+            .try_fold(ValueBalance::<NegativeAllowed>::zero(), |acc, balance| {
+                acc + balance?
             })?;
 
         let deferred_pool_balance_change = deferred_pool_balance_change.unwrap_or_default();
@@ -562,10 +592,40 @@ impl BlockRef {
             .collect::<AuthDataRoot>()
     }
 
+    /// Returns `true` when the block's variable-length script and unlock payloads
+    /// reach [`PARALLEL_TRANSACTION_BYTES_MIN`], stopping as soon as the cutoff
+    /// is crossed.
+    fn exceeds_parallel_byte_threshold(&self) -> bool {
+        let mut bytes = 0usize;
+        for tx in self.transactions() {
+            for output in tx.outputs() {
+                bytes = bytes.saturating_add(output.lock_script.as_raw_bytes().len());
+            }
+            for input in tx.inputs() {
+                bytes = bytes.saturating_add(match input {
+                    transparent::Input::PrevOut { unlock_script, .. } => {
+                        unlock_script.as_raw_bytes().len()
+                    }
+                    transparent::Input::Coinbase { data, .. } => AsRef::<[u8]>::as_ref(data).len(),
+                });
+            }
+            for input in tx.pq_inputs() {
+                bytes = bytes.saturating_add(input.unlock_script.as_raw_bytes().len());
+            }
+            if bytes >= PARALLEL_TRANSACTION_BYTES_MIN {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Apply `f` to every transaction in block order.
     ///
-    /// Blocks with fewer than 64 transactions, and single-worker Rayon pools, run on the
-    /// calling thread, where splitting costs more than it saves.
+    /// Small blocks and single-worker Rayon pools run on the calling thread, where
+    /// splitting costs more than it saves. Blocks with at least
+    /// [`PARALLEL_TRANSACTION_HASHES_MIN`] transactions, or multiple transactions
+    /// carrying at least [`PARALLEL_TRANSACTION_BYTES_MIN`] bytes of scripts,
+    /// hash in parallel on Rayon.
     fn map_transactions<T, F>(&self, f: F) -> Vec<T>
     where
         T: Send,
@@ -573,9 +633,11 @@ impl BlockRef {
     {
         use rayon::prelude::*;
 
-        if self.0.transactions.len() < PARALLEL_TRANSACTION_HASHES_MIN
-            || rayon::current_num_threads() == 1
-        {
+        let tx_count = self.0.transactions.len();
+        let parallelize = rayon::current_num_threads() > 1
+            && (tx_count >= PARALLEL_TRANSACTION_HASHES_MIN
+                || (tx_count >= 2 && self.exceeds_parallel_byte_threshold()));
+        if !parallelize {
             self.transactions().map(f).collect()
         } else {
             self.parallel_transactions().map(f).collect()
@@ -592,12 +654,7 @@ impl BlockRef {
     /// This hashes each v5/v6 transaction's scriptSigs, proofs and signatures, so callers
     /// run it only for a body whose transaction IDs already match the header.
     pub fn auth_data_digests(&self) -> AuthDataDigests {
-        let digests = self.map_transactions(Transaction::auth_digest);
-        let root = digests
-            .iter()
-            .map(|auth_digest| auth_digest.unwrap_or(AUTH_DIGEST_PLACEHOLDER))
-            .collect();
-        AuthDataDigests { digests, root }
+        AuthDataDigests::new(self.map_transactions(Transaction::auth_digest))
     }
 }
 

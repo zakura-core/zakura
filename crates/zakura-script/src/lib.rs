@@ -131,6 +131,7 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
 enum PqVerification {
     Inputs(Result<Box<PreparedPqInputs>, PqInputError>),
     Payment(Box<PreparedPayment>),
+    Individual { transparent_delta_matches: bool },
 }
 
 impl fmt::Debug for PqVerification {
@@ -153,6 +154,39 @@ impl PqVerification {
         if payment.is_none() && transaction.pq_inputs().is_empty() {
             return Ok(None);
         }
+        if !transaction.contains_pq_shielded_bundles()
+            && transaction.pq_sighash_variant() == transparent::PqSighashVariant::Individual
+        {
+            let spent = all_previous_outputs
+                .iter()
+                .map(|output| u64::from(output.value))
+                .chain(
+                    pq_previous_outputs
+                        .iter()
+                        .map(|output| u64::from(output.value)),
+                );
+            let created = transaction
+                .outputs()
+                .iter()
+                .map(|output| u64::from(output.value))
+                .chain(
+                    transaction
+                        .pq_outputs()
+                        .iter()
+                        .map(|output| u64::from(output.value)),
+                );
+            let delta = transaction
+                .v7_fields()
+                .map_or(0, |fields| fields.value_deltas.transparent.zatoshis());
+            return Ok(Some(Self::Individual {
+                transparent_delta_matches:
+                    zcash_primitives::transaction::pq::check_transparent_delta(
+                        delta, spent, created,
+                    )
+                    .is_ok(),
+            }));
+        }
+
         let legacy = all_previous_outputs
             .iter()
             .map(zcash_transparent::bundle::TxOut::try_from)
@@ -196,6 +230,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             Arc::new(Vec::new()),
             nu,
             None,
+            None,
         )
     }
 
@@ -210,6 +245,26 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// on the transaction, checked before this.
     pub fn new_for_network(
         transaction: T,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
+        network: &Network,
+        height: Height,
+    ) -> Result<Self, Error> {
+        Self::new_for_network_with_txid(
+            transaction,
+            None,
+            all_previous_outputs,
+            pq_previous_outputs,
+            network,
+            height,
+        )
+    }
+
+    /// Like [`Self::new_for_network`], reusing `txid` when the caller already computed it
+    /// from `transaction` instead of re-hashing every transaction output.
+    pub fn new_for_network_with_txid(
+        transaction: T,
+        txid: Option<zakura_chain::transaction::Hash>,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
         network: &Network,
@@ -233,6 +288,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             all_previous_outputs,
             pq_previous_outputs,
             nu,
+            txid,
             pq,
         )
     }
@@ -242,12 +298,17 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
         nu: NetworkUpgrade,
+        txid: Option<zakura_chain::transaction::Hash>,
         pq: Option<PqVerification>,
     ) -> Result<Self, Error> {
         // Every v7 signature digest, legacy and shielded included, commits to the PQ coins
         // spent, so the digests the verifier checks need them.
-        let sighasher =
-            transaction.sighasher(nu, all_previous_outputs.clone(), &pq_previous_outputs)?;
+        let sighasher = transaction.sighasher_with_txid(
+            nu,
+            txid,
+            all_previous_outputs.clone(),
+            &pq_previous_outputs,
+        )?;
         Ok(Self {
             transaction,
             all_previous_outputs,
@@ -274,6 +335,50 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             error => Error::Pq(error.to_string()),
         };
         let inputs = match self.pq.as_ref().ok_or(Error::PqIndex)? {
+            PqVerification::Individual {
+                transparent_delta_matches,
+            } => {
+                if !transparent_delta_matches {
+                    return Err(error(&PqInputError::TransparentDeltaMismatch));
+                }
+                let input = self
+                    .transaction
+                    .pq_inputs()
+                    .get(pq_input_index)
+                    .ok_or(Error::PqIndex)?;
+                let previous = self
+                    .pq_previous_outputs
+                    .get(pq_input_index)
+                    .ok_or(Error::PqIndex)?;
+
+                // Every PQ signature check in this input uses the same variant 0 digest.
+                let digest = core::cell::OnceCell::new();
+                let sighash = |_: &script::Code, _: &zcash_script::signature::HashType| {
+                    *digest.get_or_init(|| {
+                        self.sighasher
+                            .v7_pq_sighash(input, previous, pq_input_index)
+                            .map(|hash| hash.0)
+                    })
+                };
+                let valid = zcash_transparent::pq::output::PqOutput::new(
+                    previous.lock.parameters.into(),
+                    previous.lock.commitment,
+                )
+                .verify_spend(
+                    input.unlock_script.as_raw_bytes(),
+                    &CallbackTransactionSignatureChecker {
+                        sighash: &sighash,
+                        lock_time: i64::from(self.transaction.raw_lock_time()),
+                        is_final: input.sequence == u32::MAX,
+                    },
+                )
+                .map_err(|e| error(&PqInputError::Output(e)))?;
+                return if valid {
+                    Ok(())
+                } else {
+                    Err(error(&PqInputError::ScriptFalse))
+                };
+            }
             PqVerification::Inputs(prepared) => prepared.as_deref().map_err(error)?,
             PqVerification::Payment(payment) => payment.pq_inputs().ok_or(Error::PqIndex)?,
         };
@@ -285,7 +390,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     pub fn prepared_payment(&self) -> Option<&PreparedPayment> {
         match self.pq.as_ref()? {
             PqVerification::Payment(payment) => Some(payment),
-            PqVerification::Inputs(_) => None,
+            PqVerification::Inputs(_) | PqVerification::Individual { .. } => None,
         }
     }
 

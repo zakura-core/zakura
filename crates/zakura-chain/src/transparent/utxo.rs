@@ -299,14 +299,46 @@ pub fn new_ordered_outputs_with_height(
     height: Height,
     transaction_hashes: &[transaction::Hash],
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
-    let mut new_ordered_outputs = HashMap::new();
+    let output_count = block
+        .transactions()
+        .map(|transaction| transaction.outputs().len() + transaction.pq_outputs().len())
+        .sum();
+    let mut new_ordered_outputs = HashMap::with_capacity(output_count);
+
+    if transaction_hashes.len() >= 256 && transaction_hashes.len() == block.transactions().len() {
+        use rayon::prelude::*;
+        let tasks: Vec<Vec<_>> = (0..transaction_hashes.len())
+            .into_par_iter()
+            .step_by(256)
+            .map(|start| {
+                let end = transaction_hashes.len().min(start + 256);
+                (start..end)
+                    .flat_map(|index| {
+                        let transaction = block
+                            .transaction_at(index)
+                            .expect("a block has one hash for each transaction");
+                        transaction_ordered_outputs(
+                            transaction,
+                            transaction_hashes[index],
+                            index,
+                            height,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        for task in tasks {
+            new_ordered_outputs.extend(task);
+        }
+        return new_ordered_outputs;
+    }
 
     for (tx_index_in_block, (transaction, hash)) in block
         .transactions()
         .zip(transaction_hashes.iter().cloned())
         .enumerate()
     {
-        new_ordered_outputs.extend(new_transaction_ordered_outputs(
+        new_ordered_outputs.extend(transaction_ordered_outputs(
             transaction,
             hash,
             tx_index_in_block,
@@ -318,7 +350,7 @@ pub fn new_ordered_outputs_with_height(
 }
 
 /// Returns the coin that `transaction` creates at output index `index`: a legacy output,
-/// or past the legacy outputs, a PQ output, numbered as [`new_transaction_ordered_outputs`]
+/// or past the legacy outputs, a PQ output, numbered as [`created_outputs`]
 /// numbers them. Returns `None` if the transaction has no such output.
 pub fn created_utxo(
     transaction: &Transaction,
@@ -370,39 +402,35 @@ pub fn created_outputs(
 /// Compute an index of newly created [`OrderedUtxo`]s, given a transaction,
 /// its precomputed transaction hash, the transaction's index in its block,
 /// and the block's height.
-///
-/// This function is only for use in this module, and in tests.
+#[cfg(any(test, feature = "proptest-impl"))]
 pub fn new_transaction_ordered_outputs(
     transaction: &Transaction,
     hash: transaction::Hash,
     tx_index_in_block: usize,
     height: block::Height,
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
-    let mut new_ordered_outputs = HashMap::new();
+    transaction_ordered_outputs(transaction, hash, tx_index_in_block, height).collect()
+}
 
-    let outpoint = |index: usize| transparent::OutPoint {
-        hash,
-        index: index
+/// Returns every coin that `transaction` creates with its outpoint. [`created_outputs`] numbers
+/// the outputs, so legacy and PQ outputs share one UTXO set without overlapping outpoints.
+fn transaction_ordered_outputs(
+    transaction: &Transaction,
+    hash: transaction::Hash,
+    tx_index_in_block: usize,
+    height: block::Height,
+) -> impl Iterator<Item = (transparent::OutPoint, OrderedUtxo)> + '_ {
+    created_outputs(transaction).map(move |(index, output)| {
+        let index = index
             .try_into()
-            .expect("unexpectedly large number of outputs"),
-    };
-
-    for (output_index_in_transaction, output) in transaction.outputs().iter().cloned().enumerate() {
-        new_ordered_outputs.insert(
-            outpoint(output_index_in_transaction),
-            OrderedUtxo::new(output, height, tx_index_in_block),
-        );
-    }
-
-    // PQ output `j` follows the legacy outputs, at index `tx_out_count + j`, so both kinds
-    // share one UTXO set without overlapping outpoints.
-    let tx_out_count = transaction.outputs().len();
-    for (pq_index, output) in transaction.pq_outputs().iter().copied().enumerate() {
-        new_ordered_outputs.insert(
-            outpoint(tx_out_count + pq_index),
-            OrderedUtxo::new_pq(output, height, tx_index_in_block),
-        );
-    }
-
-    new_ordered_outputs
+            .expect("unexpectedly large number of outputs");
+        let utxo = output.into_utxo(height, tx_index_in_block == 0);
+        (
+            transparent::OutPoint { hash, index },
+            OrderedUtxo {
+                utxo,
+                tx_index_in_block,
+            },
+        )
+    })
 }

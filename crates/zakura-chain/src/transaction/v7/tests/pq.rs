@@ -305,6 +305,67 @@ pub(super) mod with_pq {
     }
 
     #[test]
+    fn batched_auth_matches_individual_ids_and_preserves_order() {
+        use crate::transaction::{v7::V7Ref, UnminedTx};
+
+        let one = decode(&pq_only_envelope(1, 0, true).encode()).unwrap();
+        let mixed = decode(&pq_envelope().encode()).unwrap();
+        let mut group = Vec::new();
+        for (i, len) in [1, 252, 253, 127, 128, 129, 7_800, 130, 256]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tx = if i % 2 == 0 {
+                one.clone()
+            } else {
+                mixed.clone()
+            };
+            fields_mut(&mut tx).pq_inputs[0].unlock_script =
+                transparent::Script::new(&vec![0x51; len]);
+            let bytes = encode(&tx);
+            group.push((decode(&bytes).unwrap(), bytes.len()));
+        }
+
+        let check = |items: &[(Transaction, usize)], batched: bool| {
+            assert_eq!(V7Ref::batch_auth(items).is_some(), batched);
+            let actual = UnminedTx::from_parsed_group(items.to_vec());
+            assert_eq!(actual.len(), items.len());
+            for (got, (tx, len)) in actual.iter().zip(items) {
+                let expected = UnminedTx::from_parsed(tx.clone(), *len);
+                assert_eq!(*got, expected);
+                assert_eq!(got.size(), expected.size());
+                assert_eq!(got.conventional_fee(), expected.conventional_fee());
+                assert_eq!(
+                    got.decoded_memory_size_bytes(),
+                    expected.decoded_memory_size_bytes()
+                );
+            }
+        };
+        for n in 0..=group.len() {
+            check(&group[..n], (4..=8).contains(&n));
+        }
+
+        // One ineligible transaction sends the entire group through the ordinary constructor.
+        for envelope in [
+            pq_only_envelope(0, 1, false),
+            pq_only_envelope(2, 2, true),
+            transparent_envelope(OUTPOINT),
+        ] {
+            let mut items = group[..8].to_vec();
+            let bytes = envelope.encode();
+            items[3] = (decode(&bytes).unwrap(), bytes.len());
+            check(&items, false);
+        }
+        let mut items = group[..8].to_vec();
+        items[3].1 = 65_537;
+        check(&items, false);
+        for (_, size) in &mut items {
+            *size = 0;
+        }
+        check(&items, false);
+    }
+
+    #[test]
     fn rejects_malformed_pq_entries() {
         let _init_guard = zakura_test::init();
 
@@ -386,8 +447,9 @@ pub(super) mod with_pq {
             );
         }
 
-        // The PQ input count is capped at 50,000, and a count above the cap is rejected
-        // before any input is read.
+        // Each input needs 36 bytes for the outpoint and 4 for the sequence.
+        // Reject counts above the transaction limit before reading any input.
+        let max_inputs = crate::transaction::MAX_TRANSACTION_BYTES / 40;
         let count_only = |count: u64| {
             let mut effect = vec![0, 0];
             effect.extend(super::compact_size(count));
@@ -397,13 +459,15 @@ pub(super) mod with_pq {
         };
         let too_many = SerializationError::Parse("too many v7 post-quantum inputs or outputs");
         assert_eq!(
-            count_only(50_001).map(drop).map_err(|e| e.to_string()),
+            count_only(max_inputs + 1)
+                .map(drop)
+                .map_err(|e| e.to_string()),
             Err(too_many.to_string())
         );
         assert_ne!(
-            count_only(50_000).map(drop).map_err(|e| e.to_string()),
+            count_only(max_inputs).map(drop).map_err(|e| e.to_string()),
             Err(too_many.to_string()),
-            "50,000 PQ inputs are within the cap"
+            "the maximum PQ input count must pass the count check"
         );
     }
 

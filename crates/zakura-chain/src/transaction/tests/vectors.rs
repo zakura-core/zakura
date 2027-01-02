@@ -780,7 +780,7 @@ fn deserialize_large_transaction() {
         .expect("input should serialize");
 
     // Calculate the number of inputs that fit into the transaction size limit.
-    let tx_inputs_num = MAX_BLOCK_BYTES as usize / input_data.len();
+    let tx_inputs_num = MAX_TRANSACTION_BYTES as usize / input_data.len();
 
     // Set the precalculated amount of inputs and a single output.
     let inputs = std::iter::repeat_n(input, tx_inputs_num).collect::<Vec<_>>();
@@ -800,21 +800,21 @@ fn deserialize_large_transaction() {
         .expect("transaction should serialize");
 
     // Check that the transaction is oversized.
-    assert!(tx_data.len() > MAX_BLOCK_BYTES as usize);
+    assert!(tx_data.len() > MAX_TRANSACTION_BYTES as usize);
 
     // Untrusted decoding rejects it before parsing, because it is too big.
     let mut input = &tx_data[..];
     assert!(matches!(
         Transaction::zcash_deserialize_bounded(&mut input),
         Err(SerializationError::Parse(
-            "transaction is larger than MAX_BLOCK_BYTES"
+            "transaction exceeds the byte limit"
         ))
     ));
     assert_eq!(input.len(), tx_data.len(), "nothing should be parsed");
 
-    // The parser itself does not enforce the size limit.
-    Transaction::zcash_deserialize(&tx_data[..])
-        .expect("the parser should not enforce the size limit");
+    // Larger block profiles also enforce the transaction limit within a block.
+    let parsed = Transaction::zcash_deserialize(&tx_data[..]);
+    assert_eq!(parsed.is_ok(), MAX_BLOCK_BYTES == MAX_TRANSACTION_BYTES);
 }
 
 // Transaction V5 test vectors

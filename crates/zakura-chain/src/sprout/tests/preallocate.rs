@@ -3,10 +3,10 @@
 use proptest::{prelude::*, proptest};
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     primitives::{Bctv14Proof, Groth16Proof},
     serialization::{arbitrary::serialized_sizes_at_allocation_limit, ZcashSerialize},
     sprout::joinsplit::{JoinSplit, BCTV14_JOINSPLIT_SIZE, GROTH16_JOINSPLIT_SIZE},
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 proptest! {
@@ -43,10 +43,10 @@ proptest! {
             serialized_sizes_at_allocation_limit(joinsplit);
 
         // Check that our smallest_disallowed_vec is too big to fit in a valid Zcash Block.
-        prop_assert!(smallest_disallowed_serialized_len as u64 > MAX_BLOCK_BYTES);
+        prop_assert!(smallest_disallowed_serialized_len as u64 > MAX_TRANSACTION_BYTES);
 
         // Check that our largest_allowed_vec is small enough to fit in a Zcash Block.
-        prop_assert!(largest_allowed_serialized_len as u64 <= MAX_BLOCK_BYTES);
+        prop_assert!(largest_allowed_serialized_len as u64 <= MAX_TRANSACTION_BYTES);
     }
 
     /// Verify that...
@@ -59,9 +59,9 @@ proptest! {
             serialized_sizes_at_allocation_limit(joinsplit);
 
         // Check that our smallest_disallowed_vec is too big to fit in a valid Zcash Block.
-        prop_assert!(smallest_disallowed_serialized_len as u64 > MAX_BLOCK_BYTES);
+        prop_assert!(smallest_disallowed_serialized_len as u64 > MAX_TRANSACTION_BYTES);
 
         // Check that our largest_allowed_vec is small enough to fit in a Zcash Block.
-        prop_assert!(largest_allowed_serialized_len as u64 <= MAX_BLOCK_BYTES);
+        prop_assert!(largest_allowed_serialized_len as u64 <= MAX_TRANSACTION_BYTES);
     }
 }

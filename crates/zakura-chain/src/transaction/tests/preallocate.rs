@@ -11,7 +11,7 @@ use crate::{
         },
         transparent::Input,
         transparent::Output,
-        Transaction,
+        Transaction, MAX_TRANSACTION_BYTES,
     },
 };
 
@@ -63,30 +63,30 @@ proptest! {
         // This is a variable-sized type, so largest_allowed_serialized_len can exceed the length limit
     }
 
-    /// Verify the smallest disallowed vector of `Input`s is too large to fit in a Zcash block
+    /// Verify the smallest disallowed vector of `Input`s is too large to fit in a transaction
     #[test]
     fn input_max_allocation_is_big_enough(input in Input::arbitrary()) {
 
         let (smallest_disallowed_serialized_len, _) = serialized_sizes_at_allocation_limit(input);
 
-        // Check that our smallest_disallowed_vec is too big to be included in a valid block
-        // Note that a serialized block always includes at least one byte for the number of transactions,
-        // so any serialized Vec<Input> at least MAX_BLOCK_BYTES long is too large to fit in a block.
-        prop_assert!(smallest_disallowed_serialized_len as u64 >= MAX_BLOCK_BYTES);
+        // Check that our smallest_disallowed_vec is too big to be included in a valid transaction
+        // Note that a transaction has its own header,
+        // so any serialized Vec<Input> at least MAX_TRANSACTION_BYTES long is too large to fit in a transaction.
+        prop_assert!(smallest_disallowed_serialized_len as u64 >= MAX_TRANSACTION_BYTES);
 
         // This is a variable-sized type, so largest_allowed_serialized_len can exceed the length limit
     }
 
-    /// Verify the smallest disallowed vector of `Output`s is too large to fit in a Zcash block
+    /// Verify the smallest disallowed vector of `Output`s is too large to fit in a transaction
     #[test]
     fn output_max_allocation_is_big_enough(output in Output::arbitrary()) {
 
         let (smallest_disallowed_serialized_len, _) = serialized_sizes_at_allocation_limit(output);
 
-        // Check that our smallest_disallowed_vec is too big to be included in a valid block
-        // Note that a serialized block always includes at least one byte for the number of transactions,
-        // so any serialized Vec<Output> at least MAX_BLOCK_BYTES long is too large to fit in a block.
-        prop_assert!(smallest_disallowed_serialized_len as u64 >= MAX_BLOCK_BYTES);
+        // Check that our smallest_disallowed_vec is too big to be included in a valid transaction
+        // Note that a transaction has its own header,
+        // so any serialized Vec<Output> at least MAX_TRANSACTION_BYTES long is too large to fit in a transaction.
+        prop_assert!(smallest_disallowed_serialized_len as u64 >= MAX_TRANSACTION_BYTES);
 
         // This is a variable-sized type, so largest_allowed_serialized_len can exceed the length limit
     }

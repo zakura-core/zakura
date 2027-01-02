@@ -11,7 +11,7 @@ use reddsa::{orchard::Binding, orchard::SpendAuth, Signature};
 
 use crate::{
     amount,
-    block::{check_max_block_bytes, MAX_BLOCK_BYTES},
+    block::MAX_BLOCK_BYTES,
     parameters::{OVERWINTER_VERSION_GROUP_ID, SAPLING_VERSION_GROUP_ID, TX_V5_VERSION_GROUP_ID},
     primitives::{Halo2Proof, ZkSnarkProof},
     serialization::{
@@ -607,7 +607,18 @@ impl<T: reddsa::SigType> ZcashDeserialize for reddsa::Signature<T> {
 }
 
 impl ZcashSerialize for Transaction {
-    crate::serialization::compile_serialize_entry_points_here!();
+    #[inline(never)]
+    fn zcash_serialize_into_vec(&self, out: &mut Vec<u8>) -> Result<(), std::io::Error> {
+        self.zcash_serialize(out)
+    }
+
+    #[inline(never)]
+    fn zcash_serialized_size(&self) -> usize {
+        if let Some(v7) = super::v7::V7Ref::of(self) {
+            return v7.serialized_size().expect("writer should never fail");
+        }
+        crate::serialization::serialized_size_with_fake_writer(self)
+    }
 
     #[allow(clippy::unwrap_in_result)]
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
@@ -912,12 +923,16 @@ impl Transaction {
     /// transactions that are larger than blocks.
     ///
     /// The transaction parser does not enforce this limit. This method does, by rejecting
-    /// `bytes` longer than [`MAX_BLOCK_BYTES`] before parsing anything, so `bytes` must
+    /// `bytes` longer than the transaction limit before parsing anything, so `bytes` must
     /// hold the transaction's encoding and nothing after it. Like
     /// [`ZcashDeserialize::zcash_deserialize_from_slice`], it leaves `bytes` pointing to
     /// any unread bytes.
     pub fn zcash_deserialize_bounded(bytes: &mut &[u8]) -> Result<Self, SerializationError> {
-        check_max_block_bytes(bytes.len(), "transaction is larger than MAX_BLOCK_BYTES")?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > super::MAX_TRANSACTION_BYTES {
+            return Err(SerializationError::Parse(
+                "transaction exceeds the byte limit",
+            ));
+        }
         Self::zcash_deserialize_from_slice(bytes)
     }
 }
@@ -925,8 +940,23 @@ impl Transaction {
 impl ZcashDeserialize for Transaction {
     crate::serialization::compile_deserialize_entry_points_here!();
 
-    #[allow(clippy::unwrap_in_result)]
     fn zcash_deserialize_from<R: io::Read>(
+        reader: &mut ZcashReader<R>,
+    ) -> Result<Self, SerializationError> {
+        if MAX_BLOCK_BYTES == super::MAX_TRANSACTION_BYTES {
+            Self::read_transaction(reader)
+        } else {
+            reader.with_byte_limit(
+                usize::try_from(super::MAX_TRANSACTION_BYTES)?,
+                Self::read_transaction,
+            )
+        }
+    }
+}
+
+impl Transaction {
+    #[allow(clippy::unwrap_in_result)]
+    fn read_transaction<R: io::Read>(
         reader: &mut ZcashReader<R>,
     ) -> Result<Self, SerializationError> {
         let (version, overwintered) = {
@@ -1364,7 +1394,7 @@ impl TrustedPreallocate for transparent::Input {
     }
 
     fn max_allocation() -> u64 {
-        MAX_BLOCK_BYTES / MIN_TRANSPARENT_INPUT_SIZE
+        super::MAX_TRANSACTION_BYTES / MIN_TRANSPARENT_INPUT_SIZE
     }
 }
 
@@ -1379,7 +1409,7 @@ impl TrustedPreallocate for transparent::Output {
     }
 
     fn max_allocation() -> u64 {
-        MAX_BLOCK_BYTES / MIN_TRANSPARENT_OUTPUT_SIZE
+        super::MAX_TRANSACTION_BYTES / MIN_TRANSPARENT_OUTPUT_SIZE
     }
 }
 

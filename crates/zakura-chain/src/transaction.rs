@@ -21,6 +21,9 @@ pub mod arbitrary;
 #[cfg(test)]
 mod tests;
 
+/// Maximum size of an encoded transaction in bytes.
+pub const MAX_TRANSACTION_BYTES: u64 = 2_000_000;
+
 pub use auth_digest::AuthDigest;
 pub use hash::{Hash, WtxId};
 pub use joinsplit::{JoinSplitData, JoinSplitPubKey, JoinSplitSig};
@@ -594,6 +597,18 @@ impl Transaction {
         sighash::SigHasher::new(self, nu, all_previous_outputs, previous_pq_outputs)
     }
 
+    /// Like [`Self::sighasher`], reusing `txid` when the caller already computed it
+    /// from this transaction.
+    pub fn sighasher_with_txid(
+        &self,
+        nu: NetworkUpgrade,
+        txid: Option<Hash>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
+    ) -> Result<sighash::SigHasher, Error> {
+        sighash::SigHasher::new_with_txid(self, nu, txid, all_previous_outputs, previous_pq_outputs)
+    }
+
     /// Compute the authorizing data commitment of this transaction as specified
     /// in [ZIP-244].
     ///
@@ -1098,6 +1113,9 @@ impl Transaction {
                 ));
             }
             return view.check_pq_shielded_rules();
+        }
+        if let Some(result) = view.check_non_shielded_non_coinbase_rules(nu) {
+            return result;
         }
         self.to_librustzcash_data(nu)
             .map_err(v7::RuleCheckError::Unrepresentable)?
@@ -1876,7 +1894,6 @@ impl Transaction {
     }
 
     /// Return the transparent value balance using borrowed UTXOs.
-    #[allow(clippy::unwrap_in_result)]
     fn transparent_value_balance_from_utxos<U>(
         &self,
         utxos: &HashMap<transparent::OutPoint, U>,
@@ -1884,20 +1901,30 @@ impl Transaction {
     where
         U: AsRef<transparent::Utxo>,
     {
+        self.transparent_value_balance_from_input_values(
+            self.inputs()
+                .iter()
+                .map(|input| input.value_from_utxos(utxos))
+                .chain(self.pq_inputs().iter().map(|input| {
+                    utxos
+                        .get(&input.outpoint)
+                        .expect("the caller must supply every spent UTXO")
+                        .as_ref()
+                        .output
+                        .value
+                })),
+        )
+    }
+
+    /// Return the transparent value balance using the value of every input.
+    #[allow(clippy::unwrap_in_result)]
+    fn transparent_value_balance_from_input_values(
+        &self,
+        input_values: impl Iterator<Item = Amount<NonNegative>>,
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
         // PQ coins have no chain value pool of their own: their inputs and outputs count
         // toward the transparent pool, alongside the legacy ones.
-        let input_value = self
-            .inputs()
-            .iter()
-            .map(|input| input.value_from_utxos(utxos))
-            .chain(self.pq_inputs().iter().map(|input| {
-                utxos
-                    .get(&input.outpoint)
-                    .expect("the caller must supply every spent UTXO")
-                    .as_ref()
-                    .output
-                    .value
-            }))
+        let input_value = input_values
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -2303,6 +2330,24 @@ impl Transaction {
         self.value_balance_from_utxos(utxos)
     }
 
+    /// Returns the value balances for this transaction, using the values of the outputs that it
+    /// spends.
+    ///
+    /// `spent_values` must have one value for each of [`Self::spent_outpoints`]. This gives the
+    /// same result as [`Self::value_balance_from_ordered_utxos`], for a caller that already
+    /// looked the outputs up.
+    pub fn value_balance_from_spent_values(
+        &self,
+        spent_values: impl ExactSizeIterator<Item = Amount<NonNegative>>,
+    ) -> Result<ValueBalance<NegativeAllowed>, ValueBalanceError> {
+        debug_assert_eq!(spent_values.len(), self.spent_outpoints().count());
+        self.transparent_value_balance_from_input_values(spent_values)?
+            + self.sprout_value_balance()?
+            + self.sapling_value_balance()
+            + self.orchard_value_balance()
+            + self.ironwood_value_balance()
+    }
+
     fn value_balance_from_utxos<U>(
         &self,
         utxos: &HashMap<transparent::OutPoint, U>,
@@ -2360,7 +2405,7 @@ impl Transaction {
     }
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
-    fn librustzcash_branch_id(
+    pub(crate) fn librustzcash_branch_id(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<consensus::BranchId, crate::Error> {

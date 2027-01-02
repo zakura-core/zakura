@@ -3,6 +3,7 @@
 use std::{fmt, io::Write};
 
 use hex::{FromHex, ToHex};
+use rayon::prelude::*;
 
 use crate::{
     serialization::{sha256d, BytesInDisplayOrder},
@@ -11,6 +12,9 @@ use crate::{
 
 #[cfg(any(test, feature = "proptest-impl"))]
 use proptest_derive::Arbitrary;
+
+/// The smallest Merkle tree level, in hashes, that is hashed on several threads.
+const PARALLEL_MERKLE_LEVEL_MIN: usize = 512;
 
 /// The root of the Bitcoin-inherited transaction Merkle tree, binding the
 /// block header to the transactions in the block.
@@ -205,6 +209,54 @@ impl std::iter::FromIterator<VerifiedUnminedTx> for Root {
     }
 }
 
+/// Compute a fixed number of levels inside each aligned group. The initial
+/// level must contain at least two groups. The final partial group still
+/// contributes one parent per level even when it starts with a single node.
+fn grouped_parents(
+    level: &mut [[u8; 32]],
+    pair: impl Fn(&[[u8; 32]]) -> [u8; 32] + Send + Sync,
+) -> Vec<[u8; 32]> {
+    const WIDTH: usize = 256;
+    debug_assert!(level.len() > WIDTH);
+    level
+        .par_chunks_mut(WIDTH)
+        .map(|nodes| {
+            let mut count = nodes.len();
+            for _ in 0..WIDTH.ilog2() {
+                let parents = count.div_ceil(2);
+                for i in 0..parents {
+                    // Write only after reading both children. No later pair
+                    // on this level reads an earlier child's slot.
+                    nodes[i] = pair(&nodes[2 * i..(2 * i + 2).min(count)]);
+                }
+                count = parents;
+            }
+            nodes[0]
+        })
+        .collect()
+}
+
+/// Returns parents of one or more tree levels, applying `pair` to each two neighbouring nodes. A
+/// level with an odd number of nodes ends in a chunk of one.
+///
+/// Splits large levels across threads. Small levels stay on this thread, where splitting costs
+/// more than it saves.
+fn hash_levels(
+    level: &mut [[u8; 32]],
+    pair: impl Fn(&[[u8; 32]]) -> [u8; 32] + Send + Sync,
+) -> Vec<[u8; 32]> {
+    // For large blocks, schedule independent sets of pairs together
+    // so workers synchronize once across the group instead of at every level.
+    if level.len() >= 4096 {
+        return grouped_parents(level, pair);
+    }
+    if level.len() >= PARALLEL_MERKLE_LEVEL_MIN {
+        level.par_chunks(2).map(pair).collect()
+    } else {
+        level.chunks(2).map(pair).collect()
+    }
+}
+
 impl std::iter::FromIterator<transaction::Hash> for Root {
     /// # Panics
     ///
@@ -216,14 +268,11 @@ impl std::iter::FromIterator<transaction::Hash> for Root {
     {
         let mut hashes = hashes.into_iter().map(|hash| hash.0).collect::<Vec<_>>();
         while hashes.len() > 1 {
-            hashes = hashes
-                .chunks(2)
-                .map(|chunk| match chunk {
-                    [h1, h2] => hash_txid_pair(h1, h2),
-                    [h1] => hash_txid_pair(h1, h1),
-                    _ => unreachable!("chunks(2)"),
-                })
-                .collect();
+            hashes = hash_levels(&mut hashes, |chunk| match chunk {
+                [h1, h2] => hash_txid_pair(h1, h2),
+                [h1] => hash_txid_pair(h1, h1),
+                _ => unreachable!("chunks(2)"),
+            });
         }
         Self(hashes[0])
     }
@@ -389,13 +438,10 @@ impl std::iter::FromIterator<transaction::AuthDigest> for AuthDataRoot {
         assert!(hashes.len().is_power_of_two());
 
         while hashes.len() > 1 {
-            hashes = hashes
-                .chunks(2)
-                .map(|chunk| match chunk {
-                    [h1, h2] => hash_auth_data_pair(h1, h2),
-                    _ => unreachable!("number of nodes is always even since tree is full"),
-                })
-                .collect();
+            hashes = hash_levels(&mut hashes, |chunk| match chunk {
+                [h1, h2] => hash_auth_data_pair(h1, h2),
+                _ => unreachable!("number of nodes is always even since tree is full"),
+            });
         }
 
         Self(hashes[0])
@@ -425,6 +471,69 @@ mod tests {
                     .map(|tx| tx.hash())
                     .collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn trees_match_serial_computation_across_parallel_cutoff() {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("the test thread pool starts");
+
+            // Cover the cutoff and levels that shrink across it, including odd levels
+            // whose last hash must be paired with itself.
+            for count in [
+                511u32, 512, 513, 1023, 1024, 1025, 3001, 4095, 4096, 4097, 4351, 4352, 4353,
+                32_040, 65_537,
+            ] {
+                let leaves: Vec<[u8; 32]> = (0..count)
+                    .map(|i| {
+                        let mut leaf = [0u8; 32];
+                        leaf[..4].copy_from_slice(&i.to_le_bytes());
+                        leaf
+                    })
+                    .collect();
+
+                let mut level = leaves.clone();
+                while level.len() > 1 {
+                    let mut next = Vec::new();
+                    for pair in level.chunks(2) {
+                        next.push(hash_txid_pair(&pair[0], pair.get(1).unwrap_or(&pair[0])));
+                    }
+                    level = next;
+                }
+
+                let mut auth_level = leaves.clone();
+                auth_level.resize(leaves.len().next_power_of_two(), [0; 32]);
+                while auth_level.len() > 1 {
+                    auth_level = auth_level
+                        .chunks(2)
+                        .map(|pair| hash_auth_data_pair(&pair[0], &pair[1]))
+                        .collect();
+                }
+
+                let (root, auth_root) = pool.install(|| {
+                    (
+                        leaves
+                            .iter()
+                            .copied()
+                            .map(transaction::Hash)
+                            .collect::<Root>(),
+                        leaves
+                            .iter()
+                            .copied()
+                            .map(AuthDigest)
+                            .collect::<AuthDataRoot>(),
+                    )
+                });
+                assert_eq!(
+                    (root, auth_root),
+                    (Root(level[0]), AuthDataRoot(auth_level[0])),
+                    "{count} leaves with {threads} workers"
+                );
+            }
         }
     }
 

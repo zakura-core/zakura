@@ -3,8 +3,8 @@
 use proptest::prelude::*;
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     serialization::{SerializationError, TrustedPreallocate, ZcashDeserializeInto, ZcashSerialize},
+    transaction::MAX_TRANSACTION_BYTES,
     transparent,
 };
 
@@ -86,7 +86,7 @@ fn map_entries_are_capped_at_the_registered_types() {
 fn block_sized_maps_are_rejected_by_their_count() {
     let _init_guard = zakura_test::init();
 
-    let count = MAX_BLOCK_BYTES / RawBundle::min_serialized_size();
+    let count = MAX_TRANSACTION_BYTES / RawBundle::min_serialized_size();
     let mut bytes = Envelope::empty().header;
     bytes.extend(compact_size(0));
     bytes.extend(map(count, |_| bundle_entry(0, 0, &[])));
@@ -114,7 +114,7 @@ proptest! {
     }
 
     /// Every input's effecting data takes `InputEffects::min_serialized_size` bytes, and
-    /// one more input than `max_allocation` cannot fit in a block.
+    /// one more input than `max_allocation` cannot fit in a transaction.
     #[test]
     fn input_effects_size_and_allocation(
         outpoint in any::<transparent::OutPoint>(),
@@ -127,6 +127,6 @@ proptest! {
 
         let smallest_disallowed =
             (InputEffects::max_allocation() + 1) * InputEffects::min_serialized_size();
-        prop_assert!(smallest_disallowed > MAX_BLOCK_BYTES);
+        prop_assert!(smallest_disallowed > MAX_TRANSACTION_BYTES);
     }
 }

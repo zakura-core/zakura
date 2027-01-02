@@ -8,11 +8,11 @@ use std::io;
 use getset::Getters;
 
 use crate::{
-    block::MAX_BLOCK_BYTES,
     primitives::Groth16Proof,
     serialization::{
         serde_helpers, SerializationError, TrustedPreallocate, ZcashDeserialize, ZcashSerialize,
     },
+    transaction::MAX_TRANSACTION_BYTES,
 };
 
 use super::{commitment, keys, note};
@@ -313,8 +313,8 @@ impl TrustedPreallocate for OutputInTransactionV4 {
 
     fn max_allocation() -> u64 {
         // Since a serialized Vec<Output> uses at least one byte for its length,
-        // the max allocation can never exceed (MAX_BLOCK_BYTES - 1) / OUTPUT_SIZE
-        const MAX: u64 = (MAX_BLOCK_BYTES - 1) / OUTPUT_SIZE;
+        // the max allocation can never exceed (MAX_TRANSACTION_BYTES - 1) / OUTPUT_SIZE
+        const MAX: u64 = (MAX_TRANSACTION_BYTES - 1) / OUTPUT_SIZE;
         // # Consensus
         //
         // > [NU5 onward] nSpendsSapling, nOutputsSapling, and nActionsOrchard MUST all be less than 2^16.

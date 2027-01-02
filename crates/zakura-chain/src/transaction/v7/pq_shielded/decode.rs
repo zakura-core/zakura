@@ -7,7 +7,7 @@ use super::{
     IndexedPayment, JoinSplit, OrchardKeySwitch, SaplingWithdrawal, SignedPqShieldedTransaction,
 };
 use crate::{
-    block::{Height, MAX_BLOCK_BYTES},
+    block::Height,
     ironwood, orchard,
     parameters::NetworkUpgrade,
     sapling,
@@ -15,7 +15,7 @@ use crate::{
         SerializationError::{self, Parse},
         TrustedPreallocate, ZcashDeserialize,
     },
-    transaction::{Hash, LockTime, Transaction},
+    transaction::{Hash, LockTime, Transaction, MAX_TRANSACTION_BYTES},
     transparent,
 };
 use halo2::pasta::{group::ff::PrimeField, pallas};
@@ -101,7 +101,8 @@ fn index_transparent(view: TransparentView<'_>) -> Result<TransparentBundle, Ser
     if view.inputs.len() as u64 > InputEffects::max_allocation()
         || view.pq_inputs.len() as u64 > InputEffects::max_allocation()
         || view.outputs.len() as u64 > transparent::Output::max_allocation()
-        || view.pq_outputs.len() as u64 > MAX_BLOCK_BYTES / transparent::PQ_OUTPUT_BYTES as u64
+        || view.pq_outputs.len() as u64
+            > MAX_TRANSACTION_BYTES / transparent::PQ_OUTPUT_BYTES as u64
     {
         return Err(Parse("too many v7 transparent inputs or outputs"));
     }

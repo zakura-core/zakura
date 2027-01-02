@@ -62,15 +62,33 @@ impl Descriptor {
         Some((header, Self(tail.try_into().ok()?)))
     }
 
+    pub(in crate::zakura::bpv1) fn matches_parity(&self, bytes: &[u8], stripes: usize) -> bool {
+        stripes.checked_mul(32) == Some(bytes.len()) && digest(PARITY, &[bytes]) == self.0[..32]
+    }
+
     pub(in crate::zakura::bpv1) fn parity(
         &self,
         bytes: &[u8],
         stripes: usize,
     ) -> Option<Vec<Digest>> {
-        if bytes.len() != stripes.checked_mul(32)? || digest(PARITY, &[bytes]) != self.0[..32] {
+        self.matches_parity(bytes, stripes).then(|| roots(bytes))?
+    }
+
+    pub(in crate::zakura::bpv1) fn checked_metadata<'a>(
+        &self,
+        bytes: &'a [u8],
+        stripes: usize,
+    ) -> Option<(&'a [u8], &'a [u8])> {
+        if bytes.len() > MAX_BYTES {
             return None;
         }
-        roots(bytes)
+        let (sources, tx) = bytes.split_at_checked(stripes.checked_mul(32)?)?;
+        if digest(SOURCE, &[sources]) != self.0[32..64]
+            || digest(TRANSACTIONS, &[tx]) != self.0[64..]
+        {
+            return None;
+        }
+        Some((sources, tx))
     }
 
     pub(in crate::zakura::bpv1) fn metadata(
@@ -81,15 +99,7 @@ impl Descriptor {
         body: usize,
         r: usize,
     ) -> Option<(Layout, Vec<Digest>)> {
-        if bytes.len() > MAX_BYTES {
-            return None;
-        }
-        let (sources, tx) = bytes.split_at_checked(stripes.checked_mul(32)?)?;
-        if digest(SOURCE, &[sources]) != self.0[32..64]
-            || digest(TRANSACTIONS, &[tx]) != self.0[64..]
-        {
-            return None;
-        }
+        let (sources, tx) = self.checked_metadata(bytes, stripes)?;
         let layout = parse_transactions(tx, count, body, r)?;
         if layout.stripes != stripes {
             return None;

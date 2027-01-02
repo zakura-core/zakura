@@ -57,10 +57,7 @@ async fn retry_belongs_to_the_saved_connection_and_a_late_miner_can_repair() {
     let generation = lock(&state.active)[&id].generation;
     state.close(id, generation, |_, _| {});
     assert!(announce(2, 1).is_none());
-    assert_eq!(
-        lock(&state.requested).admit(id, (node_id(3), 3)),
-        Some(false)
-    );
+    assert_eq!(lock(&state.requested).admit(id, (node_id(3), 3)), None);
     let (mut rx, retry) = announce(3, 2).unwrap();
     assert!(retry);
     assert_eq!(
@@ -280,22 +277,51 @@ async fn fetch_after_stall(original_replies: bool) {
 
 #[tokio::test]
 async fn invalid_announcement_preserves_another_suppliers_offer() {
-    retry_from_miner(Some(ANNOUNCE)).await;
+    retry_from_miner(SetupCase::Invalid(ANNOUNCE)).await;
 }
 
 #[tokio::test]
 async fn invalid_sections_preserve_another_suppliers_offer() {
-    retry_from_miner(Some(ROOTS)).await;
-    retry_from_miner(Some(META)).await;
+    retry_from_miner(SetupCase::Invalid(ROOTS)).await;
+    retry_from_miner(SetupCase::Invalid(META)).await;
 }
 
 #[tokio::test]
 async fn miner_replays_setup_when_a_relay_announces_first_and_then_stalls() {
-    retry_from_miner(None).await;
+    retry_from_miner(SetupCase::EarlyMiner).await;
 }
 
-async fn retry_from_miner(invalid: Option<u8>) {
+#[tokio::test]
+async fn miner_supplies_sections_after_stalled_announcement() {
+    retry_from_miner(SetupCase::Stall).await;
+}
+
+#[tokio::test]
+async fn corrupt_late_roots_do_not_displace_the_miners_reply() {
+    retry_from_miner(SetupCase::LateInvalid(ROOTS)).await;
+}
+
+#[tokio::test]
+async fn corrupt_late_metadata_does_not_displace_the_miners_reply() {
+    retry_from_miner(SetupCase::LateInvalid(META)).await;
+}
+
+#[tokio::test]
+async fn unrelated_announcement_preserves_the_miners_retry() {
+    retry_from_miner(SetupCase::Newcomer).await;
+}
+
+enum SetupCase {
+    EarlyMiner,
+    Invalid(u8),
+    Stall,
+    LateInvalid(u8),
+    Newcomer,
+}
+
+async fn retry_from_miner(case: SetupCase) {
     use crate::zakura::bpv1::test_support::connect;
+    use SetupCase::*;
     let shutdown = CancellationToken::new();
     let verifier = ScriptedVerifier::new(VerifierVerdict::Valid);
     let make = |n, ports| start(Profile::W2, regtest_nu7(), node_id(n), ports, &shutdown);
@@ -304,6 +330,8 @@ async fn retry_from_miner(invalid: Option<u8>) {
     let (c, _relay) = make(3, Bpv1Ports::default());
     connect(&a, node_id(1), &b, node_id(2), &shutdown);
     connect(&b, node_id(2), &c, node_id(3), &shutdown);
+    let (d, _other) = make(4, Bpv1Ports::default());
+    connect(&b, node_id(2), &d, node_id(4), &shutdown);
     let (tx, mut data) = framed_channel(8);
     let (meta_tx, mut metadata) = framed_channel(8);
     let _original = {
@@ -336,12 +364,7 @@ async fn retry_from_miner(invalid: Option<u8>) {
         let roots = data.recv().await.unwrap();
         let meta = metadata.recv().await.unwrap();
         let seed = data.recv().await.unwrap();
-        if let Some(kind) = invalid {
-            // Save the other offer before the bad peer opens the inbox.
-            inject(1, frame(id, OFFER, &[]));
-            if kind != ANNOUNCE {
-                inject(3, announce.clone());
-            }
+        let corrupt = |kind| {
             let mut bad = match kind {
                 ANNOUNCE => announce.clone(),
                 ROOTS => roots.clone(),
@@ -349,25 +372,49 @@ async fn retry_from_miner(invalid: Option<u8>) {
             };
             *bad.payload.last_mut().unwrap() ^= 1;
             inject(3, bad);
-        } else {
-            inject(3, announce.clone());
-            inject(1, announce.clone());
-            inject(1, roots.clone());
-            inject(1, meta.clone());
+        };
+        match case {
+            EarlyMiner => {
+                inject(3, announce.clone());
+                inject(1, announce.clone());
+                inject(1, roots.clone());
+                inject(1, meta.clone());
+            }
+            Invalid(kind) => {
+                inject(1, frame(id, OFFER, &[]));
+                if kind != ANNOUNCE {
+                    inject(3, announce.clone());
+                }
+                corrupt(kind);
+            }
+            Stall | LateInvalid(_) | Newcomer => {
+                inject(3, announce.clone());
+                inject(1, frame(id, OFFER, &[]));
+                if matches!(case, Newcomer) {
+                    corrupt(ROOTS);
+                }
+            }
         }
-        // Only the real miner can answer the receiver's FETCH.
+        // Reading the replay proves that the miner has received FETCH.
         let replay = data.recv().await.unwrap();
         assert_eq!(replay, announce);
-        if invalid.is_some() {
-            wait_until("failed supplier released the inbox", || {
-                !lock(&receiver.node.parity.active).contains_key(&id)
-            })
-            .await;
-            inject(3, announce.clone());
-            assert!(!lock(&receiver.node.parity.active).contains_key(&id));
-        }
-        if invalid == Some(ROOTS) {
-            time::sleep(Duration::from_millis(600)).await;
+        match case {
+            LateInvalid(kind) => corrupt(kind),
+            Invalid(_) | Newcomer => {
+                wait_until("failed supplier released the inbox", || {
+                    !lock(&receiver.node.parity.active).contains_key(&id)
+                })
+                .await;
+                inject(
+                    if matches!(case, Newcomer) { 4 } else { 3 },
+                    announce.clone(),
+                );
+                assert!(!lock(&receiver.node.parity.active).contains_key(&id));
+                if matches!(case, Invalid(ROOTS)) {
+                    time::sleep(Duration::from_millis(600)).await;
+                }
+            }
+            Stall | EarlyMiner => {}
         }
         inject(1, replay);
         let replay = data.recv().await.unwrap();

@@ -825,7 +825,7 @@ pub(super) async fn receive(
             let Ok(event) = control.try_recv() else { break };
             recovery.handle(routes, event);
         }
-        if let Some(link) = routes.fetch_sections(node, &mut asked_relays) {
+        if let Some(link) = routes.fetch_sections(node, &mut asked_relays, descriptor, len) {
             Some(link.cancel)
         } else if current.is_cancelled() {
             None
@@ -912,7 +912,7 @@ pub(super) async fn receive(
         let mut active = lock(&node.parity.active);
         let inbox = active.get_mut(&id)?;
         inbox.setup = false;
-        inbox.fetched.clear();
+        inbox.fetch = None;
         inbox.alternatives.clear();
     }
     routes.offer_block(

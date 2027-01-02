@@ -630,7 +630,13 @@ impl Routes {
             p.link.id == event.peer && p.link.gen == event.gen && !p.link.cancel.is_cancelled()
         })
     }
-    pub(super) fn fetch_sections(&self, node: &SharedNode, next: &mut usize) -> Option<Link> {
+    pub(super) fn fetch_sections(
+        &self,
+        node: &SharedNode,
+        next: &mut usize,
+        descriptor: codec::sections::Descriptor,
+        stripes: usize,
+    ) -> Option<Link> {
         while let Some(peer) = self.relay.supplier(*next) {
             *next += 1;
             let Some(link) = self
@@ -646,7 +652,14 @@ impl Routes {
             if link.ctrl.try_send(frame(self.id, FETCH, &[])).is_ok() {
                 // The descriptor authenticates either reply. A slow peer can still
                 // provide a missing section after we ask another supplier.
-                inbox.fetched.push((link.id, link.gen));
+                let fetch = inbox.fetch.get_or_insert_with(|| {
+                    Box::new(SectionFetch {
+                        descriptor,
+                        stripes,
+                        suppliers: inbox.owner.into_iter().collect(),
+                    })
+                });
+                fetch.suppliers.push((link.id, link.gen));
                 inbox.alternatives.retain(|(id, _)| *id != link.id);
                 return Some(link.clone());
             }

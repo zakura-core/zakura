@@ -499,12 +499,20 @@ pub(super) fn publish(
     Ok(())
 }
 
+// A stalled setup can receive the same section from multiple connections.
+// Only this path checks the committed digest before giving away a one-shot slot.
+struct SectionFetch {
+    descriptor: codec::sections::Descriptor,
+    stripes: usize,
+    suppliers: Vec<(NodeId, u64)>,
+}
+
 struct Inbox {
     events: mpsc::Sender<Event>,
     symbols: Option<mpsc::Sender<Event>>,
     owner: Option<(NodeId, u64)>,
     setup: bool,
-    fetched: Vec<(NodeId, u64)>,
+    fetch: Option<Box<SectionFetch>>,
     // Keep identities only. A rejected announcement must not consume other suppliers' offers.
     alternatives: Vec<(NodeId, u64)>,
     metadata: Option<oneshot::Sender<Event>>,
@@ -519,10 +527,21 @@ struct Inbox {
 }
 
 impl Inbox {
+    fn section(&mut self, kind: u8) -> &mut Option<oneshot::Sender<Event>> {
+        if kind == META {
+            &mut self.metadata
+        } else {
+            &mut self.roots
+        }
+    }
+
     fn remember(&mut self, peer: NodeId, gen: u64) -> bool {
         if !self.setup
             || self.owner.is_some_and(|(id, _)| id == peer)
-            || self.fetched.iter().any(|(id, _)| *id == peer)
+            || self
+                .fetch
+                .as_ref()
+                .is_some_and(|fetch| fetch.suppliers.iter().any(|(id, _)| *id == peer))
             || self.alternatives.len() >= MAX_ACTIVE
             || self.alternatives.iter().any(|(id, _)| *id == peer)
         {
@@ -822,7 +841,7 @@ fn open(
         symbols: owner.map(|_| data.clone()),
         owner,
         setup: owner.is_some(),
-        fetched: Vec::new(),
+        fetch: None,
         alternatives: Vec::new(),
         metadata: metadata_slot,
         roots: owner.map(|_| parity),
@@ -965,13 +984,32 @@ pub(super) fn receive(
             inbox.remember(peer, gen);
         }
         if matches!(kind, META | ROOTS) {
-            if inbox.owner == Some((peer, gen)) || inbox.fetched.contains(&(peer, gen)) {
-                let slot = if kind == META {
-                    &mut inbox.metadata
+            let source = (peer, gen);
+            if let Some(fetch) = &inbox.fetch {
+                if !fetch.suppliers.contains(&source) {
+                    return None;
+                }
+                let (generation, descriptor, stripes) =
+                    (inbox.generation, fetch.descriptor, fetch.stripes);
+                inbox.section(kind).as_ref()?;
+                // Hash outside the shared lock. A different supplier can win
+                // the slot or the receiver can retire while we check the bytes.
+                drop(active);
+                let valid = if kind == META {
+                    descriptor.checked_metadata(event.body(), stripes).is_some()
                 } else {
-                    &mut inbox.roots
+                    descriptor.matches_parity(event.body(), stripes)
                 };
-                let _ = slot.take()?.send(event);
+                let mut active = lock(&node.parity.active);
+                let inbox = active.get_mut(&id).filter(|i| i.generation == generation)?;
+                let suppliers = &mut inbox.fetch.as_mut()?.suppliers;
+                if !valid {
+                    suppliers.retain(|s| *s != source);
+                } else if suppliers.contains(&source) {
+                    let _ = inbox.section(kind).take()?.send(event);
+                }
+            } else if inbox.owner == Some(source) {
+                let _ = inbox.section(kind).take()?.send(event);
             }
             return None;
         }
@@ -1138,7 +1176,7 @@ fn failed_proposal_retires_only_its_own_worker_and_writers() {
             symbols: None,
             owner: None,
             setup: false,
-            fetched: Vec::new(),
+            fetch: None,
             alternatives: Vec::new(),
             roots: None,
             metadata: None,

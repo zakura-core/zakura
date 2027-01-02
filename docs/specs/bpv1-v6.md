@@ -49,10 +49,15 @@ setup ends the wait. The receiver limits each peer to two of four active
 slots and checks the header against the propagation window before claiming
 the body. A fetch tries another offering neighbour after 500 ms of silence
 or a disconnect. The receiver can still authenticate a late reply from an
-earlier supplier. It requests symbols from the peer that supplied the last
+earlier supplier. Once several suppliers can reply, the receiver checks each
+section against the descriptor before accepting it. A corrupt reply rules
+out that connection for the remaining sections of this setup.
+The receiver requests symbols from the peer that supplied the last
 missing section. A late announcement can provide a repair route.
 After setup fails, the receiver remembers failed announcers and eligible
-retries by connection for up to 12 seconds. It keeps at most 512 such records.
+retries by connection for up to 12 seconds. While a retry is available,
+only an eligible connection can reopen that block. The receiver keeps
+at most 512 such records.
 The node retains at most four offers per pending hash.
 Each peer can offer up to four pending hashes. Completed jobs allow two seconds for late repairs.
 An active repair can extend that time by one second per 16 MiB of block

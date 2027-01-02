@@ -57,16 +57,24 @@ impl Offers {
             return Some(false);
         }
         let now = Instant::now();
-        match self
+        let mut reserved = false;
+        for entry in self
             .history
             .iter()
             .rev()
             .take_while(|s| now.duration_since(s.at) < TTL)
-            .find(|s| s.id == id && s.source == source)
         {
-            Some(s) => s.retry.then_some(true),
-            None => Some(false),
+            if entry.id != id {
+                continue;
+            }
+            if entry.source == source {
+                return entry.retry.then_some(true);
+            }
+            reserved |= entry.retry;
         }
+        // The previous receiver released its body claim. Only a saved connection
+        // can resume it. A fresh announcement must leave its offers intact.
+        (!reserved).then_some(false)
     }
 
     pub(super) fn take(&mut self, id: block::Hash) -> Vec<Event> {

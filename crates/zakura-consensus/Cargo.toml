@@ -1,6 +1,6 @@
 [package]
 name = "zakura-consensus"
-version = "23.0.0"
+version = "24.0.0"
 authors.workspace = true
 description = "Implementation of Zcash consensus checks for the Zakura node. Internal crate, published to support cargo install zakura"
 license.workspace = true
@@ -73,7 +73,7 @@ zcash_primitives = { workspace = true }
 
 zakura-script = { path = "../zakura-script", version = "8.0.0" }
 zakura-state = { path = "../zakura-state", version = "23.0.0" }
-zakura-node-services = { path = "../zakura-node-services", version = "9.0.0" }
+zakura-node-services = { path = "../zakura-node-services", version = "10.0.0" }
 zakura-rt = { path = "../zakura-rt", version = "0.6.0" }
 zakura-chain = { path = "../zakura-chain", version = "19.0.0", features = ["pq-shielded-verification"] }
 zakura-header-chain = { path = "../zakura-header-chain", version = "8.0.0" }

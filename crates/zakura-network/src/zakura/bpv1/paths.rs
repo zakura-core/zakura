@@ -52,6 +52,19 @@ pub enum PathDirection {
     Seed,
 }
 
+/// Relay scoring inputs stay valid until the next path refresh.
+#[derive(Clone, Copy)]
+pub(super) struct RelayPath {
+    rtt: Duration,
+    rate_bps: u64,
+}
+
+impl RelayPath {
+    pub(super) fn eta(self, ahead: u64, bytes: u64) -> Duration {
+        arrival_duration(self.rtt, ahead.saturating_add(bytes), self.rate_bps)
+    }
+}
+
 /// One arrival estimate and the path terms it used (`decision-12`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Arrival {
@@ -61,6 +74,17 @@ pub struct Arrival {
     pub rtt: Duration,
     /// Bandwidth used for the estimate, in bytes per second (always `>= 1`).
     pub rate_bps: u64,
+}
+
+impl Arrival {
+    /// Whether the path takes `bytes` of a `part_bytes` part behind
+    /// `ahead_bytes`. The pull cap is the same for every form of a part.
+    pub(super) fn has_room(&self, ahead_bytes: u64, bytes: u64, part_bytes: u64) -> bool {
+        let cap = part_bytes
+            .saturating_mul(2)
+            .max(transfer_bytes(self.rtt, self.rate_bps).saturating_mul(2));
+        ahead_bytes.saturating_add(bytes) <= cap
+    }
 }
 
 /// Medians over measured peers, recomputed whenever an entry changes.
@@ -223,6 +247,8 @@ pub struct PeerPaths {
     max_loss_ppm: u32,
     /// The latest time the table has seen, which decays miss scores.
     now: Option<Instant>,
+    /// Reusable scratch buffer for computing medians without per-tick allocation.
+    scratch: Vec<u128>,
 }
 
 impl Default for PeerPaths {
@@ -234,6 +260,7 @@ impl Default for PeerPaths {
             medians: Medians::default(),
             max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
             now: None,
+            scratch: Vec::new(),
         }
     }
 }
@@ -354,8 +381,10 @@ impl PeerPaths {
                 rate_out: estimate.rate_out.filter(|&r| r > 0),
                 loss_ppm: estimate.loss_ppm.map(|loss| loss.min(1_000_000)),
             };
-            self.entries.insert(peer, normalized);
-            observed = true;
+            if self.entries.get(&peer) != Some(&normalized) {
+                self.entries.insert(peer, normalized);
+                observed = true;
+            }
         }
         if observed {
             self.recompute_medians();
@@ -488,6 +517,22 @@ impl PeerPaths {
         arrival_duration(rtt, bytes, rate_bps)
     }
 
+    /// Apply the same loss and miss penalties as supplier selection.
+    pub(super) fn relay_path(&self, peer: &NodeId) -> RelayPath {
+        let (rtt, rate) = self.resolve(peer, PathDirection::Seed);
+        RelayPath {
+            rtt,
+            rate_bps: self.penalized(peer, rate),
+        }
+    }
+
+    /// Independent reference for the replay and cache equivalence tests.
+    #[cfg(all(test, not(zakura_sim)))]
+    pub(super) fn ranked_seed_time(&self, peer: &NodeId, ahead: u64, bytes: u64) -> Duration {
+        let arrival = self.arrival(peer, PathDirection::Seed, ahead, bytes, Instant::now());
+        self.ranked_duration(peer, &arrival, ahead.saturating_add(bytes))
+    }
+
     /// The rate at which `holder` pushes one copy of each part to its
     /// slowest peer, `push_rate(H)`. This node cannot see the holder's
     /// paths, so the holder's bandwidth to this node stands in, or the median
@@ -506,6 +551,36 @@ impl PeerPaths {
         let (rtt, push_rate) = self.resolve(holder, PathDirection::Pull);
         self.seed_time(holder, seed_bytes)
             .saturating_add(arrival_duration(rtt, pushed_bytes, push_rate))
+    }
+
+    /// Effective aggregate egress rate of a `Spread` holder: starts from
+    /// `baseline` (typically [`HOLDER_EGRESS_BYTES_PER_SEC`]) rather than the
+    /// single-connection inbound `rate_in`, and penalizes only by excess path
+    /// loss above the peer median and decayed deadline misses.
+    pub fn holder_egress_rate(&self, holder: &NodeId, baseline: u64) -> u64 {
+        effective_rate(
+            baseline.max(1),
+            self.excess_loss_ppm(holder),
+            self.decayed_misses_milli(holder),
+        )
+    }
+
+    /// Estimates `Spread` holder push completion using [`Self::holder_egress_rate`]
+    /// for the aggregate `recipients`-peer fanout rather than single-stream
+    /// `rate_in`, while keeping single-link [`Self::seed_time`] for Hop 1.
+    pub fn push_arrival_homogeneous(
+        &self,
+        holder: &NodeId,
+        seed_bytes: u64,
+        pushed_bytes: u64,
+        recipients: u64,
+        baseline: u64,
+    ) -> Duration {
+        let (rtt, _) = self.resolve(holder, PathDirection::Pull);
+        let rate = self.holder_egress_rate(holder, baseline);
+        let egress_bytes = pushed_bytes.saturating_mul(recipients.max(1));
+        self.seed_time(holder, seed_bytes)
+            .saturating_add(arrival_duration(rtt, egress_bytes, rate))
     }
 
     /// Estimate full holder egress with a penalty from the locally observed
@@ -582,11 +657,10 @@ impl PeerPaths {
         part_bytes: u64,
         now: Instant,
     ) -> Option<Arrival> {
-        let arrival = self.arrival(peer, PathDirection::Pull, ahead_bytes, part_bytes, now);
-        let cap = part_bytes
-            .saturating_mul(2)
-            .max(transfer_bytes(arrival.rtt, arrival.rate_bps).saturating_mul(2));
-        (ahead_bytes.saturating_add(part_bytes) <= cap).then_some(arrival)
+        let arrival = self.pull_arrival(peer, ahead_bytes, part_bytes, now);
+        arrival
+            .has_room(ahead_bytes, part_bytes, part_bytes)
+            .then_some(arrival)
     }
 
     /// Filters the proposer's neighbours to those whose seed arrival for
@@ -626,42 +700,59 @@ impl PeerPaths {
     }
 
     fn recompute_medians(&mut self) {
-        let mut rtts: Vec<u128> = self
-            .entries
-            .values()
-            .filter_map(|e| e.min_rtt.map(|d| d.as_nanos()))
-            .collect();
-        let mut rates_in: Vec<u128> = self
-            .entries
-            .keys()
-            .chain(
-                self.samples
-                    .keys()
-                    .filter(|p| !self.entries.contains_key(*p)),
-            )
-            .filter_map(|peer| self.bw_in(peer).map(u128::from))
-            .collect();
-        let mut rates_out: Vec<u128> = self
-            .entries
-            .values()
-            .filter_map(|e| e.rate_out.map(u128::from))
-            .collect();
-        let mut losses: Vec<u128> = self
-            .entries
-            .values()
-            .filter_map(|e| e.loss_ppm.map(u128::from))
-            .collect();
         let defaults = Medians::default();
         // A median of `u64` values fits in `u64`.
         let to_u64 = |v: u128| u64::try_from(v).unwrap_or(u64::MAX);
+
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.reserve(self.entries.len().saturating_sub(scratch.capacity()));
+
+        scratch.clear();
+        scratch.extend(
+            self.entries
+                .values()
+                .filter_map(|e| e.min_rtt.map(|d| d.as_nanos())),
+        );
+        let rtt = median(&mut scratch).map_or(defaults.rtt, |ns| Duration::from_nanos(to_u64(ns)));
+
+        scratch.clear();
+        scratch.extend(
+            self.entries
+                .keys()
+                .chain(
+                    self.samples
+                        .keys()
+                        .filter(|p| !self.entries.contains_key(*p)),
+                )
+                .filter_map(|peer| self.bw_in(peer).map(u128::from)),
+        );
+        let rate_in = median(&mut scratch).map_or(defaults.rate_in, to_u64);
+
+        scratch.clear();
+        scratch.extend(
+            self.entries
+                .values()
+                .filter_map(|e| e.rate_out.map(u128::from)),
+        );
+        let rate_out = median(&mut scratch).map_or(defaults.rate_out, to_u64);
+
+        scratch.clear();
+        scratch.extend(
+            self.entries
+                .values()
+                .filter_map(|e| e.loss_ppm.map(u128::from)),
+        );
+        // A median of `u32` values fits in `u32`.
+        let loss_ppm = median(&mut scratch).map_or(defaults.loss_ppm, |ppm| {
+            u32::try_from(ppm).unwrap_or(u32::MAX)
+        });
+
+        self.scratch = scratch;
         self.medians = Medians {
-            rtt: median(&mut rtts).map_or(defaults.rtt, |ns| Duration::from_nanos(to_u64(ns))),
-            rate_in: median(&mut rates_in).map_or(defaults.rate_in, to_u64),
-            rate_out: median(&mut rates_out).map_or(defaults.rate_out, to_u64),
-            // A median of `u32` values fits in `u32`.
-            loss_ppm: median(&mut losses).map_or(defaults.loss_ppm, |ppm| {
-                u32::try_from(ppm).unwrap_or(u32::MAX)
-            }),
+            rtt,
+            rate_in,
+            rate_out,
+            loss_ppm,
         };
     }
 }
@@ -681,14 +772,16 @@ pub fn arrival_duration(rtt: Duration, bytes: u64, rate_bps: u64) -> Duration {
 }
 
 fn median(vals: &mut [u128]) -> Option<u128> {
-    if vals.is_empty() {
+    let len = vals.len();
+    if len == 0 {
         return None;
     }
-    vals.sort_unstable();
-    let mid = vals.len() / 2;
-    if vals.len().is_multiple_of(2) {
-        Some(vals[mid - 1] / 2 + vals[mid] / 2 + (vals[mid - 1] % 2 + vals[mid] % 2) / 2)
+    let mid = len / 2;
+    let (lower, &mut hi, _) = vals.select_nth_unstable(mid);
+    if len.is_multiple_of(2) {
+        let lo = *lower.iter().max()?;
+        Some(lo / 2 + hi / 2 + (lo % 2 + hi % 2) / 2)
     } else {
-        Some(vals[mid])
+        Some(hi)
     }
 }

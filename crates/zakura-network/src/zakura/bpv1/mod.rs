@@ -20,6 +20,7 @@ pub mod commitment;
 pub mod compact;
 pub mod config;
 pub mod memory;
+mod parity;
 pub mod paths;
 pub mod peer;
 pub mod ports;
@@ -39,8 +40,6 @@ mod blocks_tests;
 mod close_tests;
 #[cfg(test)]
 mod compact_tests;
-#[cfg(all(test, not(zakura_sim)))]
-mod conformance_tests;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub mod fuzz;
 #[cfg(all(test, not(zakura_sim)))]
@@ -91,8 +90,8 @@ pub use peer::{
     Retire, Seed, Seeds, ServeDone, ServePartQueued, LIVENESS_COOLDOWN, PULL_WINDOW, SLOW_X,
 };
 pub use ports::{
-    classify_body_verification_class, BlockFallbackPort, BlockVerifierPort, BodyStorePort,
-    HeaderAdmissionPort, HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture,
+    classify_body_verification_class, BlockFallbackPort, BlockStreamHandle, BlockVerifierPort,
+    BodyStorePort, HeaderAdmissionPort, HeaderChainAdmissionAdapter, MemoryBodyStore, PortFuture,
 };
 pub use profile::{Coding, LayoutError, Profile, NODE_PROFILE, W2_PROFILE_ID};
 pub use proposer::{

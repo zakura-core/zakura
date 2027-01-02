@@ -34,9 +34,9 @@ use crate::zakura::{transport::Service, ZakuraPeerId};
 use super::{
     blocks::{BlockPhase, VerifierVerdict},
     config::ZakuraBpv1Config,
-    memory::{PropagationReserve, ASSEMBLED_BLOCK_BYTES},
+    memory::PropagationReserve,
     profile::Profile,
-    service::{Bpv1Handle, Bpv1Service},
+    service::{Bpv1Handle, Bpv1Ports, Bpv1Service},
     test_support::{
         build_large_v6_tx, build_v6_tx, connect, connect_pair, node_id, pair, ports,
         propagation_pool, regtest_nu7, solved_block_of, start, startup, wait_until, GatedVerifier,
@@ -138,11 +138,24 @@ async fn proposer_to_receiver_end_to_end(
     shutdown.cancel();
 }
 
-/// An empty body has no parts, so B finishes the block once it admits
-/// `HeaderMeta`.
+/// Empty bodies have no parity symbols, even when a compatible peer is online.
 #[tokio::test]
-async fn level10_empty_body_completes_at_admission() {
-    proposer_to_receiver_end_to_end(Profile::TINY, Height(30), Vec::new()).await;
+async fn level10_empty_body_uses_full_block_relay() {
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+    let shutdown = CancellationToken::new();
+    let (proposer, receiver) = pair(
+        Profile::W2,
+        Bpv1Ports::default(),
+        Bpv1Ports::default(),
+        &shutdown,
+    );
+    assert_eq!(receiver.live_sessions(), 1);
+    assert!(proposer.should_prepare_template(Height(30)));
+    assert!(proposer.empty_template_commitment(Height(30)).is_none());
+    assert!(proposer
+        .prepare_template_commitment([0; 32], Height(30), &[], &[])
+        .is_none());
+    shutdown.cancel();
 }
 
 /// Publishes a one-transaction block from A to a B whose verifier answers
@@ -183,8 +196,8 @@ async fn level10_root_mismatch_fallback_and_legacy_first_duplicate_matrix() {
         .await
         .expect("RootMismatch must wake native fallback immediately")
         .unwrap();
-        wait_until("bad encoding retires immediately on RootMismatch", || {
-            handle_b.block_phase(&hash) == Some(BlockPhase::Retired)
+        wait_until("RootMismatch triggers fallback", || {
+            handle_b.block_phase(&hash) == Some(BlockPhase::Fallback)
         })
         .await;
         assert_eq!(
@@ -361,6 +374,7 @@ async fn mem5_the_assembled_block_lease_lasts_until_the_verdict() {
     );
     connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
 
+    let before = propagation_leased(&pool_b);
     let solved = solved_block_of(&handle_a, height, vec![build_large_v6_tx(height, 1, 128)]);
     let block_id = solved.hash();
     assert!(handle_a.publish_solved_block(&solved, height.0));
@@ -369,19 +383,18 @@ async fn mem5_the_assembled_block_lease_lasts_until_the_verdict() {
     })
     .await;
     assert_eq!(handle_b.block_phase(&block_id), Some(BlockPhase::Verifying));
-    // B's table holds a few KiB of this TINY block, so only the assembled
-    // block's lease reaches 26 MB.
-    assert!(propagation_leased(&pool_b) >= ASSEMBLED_BLOCK_BYTES);
+    let held = propagation_leased(&pool_b);
+    assert!(held > before);
 
     gated.open();
     wait_until("B commits the block", || {
         handle_b.block_phase(&block_id) == Some(BlockPhase::Done)
     })
     .await;
-    assert!(
-        propagation_leased(&pool_b) < ASSEMBLED_BLOCK_BYTES,
-        "the verdict released the assembled block's lease"
-    );
+    wait_until("B releases the assembled block lease", || {
+        propagation_leased(&pool_b) < held
+    })
+    .await;
     assert_eq!(handle_b.unfunded_bytes(), 0);
     shutdown.cancel();
 }

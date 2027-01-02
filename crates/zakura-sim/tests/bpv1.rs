@@ -553,7 +553,7 @@ fn at_tip() -> MeshScenario {
 }
 
 /// Mirror 0 mines a block while the node's verifier takes 20 s, longer than
-/// the 15 s claim BPv1 takes at admission. Block sync learns the header at
+/// the 12 s claim BPv1 takes at admission. Block sync learns the header at
 /// once and would fetch the body. BPv1's claim keeps it off, and assembly
 /// extends the claim through verification (bpv1-44), so block sync fetches
 /// nothing and BPv1 commits the block.
@@ -633,8 +633,8 @@ fn bpv1_57_withheld_parts_fall_back_to_block_sync() {
 /// Mirror 0 withholds every part of a block past its reconstruction
 /// deadline. Block sync fetches the block after the first repair round
 /// releases the claim, but the node's verifier takes 20 s, so the block
-/// commits only after the deadline. BPv1 keeps it `Collecting` until the
-/// deadline moves it to `Fallback` (bpv1-57), then retires it once block sync
+/// commits only after the deadline. BPv1 keeps collecting during repair,
+/// enters fallback by the deadline and retires the block once block sync
 /// commits it. When the hold lifts, BPv1 drops the late parts and never
 /// submits the block. The next block commits through BPv1.
 #[test]
@@ -658,11 +658,18 @@ fn bpv1_57_a_collecting_block_falls_back_by_its_deadline() {
             .claims
             .next_expiry()
             .expect("BPv1 claims the body");
-        time::sleep_until(deadline - POLL).await;
+        // A 500 ms stall releases the claim. The receiver can still repair
+        // a missing symbol until the repair timer or the outer deadline fires.
+        until(
+            "the first stalled transfer releases the claim",
+            Duration::from_secs(1),
+            || !mesh.node.claims.is_claimed(held.hash, Instant::now()),
+        )
+        .await?;
         let before = mesh.phase(held.hash);
         if before != Some(BlockPhase::Collecting) {
             return Err(format!(
-                "h{} is {before:?} before its deadline",
+                "h{} is {before:?} at the start of repair",
                 held.height.0
             ));
         }
@@ -754,7 +761,7 @@ fn bpv1_57_a_repair_round_race_commits_once() {
 
 /// With the node's default BPv1 configuration and three mirrors, mirror 0
 /// mines three blocks whose 32 KiB bodies each code to more than one source
-/// part, while its link holds every data frame but `HeaderMeta` for 40 ms.
+/// symbol. The relay delays recovery symbols by 40 ms.
 /// BPv1 commits every block, and block sync fetches none.
 #[test]
 fn a_throttled_proposer_link_still_commits_through_bpv1() {
@@ -774,7 +781,10 @@ fn a_throttled_proposer_link_still_commits_through_bpv1() {
             let block = director.mine().await;
             director.committed(block).await?;
             let coding = mesh.node.bpv1.block_coding(&block.hash);
-            if !coding.is_some_and(|coding| coding.stripes * coding.k > 1) {
+            if !coding.is_some_and(|coding| {
+                coding.body_bytes > u64::from(coding.part_bytes)
+                    && (coding.k, coding.n) == (64, 132)
+            }) {
                 return Err(format!(
                     "the node holds no multi-part coding for h{}: {coding:?}",
                     block.height.0

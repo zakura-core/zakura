@@ -15,6 +15,7 @@ use crate::zakura::{ZakuraConnId, ZakuraPeerId};
 /// record.
 #[derive(Clone, Debug, Default)]
 pub struct TxRelaySessions {
+    pub(in crate::zakura) pause: super::pause::Pause,
     live: Arc<Mutex<HashMap<ZakuraPeerId, Vec<SessionName>>>>,
 }
 

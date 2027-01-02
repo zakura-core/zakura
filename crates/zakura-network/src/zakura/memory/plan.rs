@@ -32,10 +32,7 @@ use crate::{
             BLOCK_SYNC_SESSION_BOOKKEEPING_BYTES, BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES,
             DEFAULT_BS_BBR_MIN_CWND_BYTES, LARGEST_SERVED_BLOCK_RESPONSE_BYTES,
         },
-        bpv1::{
-            PropagationReserve, SessionBase as Bpv1SessionBase, ZakuraBpv1Config, NODE_PROFILE,
-            ZAKURA_CAP_BPV1,
-        },
+        bpv1::{PropagationReserve, SessionBase as Bpv1SessionBase, NODE_PROFILE, ZAKURA_CAP_BPV1},
         discovery::{discovery_serving_output_bytes, DISCOVERY_BUDGET},
         handler::{
             remote_bootstrap_peer_count, BASE_SEND_WINDOW_BYTES,
@@ -1342,16 +1339,12 @@ fn configured_checkpoint_range_charge(config: &Config, network: &Network) -> Opt
     )
 }
 
-/// The settings in `config` above their defaults that add to a fixed term or
-/// a reserve. With BPv1 on, its part buffer, its concurrent blocks and its
-/// decode workers size the `Propagation` reserve ([`PropagationReserve`]). A
-/// configured checkpoint list sizes the `Consensus` reserve
-/// ([`consensus_reserve`]).
+/// List settings above their defaults that increase a fixed term or reserve.
+/// The build's block limit determines the parity reserve.
 fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
     let zakura = &config.zakura;
     let memory = &zakura.memory_budget;
     let default_quic = zakura_quic::QuicConfig::default();
-    let default_bpv1 = ZakuraBpv1Config::default();
     let bytes = |bytes: u64| ByteSize(bytes).to_string();
     let derived_reads = derived_read_result_byte_limit(config, network);
     let mut raised = Vec::new();
@@ -1405,28 +1398,6 @@ fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
             "[state] read_result_byte_limit",
             bytes(limit),
             bytes(derived_reads),
-        );
-    }
-    let bpv1 = &zakura.bpv1;
-    if bpv1.enabled && bpv1.part_retention_budget_bytes > default_bpv1.part_retention_budget_bytes {
-        push(
-            "[network.zakura.bpv1] part_retention_budget_bytes",
-            bytes(bpv1.part_retention_budget_bytes),
-            bytes(default_bpv1.part_retention_budget_bytes),
-        );
-    }
-    if bpv1.enabled && bpv1.max_concurrent_blocks > default_bpv1.max_concurrent_blocks {
-        push(
-            "[network.zakura.bpv1] max_concurrent_blocks",
-            bpv1.max_concurrent_blocks.to_string(),
-            default_bpv1.max_concurrent_blocks.to_string(),
-        );
-    }
-    if bpv1.enabled && bpv1.decode_concurrency > default_bpv1.decode_concurrency {
-        push(
-            "[network.zakura.bpv1] decode_concurrency",
-            bpv1.decode_concurrency.to_string(),
-            default_bpv1.decode_concurrency.to_string(),
         );
     }
     let generated_reserve =
@@ -2309,57 +2280,22 @@ mod tests {
         assert!(on_plan.shortfall.is_none() && off_plan.shortfall.is_none());
     }
 
-    /// BP-pt-2: a raised BPv1 setting that grows the `Propagation` reserve past
-    /// `B` makes the plan fall short, and the shortfall names the setting and
-    /// its value. A default BPv1 shortfall names none.
     #[test]
-    fn a_raised_bpv1_reserve_falls_short_and_names_its_setting() {
-        let mut on = zakura_cfg(&Network::Mainnet);
-        on.zakura.bpv1.enabled = true;
-        let budget_b = host_b(16 * GIB);
-        MemoryPlan::size(budget_b, &on, &Network::Mainnet).expect("the default reserve fits");
-
-        let refusal = |config: &Config, budget_b| {
-            MemoryPlan::size(budget_b, config, &Network::Mainnet)
-                .expect("sizes")
-                .shortfall
-                .expect("the plan falls short")
-        };
-        let mut part_buffer = on.clone();
-        part_buffer.zakura.bpv1.part_retention_budget_bytes = 12 * GIB;
-        let mut blocks = on.clone();
-        blocks.zakura.bpv1.max_concurrent_blocks = 2_000;
-        let mut decodes = on.clone();
-        decodes.zakura.bpv1.decode_concurrency = 2_000;
-        for (config, setting, value) in [
-            (
-                &part_buffer,
-                "[network.zakura.bpv1] part_retention_budget_bytes",
-                "12 GiB",
-            ),
-            (
-                &blocks,
-                "[network.zakura.bpv1] max_concurrent_blocks",
-                "2000",
-            ),
-            (&decodes, "[network.zakura.bpv1] decode_concurrency", "2000"),
-        ] {
-            let refusal = refusal(config, budget_b);
-            assert_eq!(
-                refusal
-                    .raised_settings
-                    .iter()
-                    .map(|raised| (raised.setting, raised.configured_value.as_str()))
-                    .collect::<Vec<_>>(),
-                [(setting, value)]
-            );
-            let message = refusal.to_string();
-            assert!(
-                message.contains(&format!("{setting} = {value} adds to it")),
-                "{message}"
-            );
-        }
-        assert!(refusal(&on, GIB).raised_settings.is_empty());
+    fn legacy_delivery_limits_cannot_inflate_the_parity_reserve() {
+        let mut config = zakura_cfg(&Network::Mainnet);
+        let budget = host_b(16 * GIB);
+        let baseline = MemoryPlan::size(budget, &config, &Network::Mainnet).unwrap();
+        config.zakura.bpv1.part_retention_budget_bytes = 12 * GIB;
+        config.zakura.bpv1.decode_concurrency = 2_000;
+        config.zakura.bpv1.max_concurrent_blocks = 2_000;
+        let plan = MemoryPlan::size(budget, &config, &Network::Mainnet).unwrap();
+        assert_eq!(
+            plan.consumer_spec(Consumer::Propagation),
+            baseline.consumer_spec(Consumer::Propagation)
+        );
+        assert!(plan.shortfall.is_none());
+        let short = MemoryPlan::size(GIB, &config, &Network::Mainnet).unwrap();
+        assert!(short.shortfall.unwrap().raised_settings.is_empty());
     }
 
     /// mem-14 (`overrides-warn`):

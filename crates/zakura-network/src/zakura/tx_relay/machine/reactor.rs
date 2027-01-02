@@ -89,11 +89,13 @@ pub(crate) struct Reactor {
     /// session starts or ends, and on the refresh timer, so it is sticky in
     /// between.
     places: HashMap<SessionId, usize>,
+    /// How many times it ranked the sessions.
+    rankings: u64,
     /// Each session's smoothed round-trip time, as its routine last
     /// reported it.
     rtts: HashMap<SessionId, Duration>,
     /// The deterministic source of the random places.
-    random: u64,
+    pub(in crate::zakura::tx_relay) random: u64,
     /// When the ranking is next refreshed.
     next_refresh: Option<Time>,
 }
@@ -413,6 +415,16 @@ impl Reactor {
             .enumerate()
             .map(|(place, session)| (*session, place))
             .collect();
+        self.rankings = self.rankings.wrapping_add(1);
+    }
+
+    /// How many times it ranked the sessions.
+    pub(crate) fn rankings(&self) -> u64 {
+        self.rankings
+    }
+
+    pub(crate) fn ranked_count(&self) -> usize {
+        self.places.len()
     }
 
     /// `session`'s place in the ranking, from 0.

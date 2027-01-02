@@ -8,7 +8,7 @@
 //! charge that closes the peer's other sessions or the go passing to the
 //! next one, goes out as a [`NodeEffect`] for the caller to route.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use zakura_chain::transaction::{UnminedTx, UnminedTxId};
 use zakura_node_services::mempool::port::{
@@ -17,14 +17,15 @@ use zakura_node_services::mempool::port::{
 use zakura_rt::collections::{HashMap, HashSet};
 
 use super::{
+    feed::Batch,
     file,
     peer::{Hello, PeerState, Pending, Request, Reserving},
     reactor::SessionAdmission,
-    wanted::{Admission, Changes},
-    CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
-    PoolView, RelayEffect, SessionId, Shared, Time, Unfunded, Unreserved, Verdict, Violation,
-    WaiterId, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW,
-    MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES,
+    wanted::{Admission, Chance, Changes},
+    CallId, CloseReason, EntryGen, FanOut, Granted, HaveRoom, Mail, NodeEffect, Paid, PeerKey,
+    PoolView, RelayEffect, SessionId, Shared, ShortIds, Time, Unfunded, Unreserved, Verdict,
+    Violation, WaiterId, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW,
+    LATE_READS, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -51,11 +52,31 @@ pub(crate) struct Submitted {
     pub(crate) exempt: bool,
 }
 
+/// What the reactor said of a session at its last step, for what the session
+/// does without the node's lock.
+#[derive(Clone, Debug, Default)]
+struct Standing {
+    /// It has the go.
+    go: bool,
+    /// Its place in the ranking.
+    rank: Option<usize>,
+    ranked: usize,
+    /// The ids of the bodies its peer's ended sessions still have waiting
+    /// for a verdict.
+    unsettled: Vec<UnminedTxId>,
+}
+
 /// One session's machine. See the module docs.
 #[derive(Debug)]
 pub(crate) struct PeerMachine {
     session: SessionId,
     now: Time,
+    fan_out: FanOut,
+    short_ids: ShortIds,
+    standing: Standing,
+    pub(crate) pause: crate::zakura::tx_relay::pause::Pause,
+    /// When it last read the pool.
+    read_at: Time,
     /// Everything about its peer.
     pub(crate) state: PeerState,
     /// Which id each of its reservations is for, outside submissions.
@@ -70,7 +91,7 @@ pub(crate) struct PeerMachine {
     /// leaves another way, which costs one look.
     held_due: Option<Time>,
     /// What comes due with no input, apart from the wanted table's own
-    /// times, the backoff and its peer's cooldown. See [`Timers`].
+    /// times, its look for room and its peer's cooldown. See [`Timers`].
     timers: Timers,
     /// No `Have` goes before this: the last try found no room for every
     /// requested body, its last `Have` unwritten, or the byte rate short.
@@ -92,6 +113,43 @@ pub(crate) struct PeerMachine {
     part_full: bool,
 }
 
+impl FanOut {
+    /// Rotate the first recipients across large peer sets. Everyone else
+    /// waits for the usual advert deadline.
+    fn announce_first(
+        self,
+        rank: Option<usize>,
+        peers: usize,
+        short: u64,
+        size: Option<u32>,
+    ) -> bool {
+        if peers > self.window_small && !self.advert_delay.is_zero() {
+            selected_rank(rank, peers, short, self.window(size))
+        } else {
+            self.at_once(rank, size)
+        }
+    }
+}
+
+fn selected_rank(rank: Option<usize>, peers: usize, short: u64, width: usize) -> bool {
+    rank.is_none_or(|r| {
+        peers <= width || (r + peers - (short % peers as u64) as usize) % peers < width
+    })
+}
+
+#[test]
+fn relay_rotates_ten_destinations() {
+    for short in 0..79 {
+        assert_eq!(
+            (0..79)
+                .filter(|r| selected_rank(Some(*r), 79, short, 10))
+                .count(),
+            10
+        );
+    }
+    assert!(selected_rank(Some(4), 5, 0, 10));
+}
+
 impl PeerMachine {
     /// A session of `peer` opens. It gets the go once every older session
     /// of the peer ended. While the peer's park runs, it is parked at once
@@ -107,6 +165,11 @@ impl PeerMachine {
         let mut machine = Self {
             session,
             now,
+            fan_out: shared.fan_out,
+            short_ids: shared.short_ids.clone(),
+            standing: Standing::default(),
+            pause: Default::default(),
+            read_at: now,
             state: PeerState::new(peer),
             reservations: HashMap::default(),
             submitted_at: HashMap::default(),
@@ -189,7 +252,40 @@ impl PeerMachine {
         self.settle(shared, pool);
     }
 
-    /// A `Have` arrived with these ids and sizes.
+    /// A `Have` arrived with these ids and sizes. Takes its credit and marks
+    /// the ids known, which touch only this session, so the IO calls it
+    /// without the node's lock. Returns the entries for [`Self::have`], which
+    /// needs the lock: those the pool doesn't hold, which this node may
+    /// want, and those beside a request. If there are none, the credit they
+    /// free goes back through [`Self::grant`]. Returns `None` for a `Have`
+    /// past the credit, which [`Self::credit_overrun`] ends the session for.
+    pub(crate) fn hear(
+        &mut self,
+        pool: &dyn PoolView,
+        mut entries: Vec<(UnminedTxId, u32)>,
+    ) -> Option<Vec<(UnminedTxId, u32)>> {
+        if self.ended {
+            return Some(Vec::new());
+        }
+        // Credit comes first, whatever the session holds: this node booked
+        // every grant before sending it, so a conformant peer never passes
+        // what it was granted.
+        self.state.granted = self.state.granted.checked_sub(entries.len())?;
+        let ids = entries.iter().map(|(id, _)| (*id, self.short_ids.of(id)));
+        self.state.mark_all_known(ids, pool.last_seq());
+        entries.retain(|(id, _)| self.state.requests.contains_key(id) || !pool.holds(id));
+        Some(entries)
+    }
+
+    /// The peer sent more `Have` entries than this node granted.
+    pub(crate) fn credit_overrun(&mut self, shared: &mut Shared, pool: &dyn PoolView, now: Time) {
+        self.enter(shared, pool, now);
+        if !self.ended {
+            self.violation(shared, Violation::CreditOverrun);
+        }
+    }
+
+    /// Takes the entries of a `Have` that [`Self::hear`] returned.
     pub(crate) fn have(
         &mut self,
         shared: &mut Shared,
@@ -201,13 +297,6 @@ impl PeerMachine {
         if self.ended {
             return;
         }
-        // Credit comes first, whatever the session holds: this node booked
-        // every grant before sending it, so a conformant peer never passes
-        // what it was granted.
-        let Some(left) = self.state.granted.checked_sub(entries.len()) else {
-            return self.violation(shared, Violation::CreditOverrun);
-        };
-        self.state.granted = left;
         if self.may_take(shared) {
             self.take_ids(shared, pool, entries);
         } else {
@@ -218,8 +307,6 @@ impl PeerMachine {
             // whose peer cools, which this node grants credit but doesn't ask
             // until the cooldown ends. Each takes a credit slot, so the
             // credit bounds them. An id it already holds takes no second.
-            let ids = entries.iter().map(|(id, _)| (*id, shared.short(*id)));
-            self.state.mark_all_known(ids, pool.last_seq());
             let state = &mut self.state;
             for (id, size) in entries.iter().copied() {
                 if pool.holds(&id) || size > shared.max_tx_bytes {
@@ -393,7 +480,7 @@ impl PeerMachine {
     ) {
         let seq = pool.last_seq();
         let size = u32::try_from(body.size()).unwrap_or(u32::MAX);
-        let short = shared.short(id);
+        let short = self.short_ids.of(&id);
         if !self.check_arrival(shared, id, size) {
             return;
         }
@@ -433,7 +520,7 @@ impl PeerMachine {
         if self.ended {
             return;
         }
-        let short = shared.short(id);
+        let short = self.short_ids.of(&id);
         let Some(request) = self.state.requests.shift_remove(&id) else {
             self.violation(shared, Violation::Unrequested);
             return self.settle(shared, pool);
@@ -449,10 +536,11 @@ impl PeerMachine {
         // Either way the peer had its try at this entry.
         self.tried(shared, id, request.generation);
         if let Some(reservation) = request.reservation {
-            // The fetch ended without a body, which the pool logs. A
-            // `NotFound` past the deadline held no slot, and the deadline
-            // already shrank the window.
-            self.state.not_admitted();
+            // Mining or a local admission can race the answer. Otherwise a
+            // peer could keep a grown window by replying just in time.
+            if !request.mined && !pool.holds_mined(&id.mined_id()) {
+                self.state.not_admitted();
+            }
             self.reservations.remove(&reservation);
             shared
                 .effects
@@ -473,7 +561,10 @@ impl PeerMachine {
                     self.state.waiting.insert(id, size);
                 }
             }
-            Some(size) => self.take_ids(shared, pool, &[(id, size)]),
+            Some(size) => {
+                self.state.mark_known(id, short, pool.last_seq());
+                self.take_ids(shared, pool, &[(id, size)]);
+            }
             // If the pool already holds the id, an admission this session
             // skipped while the request was out is announced now.
             None => self.reconsider_advert(shared, pool, id, request.admission_seen),
@@ -522,7 +613,7 @@ impl PeerMachine {
             if announced {
                 self.state.announced.remove(&id);
             }
-            self.state.parked.forget(shared.short(id));
+            self.state.parked.forget(self.short_ids.of(&id));
         }
         let session = self.session;
         if servable {
@@ -637,7 +728,7 @@ impl PeerMachine {
         // arrives, so however many ids its peer announced since, the skip set
         // still holds this one when the admission is read.
         let peer = self.state.peer;
-        let short = shared.short(id);
+        let short = self.short_ids.of(&id);
         self.state.mark_known(id, short, pool.last_seq());
         shared.node.push(NodeEffect::Known {
             peer,
@@ -664,26 +755,43 @@ impl PeerMachine {
         self.settle(shared, pool);
     }
 
-    /// The pool published a batch, which is in `batch`, and `pool` is the
-    /// pool after it. If the batch turned the pool on again, a session with
-    /// the go opens again first, as a restart does.
+    /// The routine reads the pool's newest publication, `pool`. If it turned
+    /// the pool on again, a session with the go opens again, as a restart
+    /// does. The changes it brought come next, through [`Self::read_log`].
     pub(crate) fn pool_changed(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
-        batch: &[Logged],
         activated: bool,
         now: Time,
     ) {
         self.enter(shared, pool, now);
+        shared.pool_read(pool.live());
         if self.ended {
             return;
         }
+        self.read_at = self.now;
         if activated && shared.reactor.has_go(self.state.peer, self.session) {
             self.open(shared, pool);
         }
-        self.read_log(shared, pool, batch);
         self.settle(shared, pool);
+    }
+
+    /// Lower ranks batch publications. Rotation can select any rank for
+    /// immediate delivery, so limit the batch interval to 25 milliseconds.
+    pub(crate) fn reads_from(&self) -> Time {
+        // No size has a wider window than the smallest.
+        if self.fan_out.at_once(self.standing.rank, Some(0)) {
+            return Time::ZERO;
+        }
+        let mut interval = self.fan_out.advert_delay / LATE_READS;
+        // In the rotating relay a rotating rank can become an immediate
+        // destination on the next publication. Still batch nearby updates.
+        if self.standing.ranked > self.fan_out.window_small && !self.fan_out.advert_delay.is_zero()
+        {
+            interval = interval.min(Duration::from_millis(25));
+        }
+        self.read_at.saturating_add(interval)
     }
 
     /// The IO lost its place in the pool's change log and read the whole
@@ -700,9 +808,11 @@ impl PeerMachine {
         now: Time,
     ) {
         self.enter(shared, pool, now);
+        shared.pool_read(pool.live());
         if self.ended {
             return;
         }
+        self.read_at = self.now;
         // A snapshot that turns the pool on, such as the first one the
         // routine reads, opens a session with the go, as `pool_changed`
         // does, so every one announces the whole pool whatever its rank.
@@ -743,13 +853,19 @@ impl PeerMachine {
             // supplied: the skip set marks it known again, as the
             // supplier's own session does.
             Mail::Known(id) => {
-                let short = shared.short(id);
+                let short = self.short_ids.of(&id);
                 self.state.mark_known(id, short, pool.last_seq());
             }
         }
     }
 
     // Outputs and observations.
+
+    /// Whether an announcement waits for a `Have` that the peer's credit
+    /// covers.
+    pub(crate) fn wants_have(&self) -> bool {
+        !self.ended && self.state.announced.queued() > 0 && self.state.peer_credit > 0
+    }
 
     /// The `Have` to send now, if one may go: as [`Self::take_have`] takes
     /// them, up to [`MAX_HAVE_ENTRIES`] of its queued announcements and
@@ -774,6 +890,10 @@ impl PeerMachine {
         if self.ended || queued == 0 || self.have_due.is_some_and(|due| now < due) {
             return Vec::new();
         }
+        if self.pause.active() {
+            metrics::counter!("zakura.p2p.tx_relay.pause_have_deferred").increment(1);
+            return Vec::new();
+        }
         self.have_due = None;
         let wait = if room.free <= MAX_SERVES {
             Some(now.saturating_add(HAVE_RETRY))
@@ -788,6 +908,10 @@ impl PeerMachine {
         if let Some(at) = wait {
             self.have_due = Some(at);
             self.timers.push(at, Timer::Have);
+            return Vec::new();
+        }
+        if !self.pause.try_commit() {
+            metrics::counter!("zakura.p2p.tx_relay.pause_have_deferred").increment(1);
             return Vec::new();
         }
         self.take_have(pool, MAX_HAVE_ENTRIES)
@@ -835,11 +959,30 @@ impl PeerMachine {
         self.state.announced.queued()
     }
 
-    /// The earliest time after now that something of this session's
-    /// becomes due with no other input: a deadline, a held advert, the end
-    /// of its peer's cooldown, the end of the backoff while it holds ids, or
-    /// the end of the retry delay of the id it would claim next.
-    pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
+    /// Whether a change to an id can concern this session: it has pending ids.
+    pub(crate) fn holds_pending(&self) -> bool {
+        self.state.pending.len() > 0
+    }
+
+    /// The earliest shared-state deadline for this session (its next look for
+    /// room while it waits in line, or the end of its peer's cooldown),
+    /// computed under the shared lock.
+    pub(crate) fn shared_deadline(&self, shared: &Shared) -> Option<Time> {
+        if self.ended {
+            return None;
+        }
+        let now = self.now;
+        let room = shared.wanted.looks_again(self.session, now);
+        let cooling = shared.reactor.cooling_until(self.state.peer, now);
+        [room, cooling].into_iter().flatten().min()
+    }
+
+    /// Combines this session's local timers and pending retry times with a
+    /// [`Self::shared_deadline`] captured at the end of its last step. A
+    /// decided id frees its credit when the session reads the ring, which
+    /// wakes nobody. So a session whose peer is short of credit reads it
+    /// again within a [`GRANT_INTERVAL`].
+    pub(crate) fn next_deadline_with_shared(&self, shared_deadline: Option<Time>) -> Option<Time> {
         if self.ended {
             return None;
         }
@@ -849,11 +992,45 @@ impl PeerMachine {
             .iter()
             .find(|(at, timer)| *at > now && self.timer_stands(*at, *timer))
             .map(|(at, _)| at);
-        let holds = self.state.pending.len() > 0;
-        let backoff = shared.wanted.backoff_until(now).filter(|_| holds);
-        let cooling = shared.reactor.cooling_until(self.state.peer, now);
         let ready = self.state.pending.next_ready_after(now);
-        [timer, backoff, cooling, ready].into_iter().flatten().min()
+        let short = self.holds_pending() && self.state.granted < HAVE_CREDIT / 2;
+        let credit = short.then(|| now.saturating_add(GRANT_INTERVAL));
+        [timer, shared_deadline, ready, credit]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The earliest time after now that something of this session's
+    /// becomes due with no other input: a deadline, a held advert, the end
+    /// of its peer's cooldown, its next look for room while it waits in line,
+    /// the end of the retry delay of the id it would claim next, or its next
+    /// read of the ring while its peer is short of credit.
+    #[cfg(test)]
+    pub(crate) fn next_deadline(&self, shared: &Shared) -> Option<Time> {
+        self.next_deadline_with_shared(self.shared_deadline(shared))
+    }
+
+    /// Whether it has an id to claim now that it knows of, for the composed
+    /// invariants.
+    #[cfg(test)]
+    pub(crate) fn has_claim(&self, shared: &Shared, pool: &dyn PoolView) -> bool {
+        let unread = self.unread(shared);
+        self.next_claim(shared, pool)
+            .is_some_and(|pending| !unread.contains(&pending.id))
+    }
+
+    /// The ids it holds whose change it has not read off the ring yet.
+    #[cfg(test)]
+    pub(crate) fn unread(&self, shared: &Shared) -> HashSet<UnminedTxId> {
+        match shared
+            .wanted
+            .changes_since(self.ring_cursor, self.session)
+            .0
+        {
+            Changes::Ids(ids) => ids.into_iter().collect(),
+            Changes::Overrun => self.state.pending.iter().map(|held| held.id).collect(),
+        }
     }
 
     /// How many timers it keeps, standing or not.
@@ -925,38 +1102,45 @@ impl PeerMachine {
             return;
         }
         self.fill(shared, pool);
-        self.grant(shared);
+        if let Some(add) = self.grant(self.now) {
+            let session = self.session;
+            shared.effects.push(RelayEffect::Credit { session, add });
+        }
         self.drop_stale_timers();
+        let peer = self.state.peer;
+        self.standing = Standing {
+            go: shared.reactor.has_go(peer, self.session),
+            rank: shared.reactor.rank(self.session),
+            ranked: shared.reactor.ranked_count(),
+            unsettled: shared.reactor.unsettled_ids(peer),
+        };
     }
 
     /// Grants the peer every free credit slot, once at least [`GRANT_MIN`]
-    /// are free and [`GRANT_INTERVAL`] passed since the last grant. The
-    /// grant is booked before it goes, so the peer never holds more credit
-    /// than this node counts. Fewer free slots wait for more to free, and
-    /// set no timer.
-    fn grant(&mut self, shared: &mut Shared) {
+    /// are free and [`GRANT_INTERVAL`] passed since the last grant, and
+    /// returns how many. The grant is booked before it goes, so the peer
+    /// never holds more credit than this node counts. Fewer free slots wait
+    /// for more to free, and set no timer. It touches only this session.
+    pub(crate) fn grant(&mut self, now: Time) -> Option<u32> {
         let free = self.state.free_credit();
-        if free < GRANT_MIN {
+        if self.ended || free < GRANT_MIN {
             self.grant_due = None;
-            return;
+            return None;
         }
         let due = self
             .last_grant
-            .map_or(self.now, |at| at.saturating_add(GRANT_INTERVAL));
-        if due > self.now {
+            .map_or(now, |at| at.saturating_add(GRANT_INTERVAL));
+        if due > now {
             if self.grant_due != Some(due) {
                 self.grant_due = Some(due);
                 self.timers.push(due, Timer::Grant);
             }
-            return;
+            return None;
         }
         self.grant_due = None;
-        self.last_grant = Some(self.now);
+        self.last_grant = Some(now);
         self.state.granted += free;
-        shared.effects.push(RelayEffect::Credit {
-            session: self.session,
-            add: u32::try_from(free).expect("a grant is at most HAVE_CREDIT, which fits a u32"),
-        });
+        Some(u32::try_from(free).expect("a grant is at most HAVE_CREDIT, which fits a u32"))
     }
 
     /// Ends this session if a charge in this step closed its peer.
@@ -1003,76 +1187,113 @@ impl PeerMachine {
         }
     }
 
-    /// Reads one published batch from the cursor. The pool is the pool
-    /// after the batch.
-    fn read_log(&mut self, shared: &mut Shared, pool: &dyn PoolView, batch: &[Logged]) {
-        let (peer, session) = (self.state.peer, self.session);
-        if !shared.reactor.has_go(peer, session) {
-            return;
+    /// Reads `batches`, the changes since its last read, right after
+    /// [`Self::pool_changed`] read the publication they end at, which left
+    /// the pool on if `live`. It touches only this session, so the IO calls
+    /// it without the node's lock. Returns the adverts that go at once.
+    pub(crate) fn read_log(
+        &mut self,
+        live: bool,
+        batches: &[Arc<Batch>],
+        now: Time,
+    ) -> Vec<RelayEffect> {
+        let mut adverts = Vec::new();
+        let Some(oldest) = batches.first() else {
+            return adverts;
+        };
+        if self.ended || !self.standing.go {
+            return adverts;
         }
-        let last_seq = pool.last_seq();
-        if self.state.cursor >= last_seq {
-            return;
-        }
-        let rank = shared.reactor.rank(session);
-        for logged in batch {
-            let (seq, short) = (logged.seq, logged.short);
-            if seq <= self.state.cursor {
-                continue;
-            }
-            match logged.change {
-                Change::Added(id) => {
-                    let size = pool.size(&id);
-                    let state = &mut self.state;
-                    if let Some(request) = state.requests.get_mut(&id) {
-                        // Skipped below while the request is out. A later
-                        // `NotFound` counts the advert's delay from now.
-                        request.admission_seen.get_or_insert(self.now);
-                    }
-                    // A re-admission restores what a reset parked, if the
-                    // pool holds the id after the batch. Any addition does,
-                    // not only the id's last change: a later reset of the id
-                    // in the batch parks the advert again.
-                    if pool.holds(&id) {
-                        state.unpark(id, short, seq, || shared.reactor.holds_for(peer, id));
-                    }
-                    // Only an id's last change in the batch decides an
-                    // advert, so an addition the batch also removes and
-                    // adds again is announced once. Every session reads
-                    // from the batch's start, so the batch's last change is
-                    // also its read's.
-                    if !logged.last
-                        || !pool.live()
-                        || !pool.holds(&id)
-                        || state.announced.contains_key(&id)
-                        || (state.skips(id, short) || shared.reactor.holds_for(peer, id))
-                        || state.held.contains(id)
-                    {
+        let (session, rank) = (self.session, self.standing.rank);
+        // The adverts held by one read come due together, with the oldest,
+        // so one timer and one `Have` serve them all.
+        let due = oldest.at.saturating_add(self.fan_out.advert_delay);
+        let state = &mut self.state;
+        let unsettled = &self.standing.unsettled;
+        for batch in batches {
+            let mut runs = batch.mined.iter().peekable();
+            let mut index = 0;
+            while index < batch.changes.len() {
+                let logged = &batch.changes[index];
+                if let Some(run) = runs.next_if(|run| run.start == index) {
+                    // A cursor inside this run needs only its suffix.
+                    if logged.seq > state.cursor {
+                        state.forget_mined(run);
+                        index = run.end;
                         continue;
                     }
-                    if shared.fan_out.at_once(rank, size) {
-                        state.announced.insert(id, seq);
-                        shared.effects.push(RelayEffect::Advert { session, id });
-                    } else {
-                        let due = self.now.saturating_add(shared.fan_out.advert_delay);
-                        // One timer stands for every advert due then.
-                        if state.held.push(id, due, short) {
-                            self.timers.push(due, Timer::Held);
-                        }
-                        self.held_due = Some(self.held_due.map_or(due, |held| held.min(due)));
-                    }
                 }
-                Change::Removed {
-                    id,
-                    reason: RemovalReason::Reset,
-                } => self.state.reset(id, short, seq),
-                Change::Removed { id, .. } => self.state.forget(id, short, seq),
-                // A refused re-admission leaves the id out of the pool, as a
-                // removal does.
-                Change::Refused(_) => self.state.parked.forget(short),
+                index += 1;
+                let (seq, short) = (logged.seq, logged.short);
+                if seq <= state.cursor {
+                    continue;
+                }
+                match logged.change {
+                    Change::Added(id) => {
+                        if let Some(request) = state.requests.get_mut(&id) {
+                            // Skipped below while the request is out. A later
+                            // `NotFound` counts the advert's delay from here.
+                            request.admission_seen.get_or_insert(batch.at);
+                        }
+                        let pooled = logged.size.is_some();
+                        // A re-admission restores what a reset parked, if the
+                        // pool holds the id after the batch. Any addition
+                        // does, not only the id's last change: a later reset
+                        // of the id in the batch parks the advert again.
+                        if pooled {
+                            state.unpark(id, short, seq, || unsettled.contains(&id));
+                        }
+                        // Only an id's last change in the batch decides an
+                        // advert, so an addition the batch also removes and
+                        // adds again is announced once.
+                        if !logged.last
+                            || !live
+                            || !pooled
+                            || state.announced.contains_key(&id)
+                            || state.skips(id, short)
+                            || unsettled.contains(&id)
+                            || state.held.contains(id)
+                        {
+                            continue;
+                        }
+                        if due <= now
+                            || self.fan_out.announce_first(
+                                rank,
+                                self.standing.ranked,
+                                short,
+                                logged.size,
+                            )
+                        {
+                            state.announced.insert(id, seq);
+                            adverts.push(RelayEffect::Advert { session, id });
+                        } else {
+                            // One timer stands for every advert due then.
+                            if state.held.push(id, due, short) {
+                                self.timers.push(due, Timer::Held);
+                            }
+                            self.held_due = Some(self.held_due.map_or(due, |held| held.min(due)));
+                        }
+                    }
+                    Change::Removed {
+                        id,
+                        reason: RemovalReason::Reset,
+                    } => state.reset(id, short, seq),
+                    Change::Removed { id, reason } => {
+                        if reason == RemovalReason::Mined {
+                            if let Some(request) = state.requests.get_mut(&id) {
+                                request.mined = true;
+                            }
+                        }
+                        state.forget(id, short, seq);
+                    }
+                    // A refused re-admission leaves the id out of the pool, as
+                    // a removal does.
+                    Change::Refused(_) => state.parked.forget(short),
+                }
             }
+            state.cursor = state.cursor.max(batch.end);
         }
-        self.state.cursor = last_seq;
+        adverts
     }
 
     /// A session with the go that lost its place in the log rebuilds from
@@ -1093,7 +1314,7 @@ impl PeerMachine {
         state.held.retain(|id| pool.holds(id));
         if pool.live() {
             for id in pool.ids() {
-                let short = shared.short(id);
+                let short = self.short_ids.of(&id);
                 if let Some(request) = state.requests.get_mut(&id) {
                     request.admission_seen.get_or_insert(self.now);
                 }
@@ -1105,7 +1326,12 @@ impl PeerMachine {
                 {
                     continue;
                 }
-                if shared.fan_out.at_once(rank, pool.size(&id)) {
+                if shared.fan_out.announce_first(
+                    rank,
+                    shared.reactor.ranked_count(),
+                    short,
+                    pool.size(&id),
+                ) {
                     state.announced.insert(id, last_seq);
                     shared.effects.push(RelayEffect::Advert { session, id });
                 } else {
@@ -1178,7 +1404,7 @@ impl PeerMachine {
     }
 
     /// Ends this session in one step: frees its reservations, claims and
-    /// probe permit, gives up its pending ids, and hands its submissions and
+    /// place in line, gives up its pending ids, and hands its submissions and
     /// open reserve calls to the reactor with their generations.
     pub(crate) fn end_session(&mut self, shared: &mut Shared) {
         if self.ended {
@@ -1186,6 +1412,7 @@ impl PeerMachine {
         }
         self.ended = true;
         let (peer, session, now) = (self.state.peer, self.session, self.now);
+        shared.wanted.leave(session);
         // Ending with a claim out is the peer's try at that entry, so neither
         // a replacement session nor a later announcement asks it again.
         let attempts: Vec<(UnminedTxId, EntryGen)> = self
@@ -1216,8 +1443,8 @@ impl PeerMachine {
             shared
                 .wanted
                 .release(*id, reserving.pending.generation, session, now, false);
-            if let Some(generation) = reserving.probe {
-                shared.wanted.return_probe(generation);
+            if let Some(chance) = reserving.chance {
+                shared.wanted.pass_on(chance);
             }
         }
         for (id, request) in &self.state.requests {
@@ -1259,7 +1486,7 @@ impl PeerMachine {
         let (peer, session) = (self.state.peer, self.session);
         let seq = pool.last_seq();
         for id in shared.reactor.unsettled_ids(peer) {
-            let short = shared.short(id);
+            let short = self.short_ids.of(&id);
             self.state.mark_known(id, short, seq);
         }
         // A session that had the go before, such as one the pool's restart
@@ -1271,7 +1498,7 @@ impl PeerMachine {
         state.cursor = seq;
         if pool.live() {
             for id in pool.ids() {
-                let short = shared.short(id);
+                let short = self.short_ids.of(&id);
                 state.unpark(id, short, seq, || shared.reactor.holds_for(peer, id));
                 if !state.announced.contains_key(&id)
                     && !(state.skips(id, short) || shared.reactor.holds_for(peer, id))
@@ -1306,6 +1533,8 @@ impl PeerMachine {
         let waiting: Vec<(UnminedTxId, u32)> = std::mem::take(&mut self.state.waiting)
             .into_iter()
             .collect();
+        let ids = waiting.iter().map(|(id, _)| (*id, self.short_ids.of(id)));
+        self.state.mark_all_known(ids, pool.last_seq());
         self.take_ids(shared, pool, &waiting);
     }
 
@@ -1319,8 +1548,6 @@ impl PeerMachine {
     ) {
         let mut fresh = Vec::new();
         let mut taken: HashSet<UnminedTxId> = HashSet::default();
-        let ids = entries.iter().map(|(id, _)| (*id, shared.short(*id)));
-        self.state.mark_all_known(ids, pool.last_seq());
         let state = &mut self.state;
         for (id, size) in entries.iter().copied() {
             // Announcing an id while a request for it is outstanding says
@@ -1373,7 +1600,7 @@ impl PeerMachine {
             // A cooling peer's id waiting here can be taken first by a
             // `NotFound` that its announcement overtook, and moves its slot.
             self.state.waiting.shift_remove(&id);
-            let generation = shared.wanted.hold(id, self.now);
+            let generation = shared.wanted.hold(id, self.session, self.now);
             self.state.pending.push(Pending {
                 id,
                 generation,
@@ -1398,7 +1625,7 @@ impl PeerMachine {
             return;
         }
         let (peer, session) = (self.state.peer, self.session);
-        let short = shared.short(id);
+        let short = self.short_ids.of(&id);
         let state = &mut self.state;
         if !shared.reactor.has_go(peer, session)
             || state.announced.contains_key(&id)
@@ -1409,12 +1636,17 @@ impl PeerMachine {
             return;
         }
         let rank = shared.reactor.rank(session);
-        let window = shared.fan_out.window(pool.size(&id));
         let now = self.now;
         let due = seen
             .unwrap_or(now)
             .saturating_add(shared.fan_out.advert_delay);
-        let at_once = rank.is_some_and(|rank| rank < window) || due <= now;
+        let at_once = due <= now
+            || shared.fan_out.announce_first(
+                rank,
+                shared.reactor.ranked_count(),
+                short,
+                pool.size(&id),
+            );
         if at_once {
             state.announced.insert(id, pool.last_seq());
             shared.effects.push(RelayEffect::Advert { session, id });
@@ -1556,35 +1788,29 @@ impl PeerMachine {
     }
 
     /// Claims and starts reserve calls while this session has free slots,
-    /// its oldest ready id first. During a backoff only the probe's holder
-    /// may, and while its peer's quarter of `Consumer::Tx` is full
-    /// ([`Self::part_full`]) it claims nothing.
+    /// its oldest ready id first. During a backoff it waits in line and makes
+    /// one call each time its turn comes. While its peer's quarter of
+    /// `Consumer::Tx` is full ([`Self::part_full`]) it claims nothing.
     fn fill(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
         loop {
             self.refile_ring(shared);
-            if self.ended || self.part_full || !pool.live() || shared.stopped {
-                return;
-            }
-            let probe = match shared.wanted.admission(self.session, self.now) {
+            let Some(pending) = self.next_claim(shared, pool) else {
+                return shared.wanted.leave(self.session);
+            };
+            let chance = match shared.wanted.admission(self.session, self.now) {
                 Admission::Closed => return,
                 Admission::Open => None,
-                Admission::Probe(generation) => Some(generation),
-            };
-            let Some(pending) = self.next_claim(shared) else {
-                return;
+                Admission::Chance(chance) => Some(chance),
             };
             shared
                 .wanted
                 .claim(pending.id, pending.generation, self.session);
-            if let Some(generation) = probe {
-                shared.wanted.take_probe(self.session, generation);
-            }
             let call = shared.new_call();
             self.state.reserving.insert(
                 pending.id,
                 Reserving {
                     pending,
-                    probe,
+                    chance,
                     call,
                 },
             );
@@ -1622,7 +1848,9 @@ impl PeerMachine {
             return shared.answer_unknown(answer);
         };
         self.state.reserving.shift_remove(&id);
-        let Reserving { pending, probe, .. } = reserving;
+        let Reserving {
+            pending, chance, ..
+        } = reserving;
         let peer = self.state.peer;
         // A rejection holds only for the chain it was made on. The caller
         // knows the tip it called at and the one it holds now, and a
@@ -1638,26 +1866,29 @@ impl PeerMachine {
                 // The core stopped. `tx-relay` claims nothing more.
                 shared.stopped = true;
                 wanted.release(id, pending.generation, session, now, false);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Ok(granted) if granted.cancelled => {
                 // A cancelled token says nothing about why, so it decides
                 // nothing: the slot goes back and the id is asked about
                 // again, and the current pool answers.
+                wanted.granted(now, chance);
                 shared.give_back(granted.reservation);
-                let wanted = &mut shared.wanted;
-                wanted.release(id, pending.generation, session, now, false);
-                return_probe(wanted, probe);
+                shared
+                    .wanted
+                    .release(id, pending.generation, session, now, false);
             }
             Ok(granted) => {
-                wanted.room();
+                wanted.granted(now, chance);
                 let cooling = shared.reactor.is_cooling(peer, now);
+                // A pause can start while the pool answers a reservation.
+                // Return that slot without starting a request timer.
                 let ready = still_claimed && pool.live() && !cooling;
                 if ready && !granted.has_room {
                     self.state.pending.defer_offer(id, pending.generation, now);
                     wanted.release(id, pending.generation, session, now, false);
                     shared.give_back(granted.reservation);
-                } else if ready {
+                } else if ready && self.pause.try_commit() {
                     self.state.send(pending, granted.reservation, now);
                     // Sending moves every unmissed deadline of the session.
                     for (id, request) in &self.state.requests {
@@ -1668,22 +1899,22 @@ impl PeerMachine {
                     self.reservations.insert(granted.reservation, id);
                     shared.effects.push(RelayEffect::Ask { session, id });
                 } else {
-                    // The peer started cooling, the pool turned off, or the
-                    // claim is gone: nothing is asked for.
+                    if ready {
+                        metrics::counter!("zakura.p2p.tx_relay.pause_grant_returned").increment(1);
+                    }
                     shared.give_back(granted.reservation);
                     shared
                         .wanted
                         .release(id, pending.generation, session, now, cooling);
                 }
-                return_probe(&mut shared.wanted, probe);
             }
             Err(Unreserved::NoRoom) => {
                 wanted.release_no_room(id, pending.generation, session, now);
-                wanted.no_room(now, probe);
+                wanted.no_room(now, chance);
             }
             Err(Unreserved::Pending) => {
                 wanted.release_pending(id, pending.generation, session, now);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Pooled) => {
                 // It settles the id only if the caller's current snapshot
@@ -1695,7 +1926,7 @@ impl PeerMachine {
                 if pooled {
                     wanted.decide(id, pending.generation);
                 }
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Rejected { scope }) => {
                 // The same rule as a verdict's rejection.
@@ -1705,14 +1936,14 @@ impl PeerMachine {
                 if remembered {
                     wanted.decide(id, pending.generation);
                 }
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
             Err(Unreserved::Inactive) => {
                 // The pool turned off, perhaps before a snapshot said so. The
                 // id waits a retry delay, so a missed turn-off and on again
                 // costs one delay, not a busy loop.
                 wanted.release(id, pending.generation, session, now, true);
-                return_probe(wanted, probe);
+                pass_on(wanted, chance);
             }
         }
     }
@@ -1726,7 +1957,16 @@ impl PeerMachine {
     }
 
     /// The oldest id this session may claim now, if it has a free slot.
-    fn next_claim(&self, shared: &Shared) -> Option<Pending> {
+    fn next_claim(&self, shared: &Shared, pool: &dyn PoolView) -> Option<Pending> {
+        if self.ended || self.part_full || !pool.live() || shared.stopped {
+            return None;
+        }
+        if self.pause.active() {
+            if self.holds_pending() {
+                metrics::counter!("zakura.p2p.tx_relay.pause_fetch_deferred").increment(1);
+            }
+            return None;
+        }
         let (peer, session, state) = (self.state.peer, self.session, &self.state);
         if !shared.reactor.has_go(peer, session) || shared.reactor.is_cooling(peer, self.now) {
             return None;
@@ -1734,6 +1974,9 @@ impl PeerMachine {
         let hello = state.hello?;
         debug_assert!(state.window <= hello.serves, "the Hello caps the window");
         if self.in_flight(shared) >= state.window {
+            if state.pending.len() != 0 {
+                metrics::counter!("zakura.p2p.tx_relay.window_full_pending").increment(1);
+            }
             return None;
         }
         let asked = state.asked_bytes();
@@ -1765,7 +2008,11 @@ impl PeerMachine {
     /// Files again every id the ring says changed since this session last
     /// read it, or every id it holds if it fell behind.
     fn refile_ring(&mut self, shared: &mut Shared) {
-        let (changes, end) = shared.wanted.changes_since(self.ring_cursor);
+        if self.state.pending.len() == 0 {
+            self.ring_cursor = shared.wanted.ring_end();
+            return;
+        }
+        let (changes, end) = shared.wanted.changes_since(self.ring_cursor, self.session);
         self.ring_cursor = end;
         let ids: Vec<UnminedTxId> = match changes {
             Changes::Ids(ids) => ids,
@@ -1826,15 +2073,15 @@ impl PeerMachine {
             .copied()
         {
             self.state.reserving.shift_remove(&id);
-            return_probe(&mut shared.wanted, reserving.probe);
+            pass_on(&mut shared.wanted, reserving.chance);
         }
     }
 }
 
-/// Frees the probe permit a call held, if it held one.
-fn return_probe(wanted: &mut super::wanted::WantedIds, probe: Option<u64>) {
-    if let Some(generation) = probe {
-        wanted.return_probe(generation);
+/// Passes on the chance a call was made with, if it had one.
+fn pass_on(wanted: &mut super::wanted::WantedIds, chance: Option<Chance>) {
+    if let Some(chance) = chance {
+        wanted.pass_on(chance);
     }
 }
 

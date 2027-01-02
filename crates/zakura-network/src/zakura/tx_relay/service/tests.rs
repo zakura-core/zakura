@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use futures::FutureExt;
 use zakura_chain::{
     amount::Amount,
     block,
@@ -172,8 +173,10 @@ fn wiring_with(
             short_id_key: 7,
         },
     );
+    let feed = Feed::new(node.shared.short_ids.clone());
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
+        feed: Arc::new(Mutex::new(feed)),
         pool,
         peer_tx: PeerTxBytes::new(&memory_pool),
         memory_pool,
@@ -475,7 +478,11 @@ async fn session_demand_waits_for_the_peers_park_to_end() {
     let (wiring, _handed) = wiring(handle);
     let mut peer_key = blake2b_simd::Params::new();
     peer_key.hash_length(8);
-    let service = TxRelayService { wiring, peer_key };
+    let service = TxRelayService {
+        wiring,
+        peer_key,
+        coordinator: None,
+    };
     let (peer, conn_id) = connection();
     let demand = |id| {
         service.session_demand(
@@ -1295,7 +1302,11 @@ mod real_connection {
         let (wiring, mut handed) = wiring_with(handle, memory_pool.clone());
         let mut peer_key = blake2b_simd::Params::new();
         peer_key.hash_length(8);
-        let service = TxRelayService { wiring, peer_key };
+        let service = TxRelayService {
+            wiring,
+            peer_key,
+            coordinator: None,
+        };
         let (to_data, data_recv) = framed_channel(8);
         let (data_send, from_data) = framed_channel(8);
         let (to_state, state_recv) = framed_channel(8);
@@ -1409,4 +1420,148 @@ fn a_queued_decode_keeps_its_lease_after_session_shutdown() {
     });
     drop(runtime);
     assert_eq!(tx_leased(&memory_pool), 0);
+}
+
+#[tokio::test]
+async fn idle_session_releases_snapshot_and_reads_the_next_publication() {
+    let mut serving = Serving::new(1).await;
+    let pool = &serving.wiring.pool;
+    let snapshot = pool.snapshot().unwrap();
+    assert_eq!(Arc::strong_count(&snapshot), 2);
+    let id = serving.ids[0];
+    drop(snapshot);
+    publish(
+        &serving._inbox,
+        vec![Change::Removed {
+            id,
+            reason: RemovalReason::Evicted,
+        }],
+        vec![],
+    );
+    let view = serving.session.routine.current_view();
+    assert!(!view.holds(&id));
+    assert!(Arc::ptr_eq(&view.0, &pool.snapshot().unwrap()));
+}
+
+#[test]
+fn a_freed_id_wakes_possible_holders_and_a_freed_slot_wakes_the_first_in_line() {
+    use crate::zakura::tx_relay::machine::wanted::Admission::Closed;
+
+    let mut shared = Shared::new(RelayConfig {
+        fan_out: ZakuraTxRelayConfig::default().fan_out(),
+        short_id_key: 7,
+    });
+    let id = transactions(1)[0].transaction.id();
+    let first = SessionId(1);
+    let other = SessionId(2);
+    let alias = SessionId(65);
+    let now = Duration::ZERO;
+    let generation = shared.wanted.hold(id, first, now);
+    shared.wanted.hold(id, alias, now);
+    shared.wanted.unhold(id, generation);
+    let marks = Marks::of(&shared);
+    shared.wanted.claim(id, generation, first);
+    assert!(
+        !marks.take_wakes(&mut shared).any(),
+        "a claim frees nothing"
+    );
+    let marks = Marks::of(&shared);
+    shared.wanted.release(id, generation, first, now, false);
+    let wakes = marks.take_wakes(&mut shared);
+    assert!(wakes.wakes(first, true));
+    assert!(wakes.wakes(alias, true));
+    assert!(!wakes.wakes(alias, false), "it holds nothing now");
+    assert!(!wakes.wakes(other, true));
+    assert!(shared.wanted.decide(id, generation));
+    let quiet = Marks::of(&shared).take_wakes(&mut shared);
+    assert!(
+        !quiet.any() && quiet.called.is_empty(),
+        "nor does a decision"
+    );
+
+    // Two sessions wait for room in the full pool.
+    shared.wanted.no_room(now, None);
+    for session in [first, other] {
+        assert_eq!(shared.wanted.admission(session, now), Closed);
+    }
+    let marks = Marks::of(&shared);
+    shared.wanted.room();
+    let wakes = marks.take_wakes(&mut shared);
+    assert!(!wakes.any(), "a freed slot changes no id");
+    assert_eq!(wakes.called, vec![first]);
+}
+
+/// A session outside the fan-out window reads the pool late, so the end of
+/// one inside it wakes the session that takes its place.
+#[tokio::test]
+async fn a_session_that_enters_the_window_is_woken_to_read_the_pool() {
+    let (handle, inbox) = pool_port();
+    publish(&inbox, vec![], vec![]);
+    let (wiring, _handed) = wiring(handle);
+    let window = ZakuraTxRelayConfig::default().advert_window_small_tx;
+    let mut sessions: Vec<Session> = (0..=window)
+        .map(|n| {
+            let key = u8::try_from(n).expect("a small window");
+            let peer = ZakuraPeerId::new(vec![key; 32]).expect("a valid id");
+            Session::open_as(&wiring, PeerKey(u64::from(key)), (peer, 1))
+        })
+        .collect();
+    let reads_late = |session: &Session| !session.routine.machine.reads_from().is_zero();
+    for session in &mut sessions {
+        session.routine.tick();
+    }
+    let late = sessions
+        .iter()
+        .position(reads_late)
+        .expect("one is outside");
+    let mut late = sessions.remove(late);
+    assert!(!sessions.iter().any(reads_late), "the others are inside");
+    let _ = late.routine.wake.notified().now_or_never();
+    assert!(late.routine.wake.notified().now_or_never().is_none());
+
+    sessions.remove(0).routine.finish();
+    assert!(late.routine.wake.notified().now_or_never().is_some());
+    late.routine.tick();
+    assert!(!reads_late(&late));
+}
+
+#[tokio::test]
+async fn a_panicking_session_leaves_the_coordinator_and_other_sessions_running() {
+    let (pool, _inbox) = pool_port();
+    let (wiring, _handoff) = wiring(pool);
+    let (send, recv) = mpsc::channel(3);
+    let failed = Session::open(&wiring);
+    let cancel = failed.routine.cancel.clone();
+    failed
+        .routine
+        .calls
+        .push(Box::pin(async { panic!("session poll failed") }));
+    let (live_data, data) = framed_channel(1);
+    let (live_state, state) = framed_channel(1);
+    let live = Session::open_as(&wiring, PeerKey(2), (connection().0, 2));
+    let live_cancel = live.routine.cancel.clone();
+    let live_id = live.routine.machine.session();
+    assert!(send.try_send((live.routine, data, state)).is_ok());
+    let (_data, data) = framed_channel(1);
+    let (_state, state) = framed_channel(1);
+    assert!(send.try_send((failed.routine, data, state)).is_ok());
+    let mut coordinator = Box::pin(coordinate(recv));
+    assert!(coordinator.as_mut().now_or_never().is_none());
+    assert!(cancel.is_cancelled());
+    assert!(!failed.cancel.is_cancelled(), "leave the connection open");
+    assert!(!live_cancel.is_cancelled());
+    {
+        let node = wiring.node.lock().expect("node lock");
+        assert_eq!(node.sessions.len(), 1);
+        assert!(node.sessions.contains_key(&live_id));
+    }
+    let next = Session::open_as(&wiring, PeerKey(3), (connection().0, 3));
+    let (later_data, data) = framed_channel(1);
+    let (later_state, state) = framed_channel(1);
+    assert!(send.try_send((next.routine, data, state)).is_ok());
+    drop((send, live_data, live_state, later_data, later_state));
+    tokio::time::timeout(Duration::from_secs(5), coordinator)
+        .await
+        .expect("both sessions finish");
+    assert!(wiring.node.lock().expect("node lock").sessions.is_empty());
 }

@@ -66,10 +66,8 @@ fn engine_snapshot(header_best: Frontier, verified_best: Frontier) -> EngineSnap
     }
 }
 
-/// COMPAT-9: BPv1 stream version 3 rides capability bit 15. A `v1.9.0` peer
-/// offers only the retired bit 12, which selects no BPv1 stream.
 #[tokio::test]
-async fn bpv1_streams_need_the_stream_version_3_bit() {
+async fn only_version_six_selects_all_three_streams() {
     let shutdown = CancellationToken::new();
     let ports = ports(
         10,
@@ -78,15 +76,15 @@ async fn bpv1_streams_need_the_stream_version_3_bit() {
     );
     let (svc, _handle) = start(Profile::TINY, regtest_nu7(), node_id(70), ports, &shutdown);
     let registry = ServiceRegistry::new(vec![svc as Arc<dyn Service>]).unwrap();
-    assert_eq!(ZAKURA_CAP_BPV1, 1 << 15);
+    assert_eq!(ZAKURA_CAP_BPV1, 1 << 22);
     assert!(registry
-        .persistent_streams_for_negotiated((1 << 12) | (1 << 13))
+        .persistent_streams_for_negotiated((1 << 22) - 1)
         .is_empty());
     let streams = registry.persistent_streams_for_negotiated(ZAKURA_CAP_BPV1 | (1 << 12));
-    assert_eq!(streams.len(), 2);
+    assert_eq!(streams.len(), 3);
     assert!(streams
         .iter()
-        .all(|s| s.version == 3 && s.capability == ZAKURA_CAP_BPV1));
+        .all(|s| s.version == 6 && s.capability == ZAKURA_CAP_BPV1));
     shutdown.cancel();
 }
 
@@ -152,35 +150,31 @@ fn pipeline_plans_before_the_pulled_parts_proof_finishes() {
     assert!(plan(&disabled, owed + 1).is_none());
 }
 
-/// An old config that sets the previous values still parses.
 #[test]
-fn holder_policy_defaults_to_spread_with_four_decode_workers() {
-    use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
-    let bpv1 = Config::default().zakura.bpv1;
-    assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
-    assert_eq!(bpv1.decode_concurrency, 4);
-    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
-    let old: ZakuraBpv1Config = toml::from_str(
-        "holder_policy = \"legacy\"\n\
-         nearby_backup_pull_rtt_ms = 0\n\
-         pipeline_pulls = false\n\
-         decode_concurrency = 2\n",
-    )
-    .unwrap();
-    assert_eq!(old.holder_policy, HolderPolicy::Legacy);
-    assert!(old.validate().is_ok());
-}
-
-#[test]
-fn max_degraded_holder_ppm_parses_and_stays_in_bounds() {
+fn v6_rejects_obsolete_delivery_settings() {
     use super::config::ZakuraBpv1Config;
     let default: ZakuraBpv1Config = toml::from_str("").unwrap();
-    assert_eq!(default.max_degraded_holder_ppm, 200_000);
-    for ppm in [0, 250_000, 1_000_000, 1_000_001] {
-        let cfg: ZakuraBpv1Config =
-            toml::from_str(&format!("max_degraded_holder_ppm = {ppm}")).unwrap();
-        assert_eq!(cfg.max_degraded_holder_ppm, ppm);
-        assert_eq!(cfg.validate().is_ok(), ppm <= 1_000_000);
+    assert_eq!(default, ZakuraBpv1Config::default());
+    for setting in [
+        "enabled = true",
+        "compact_proposals = true",
+        "compact_reuse = true",
+        "proposer_direct_copies = true",
+        "proposer_source_first_push = true",
+        "holder_policy = 'legacy'",
+        "max_degraded_holder_ppm = 250000",
+        "nearby_backup_pull_rtt_ms = 25",
+        "pipeline_pulls = true",
+        "max_concurrent_blocks = 4",
+        "early_age_ms = 200",
+        "part_retention_budget_bytes = 4096",
+        "verify_concurrency = 4",
+        "decode_concurrency = 4",
+    ] {
+        assert!(
+            toml::from_str::<ZakuraBpv1Config>(setting).is_err(),
+            "{setting}"
+        );
     }
 }
 
@@ -212,7 +206,10 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     // Each stream's writer holds one encoded frame outside its output gate.
     assert_eq!(
         super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
-        u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
+        super::wire::BPV1_STREAMS
+            .iter()
+            .map(|s| u64::from(s.frame_cap))
+            .sum::<u64>(),
     );
     let expected_delta = u128::from(limits_enabled.total_connections() as u64)
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);
@@ -223,18 +220,20 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     );
     assert!(
         env_enabled.quic_bytes > env_disabled.quic_bytes,
-        "enabled BPv1 registers its two persistent stream kinds in reactor_shares"
+        "enabled BPv1 registers its three persistent stream kinds in reactor_shares"
     );
 
     // The memory plan's session base `b_bpv1` covers the held output the
-    // envelope registers per session and both output gates.
+    // envelope registers per session and all three output gates.
     let base = super::memory::SessionBase::new(&cfg_enabled.zakura.bpv1);
     let held_per_session = (env_enabled.serve_output_bytes - env_disabled.serve_output_bytes)
         / u128::from(limits_enabled.total_connections() as u64);
-    let gates = super::wire::BPV1_CONTROL_BUDGET.output + super::wire::BPV1_DATA_BUDGET.output;
+    let gates = super::wire::BPV1_CONTROL_BUDGET.output
+        + super::wire::BPV1_DATA_BUDGET.output
+        + super::wire::METADATA_BUDGET.output;
     assert!(
         u128::from(base.session) >= held_per_session + u128::from(gates),
-        "a session's base funds its held output and both output gates"
+        "a session's base funds its held output and all three output gates"
     );
 }
 
@@ -304,17 +303,17 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         "pre-NU7 template must not receive a BPv1 commitment"
     );
 
-    // 2. Post-NU7 height produces a 35-byte `BP || 0x01 || C` null-data payload.
+    // 2. Post-NU7 height produces a 35-byte `BP || 0x04 || C` null-data payload.
     let payload1 = handle_a
         .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("post-NU7 template with live peer gets commitment");
-    assert_eq!(&payload1[..3], b"BP\x01");
+    assert_eq!(&payload1[..3], b"BP\x04");
 
     // 3. Second call with same body (header-only template refresh) succeeds via opt-8 reuse.
     let payload2 = handle_a
         .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("header-only refresh reuses encoding");
-    assert_eq!(&payload2[..3], b"BP\x01");
+    assert_eq!(&payload2[..3], b"BP\x04");
 
     // 4. Pool-built coinbase without a BPv1 commitment falls back to existing relay.
     let pool_cb = build_v6_coinbase(Height(12), &[0x51], 1_000_000, vec![], &[]);
@@ -327,7 +326,7 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         "pool-built coinbase without commitment must fall back to existing relay"
     );
 
-    // 5. Solved block carrying the committed OP_RETURN BP 01 C output publishes via BPv1!
+    // 5. Solved block carrying the committed OP_RETURN BP 04 C output publishes via BPv1!
     let mut full_script = vec![0x6a, 0x23];
     full_script.extend_from_slice(&payload2);
     let cb = committed_coinbase(Height(12), &full_script);
@@ -337,8 +336,8 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
 
-    // A template registered under another transaction's ID has paths that miss
-    // the solved header, so publication hashes the supplied server bytes.
+    // Incorrect cached IDs change the descriptor. Even matching server bytes
+    // cannot restore a commitment made with the wrong hint.
     let tx9 = build_v6_tx(Height(12), 9);
     let tx9_bytes = tx9.zcash_serialize_to_vec().unwrap();
     let wrong_id = build_v6_tx(Height(12), 10).unmined_id();
@@ -350,10 +349,8 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    // Server bytes that miss the block key no prepared body, so publication
-    // hashes the block's own body, which the commitment encodes.
-    assert!(handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
-    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
+    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    assert!(!handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
 }
@@ -363,7 +360,7 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
 /// transactions after the coinbase. Paths that miss the solved header fall
 /// back to hashing the block.
 #[tokio::test]
-async fn solve_reuses_template_paths_and_hashes_the_block_when_they_miss() {
+async fn solve_reuses_template_paths_and_rejects_inconsistent_hints() {
     let network = regtest_nu7_at(10);
     let shutdown = CancellationToken::new();
     let (id_a, id_b) = (node_id(55), node_id(56));
@@ -405,20 +402,17 @@ async fn solve_reuses_template_paths_and_hashes_the_block_when_they_miss() {
     let coinbase = prepare(&[build_v6_tx(height, 4).unmined_id()], &tx);
     let solved = block_of(lcr, vec![coinbase, Arc::new(tx)]);
     assert!(
-        handle_a.publish_solved_block(&solved, height.0),
-        "a solve whose template paths miss its header hashes the block instead"
+        !handle_a.publish_solved_block(&solved, height.0),
+        "rebuilding with the correct transaction ID changes the descriptor"
     );
 
     shutdown.cancel();
 }
 
-/// F-880: a long poll's precompute asks for the empty body's payload before
-/// the new tip is known. The answer matches the payload a registered empty
-/// template gets, and it retains nothing, so every issued template still
-/// publishes.
+/// Empty templates use full block relay and leave issued encodings untouched.
 #[tokio::test]
-async fn empty_template_commitment_matches_and_keeps_issued_templates() {
-    use super::proposer::MAX_PREPARED_ENCODINGS;
+async fn empty_templates_leave_issued_commitments_unchanged() {
+    use super::service::parity::PREPARED;
     use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
 
     let network = regtest_nu7_at(10);
@@ -444,7 +438,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
 
     // Issue as many templates as the proposer retains encodings for.
     let lcr = [0x44; 32];
-    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS)
+    let issued: Vec<_> = (1..=PREPARED)
         .map(|tag| {
             let tx = build_v6_tx(Height(12), u8::try_from(tag).unwrap());
             let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
@@ -455,9 +449,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
         })
         .collect();
 
-    let precomputed = handle_a
-        .empty_template_commitment(Height(12))
-        .expect("post-NU7 with a live peer");
+    assert!(handle_a.empty_template_commitment(Height(12)).is_none());
 
     // The oldest issued template still publishes.
     let (tx, payload) = issued[0].clone();
@@ -469,10 +461,10 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
         "the precompute must not evict an issued template"
     );
 
-    // A registered empty template on another parent gets the same payload.
+    // A registered empty template also uses full block relay.
     assert_eq!(
         handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
-        Some(precomputed)
+        None
     );
 
     shutdown.cancel();
@@ -485,7 +477,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
 /// returns why.
 #[tokio::test]
 async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
-    use super::proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS};
+    use super::{proposer::Bpv1PublishSkip, service::parity::PREPARED};
     use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
 
     let network = regtest_nu7_at(10);
@@ -525,7 +517,7 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
     // Four more bodies than the proposer keeps evict the first four
     // encodings. Each restore below evicts the oldest prepared encoding, which
     // is never one of those four.
-    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 4)
+    let issued: Vec<_> = (1..=PREPARED + 4)
         .map(|tag| issue(&handle_a, u8::try_from(tag).unwrap()))
         .collect();
     let (tx, payload) = issued[0].clone();
@@ -584,7 +576,8 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
 #[tokio::test]
 async fn an_unfunded_restore_skips_bpv1_and_leases_nothing() {
     use super::{
-        proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS},
+        proposer::Bpv1PublishSkip,
+        service::parity::PREPARED,
         service::Bpv1Service,
         test_support::{propagation_pool, startup},
     };
@@ -621,7 +614,7 @@ async fn an_unfunded_restore_skips_bpv1_and_leases_nothing() {
         (tx, payload)
     };
     // Later templates evict the first one's encoding.
-    for tag in 2..=MAX_PREPARED_ENCODINGS + 1 {
+    for tag in 2..=PREPARED + 1 {
         let tx = build_v6_tx(height, u8::try_from(tag).unwrap());
         let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
         handle_a
@@ -773,24 +766,16 @@ async fn fix2_committed_tip_retires_done_blocks_and_refuses_old_metadata() {
         handle_b.block_phase(&done.hash()) == Some(BlockPhase::Done)
     })
     .await;
-    assert!(
-        handle_b.retained_part_bytes() > 0,
-        "a done block keeps its parts charged until it retires"
-    );
-
+    assert_eq!(handle_b.block_coding(&done.hash()).unwrap().k, 64);
     let tip = Frontier::new(Height(100), block::Hash([0x64; 32]));
     snapshots_b.send_replace(Some(engine_snapshot(tip, tip)));
-    wait_until("retirement frees the parts", || {
-        handle_b.retained_part_bytes() == 0
+    wait_until("the receiver sees the committed frontier", || {
+        !handle_b.would_admit_height_for_test(10)
     })
     .await;
 
     let old = solved_block(&handle_a, Height(10), 10);
     assert!(handle_a.publish_solved_block(&old, 10));
-    assert!(
-        handle_a.block_phase(&old.hash()).is_some(),
-        "A published it"
-    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         handle_b.block_phase(&old.hash()),
@@ -823,10 +808,11 @@ async fn bpv1_45_a_failed_local_commit_keeps_the_block_from_later_sessions() {
     assert!(handle_a.publish_solved_block(&failed, 10));
     assert!(handle_a.publish_solved_block(&kept, 10));
     handle_a.retire_failed_block(failed.hash());
-    assert_eq!(
-        handle_a.block_phase(&failed.hash()),
-        Some(BlockPhase::Retired)
-    );
+    // Let the first writer run before attaching the new session.
+    wait_until("the first peer receives the surviving block", || {
+        _handle_b.block_phase(&kept.hash()) == Some(BlockPhase::Done)
+    })
+    .await;
 
     let (svc_c, handle_c) = start(Profile::TINY, regtest_nu7(), id_c, valid(), &shutdown);
     connect(&svc_a, id_a, &svc_c, id_c, &shutdown);
@@ -1294,75 +1280,37 @@ fn compact_proposal_respects_the_transaction_limit() {
     }
 }
 
-/// C03, C04, C16. A format switch only affects new templates. A receiver
-/// without a pool verifies the compact proposal from the ordinary seed.
+/// A late solve rebuilds the evicted first body and delivers it to a cold peer.
 #[tokio::test]
-async fn compact_proposal_survives_eviction_and_a_switch_to_ordinary_templates() {
-    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
-
+async fn parity_delivers_the_first_of_five_distinct_templates_after_eviction() {
     let shutdown = CancellationToken::new();
     let verifier = ScriptedVerifier::new(VerifierVerdict::Valid);
-    let (a, proposer) = start(
+    let (proposer, receiver) = pair(
         Profile::W2,
-        regtest_nu7(),
-        node_id(1),
         Bpv1Ports::default(),
-        &shutdown,
-    );
-    let (b, receiver) = start(
-        Profile::W2,
-        regtest_nu7(),
-        node_id(2),
         ports(1, verifier.clone(), SharedBodyClaims::new()),
         &shutdown,
     );
-    connect(&a, node_id(1), &b, node_id(2), &shutdown);
     let height = Height(1);
-    let tx = Arc::new(build_v6_tx(height, 1));
-    let tx2 = Arc::new(build_v6_tx(height, 2));
-    let mut body = tx.zcash_serialize_to_vec().unwrap();
-    tx2.zcash_serialize(&mut body).unwrap();
-    let prepare = |root| {
-        proposer
-            .prepare_template_with_lengths(
-                root,
-                height,
-                &[tx.unmined_id(), tx2.unmined_id()],
-                &[80, 80],
-                &body,
-            )
-            .unwrap()
-    };
-    proposer.set_compact_proposals(true);
-    let payload = prepare([1; 32]);
-    assert_eq!(&payload[..3], b"BP\x02");
-    assert_eq!(payload, prepare([2; 32]));
-    proposer.set_compact_proposals(false);
-    // Evict the compact encoding, then cache the same body in ordinary mode.
-    for tag in 0..super::proposer::MAX_PREPARED_ENCODINGS {
-        let other = build_v6_tx(height, u8::try_from(tag + 3).unwrap());
-        proposer
-            .prepare_template_commitment(
-                [1; 32],
-                height,
-                &[other.unmined_id()],
-                &other.zcash_serialize_to_vec().unwrap(),
-            )
-            .unwrap();
+    let first = super::test_support::solved_block_of(
+        &proposer,
+        height,
+        vec![build_v6_tx(height, 1), build_v6_tx(height, 2)],
+    );
+    for tag in 3..=6 {
+        let _ = solved_block(&proposer, height, tag);
     }
-    assert_eq!(&prepare([1; 32])[..3], b"BP\x01");
-    let script = [&[0x6a, 0x23][..], &payload].concat();
-    let cb = Arc::new(committed_coinbase(height, &script));
-    let changed = block_of([1; 32], vec![cb.clone(), tx2.clone(), tx.clone()]);
-    assert!(!proposer.publish_solved_block(&changed, height.0));
-    let solved = block_of([1; 32], vec![cb, tx, tx2]);
-    receiver.set_compact_reuse(true);
-    assert!(proposer.publish_solved_block(&solved, height.0));
-    wait_until("the cold peer verifies the compact block", || {
-        !verifier.seen().is_empty()
+    let mut changed = first.transactions.clone();
+    changed.swap(1, 2);
+    let wrong = block_of([0x99; 32], changed);
+    assert!(!proposer.publish_solved_block(&wrong, height.0));
+    assert!(proposer.publish_solved_block(&first, height.0));
+    wait_until("the cold peer verifies the restored block", || {
+        receiver.block_phase(&first.hash()) == Some(BlockPhase::Done)
     })
     .await;
-    assert_eq!(verifier.seen(), [solved.hash()]);
+    assert_eq!(verifier.seen(), [first.hash()]);
+    assert_eq!(receiver.block_coding(&first.hash()).unwrap().n, 132);
     shutdown.cancel();
 }
 
@@ -1474,4 +1422,71 @@ async fn cancelling_a_queued_push_removes_its_flag() {
     writer.start();
     assert!(!writer.is_writing());
     reader.await.unwrap();
+}
+
+#[tokio::test]
+async fn parity_submits_a_tiny_block_and_releases_failed_claims() {
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+    for verdict in [VerifierVerdict::Valid, VerifierVerdict::RootMismatch] {
+        let shutdown = CancellationToken::new();
+        let verifier = ScriptedVerifier::new(verdict);
+        let claims = SharedBodyClaims::new();
+        let (a, proposer) = start(
+            Profile::W2,
+            regtest_nu7(),
+            node_id(1),
+            Bpv1Ports::default(),
+            &shutdown,
+        );
+        let (b, receiver) = start(
+            Profile::W2,
+            regtest_nu7(),
+            node_id(2),
+            ports(1, verifier.clone(), claims.clone()),
+            &shutdown,
+        );
+        connect(&a, node_id(1), &b, node_id(2), &shutdown);
+        assert_eq!(receiver.live_sessions(), 1);
+        let (send, recv) = framed_channel(1);
+        a.add_peer(Peer::new_versioned(
+            3,
+            ZakuraPeerId::from_node_id(node_id(3)),
+            1 << 15,
+            ServicePeerDirection::Outbound,
+            BPV1_CONTROL_KIND,
+            3,
+            3,
+            (recv, send),
+            shutdown.child_token(),
+        ));
+        assert_eq!(proposer.live_sessions(), 1);
+        let height = Height(1);
+        assert!(proposer.empty_template_commitment(height).is_none());
+        let tx = Arc::new(build_v6_tx(height, 7));
+        let body = tx.zcash_serialize_to_vec().unwrap();
+        let root = [0x99; 32];
+        let prepared = proposer
+            .prepare_commitment(
+                root,
+                height,
+                &[tx.unmined_id()],
+                &body,
+                &[body.len() as u32],
+            )
+            .unwrap();
+        assert_eq!(&prepared.script[2..5], b"BP\x04");
+        assert_eq!((prepared.coding.k, prepared.coding.n), (64, 132));
+        let block = block_of(
+            root,
+            vec![Arc::new(committed_coinbase(height, &prepared.script)), tx],
+        );
+        assert!(proposer.publish_solved_block(&block, height.0));
+        wait_until("parity reaches consensus", || !verifier.seen().is_empty()).await;
+        assert_eq!(verifier.seen(), vec![block.hash()]);
+        wait_until("the receiver releases its claim", || {
+            !claims.is_claimed(block.hash(), Instant::now())
+        })
+        .await;
+        shutdown.cancel();
+    }
 }

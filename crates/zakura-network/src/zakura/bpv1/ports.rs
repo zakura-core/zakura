@@ -9,7 +9,10 @@
 
 use std::{future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 
-use zakura_chain::block::{self, Block, Header};
+use zakura_chain::{
+    block::{self, Block, Header},
+    transaction::UnminedTx,
+};
 use zakura_header_chain::{BodyVerificationClass, SourceId};
 use zakura_node_services::{
     block_memory::{Admission, AdmissionFailure, DecodedBlockPool, OwnedBlock},
@@ -21,6 +24,7 @@ use zakura_rt::time::Instant;
 
 use super::{
     blocks::{ClaimRelease, HeaderAdmissionResult, VerifierVerdict, WorkId},
+    profile::{Coding, Profile},
     unknown_parent::TargetBound,
 };
 
@@ -144,6 +148,13 @@ pub trait BodyStorePort: Send + Sync + 'static {
     /// [`OwnedBlock`] whose charge follows the handle through verification and
     /// state until the final holder drops (`dual-4`).
     fn admit_assembled(&self, block: Block) -> Result<OwnedBlock, AdmissionFailure>;
+
+    /// Admits a block built from transactions that the local mempool still holds.
+    fn admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+    ) -> Result<OwnedBlock, AdmissionFailure>;
 }
 
 /// Production [`BodyStorePort`] backed by [`DecodedBlockPool`].
@@ -164,6 +175,15 @@ impl BodyStorePort for MemoryBodyStore {
         self.decoded_pool
             .try_admit(block, Admission::WithinLimit)
             .map_err(|rejected| rejected.reason)
+    }
+
+    fn admit_from_mempool(
+        &self,
+        header: Header,
+        transactions: Vec<UnminedTx>,
+    ) -> Result<OwnedBlock, AdmissionFailure> {
+        self.decoded_pool
+            .try_admit_from_mempool(header, transactions, Admission::WithinLimit)
     }
 }
 
@@ -190,10 +210,38 @@ pub fn classify_body_verification_class(class: BodyVerificationClass) -> Verifie
     }
 }
 
+/// Per-block handle for incremental stripe assembly and parent-bound pre-verification.
+pub trait BlockStreamHandle: Send + Sync + 'static {
+    /// Queue one parse on the speculative workers, outside the decode pool.
+    fn schedule_parse(&self, job: Box<dyn FnOnce() + Send>);
+
+    /// Submits complete transactions recovered from authenticated parity stripes.
+    fn push_recovered(&self, transactions: Vec<UnminedTx>);
+
+    /// Publishes completed checks for a block that the compact path assembled.
+    fn publish_partial(&self) -> PortFuture<'_, ()>;
+
+    /// Cancels in-flight speculative work and drops any cached pre-verified results.
+    fn abort(&self);
+}
+
 /// Consensus block verification & commit port.
 pub trait BlockVerifierPort: Send + Sync + 'static {
     /// Submits an assembled [`OwnedBlock`] to the shared consensus verifier router.
     fn submit(&self, block: OwnedBlock, work_id: WorkId) -> PortFuture<'_, VerifierVerdict>;
+
+    /// Optionally starts an incremental streaming assembly/verification session for an
+    /// admitted collecting block. Defaults to `None` (whole-block assembly).
+    fn start_stream(
+        &self,
+        _profile: Profile,
+        _block_id: block::Hash,
+        _header_bytes: Vec<u8>,
+        _coinbase_bytes: Vec<u8>,
+        _coding: Coding,
+    ) -> Option<Arc<dyn BlockStreamHandle>> {
+        None
+    }
 }
 
 // ============================================================================

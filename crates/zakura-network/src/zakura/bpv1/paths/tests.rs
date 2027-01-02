@@ -222,3 +222,113 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn homogeneous_holder_egress_ignores_noisy_rate_in_and_uses_excess_loss() {
+    let now = Instant::now();
+    let fast_in = node_id(1);
+    let slow_in = node_id(2);
+    let lossy = node_id(3);
+    let missed = node_id(4);
+    let mut paths = PeerPaths::new();
+    // Uniform 3% proposer-side loss on healthy peers -> median ~30_000 ppm, excess == 0.
+    paths.observe_batch([
+        (
+            fast_in,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(40)),
+                rate_in: Some(60_000_000),
+                rate_out: Some(80_000_000),
+                loss_ppm: Some(30_000),
+            },
+        ),
+        (
+            slow_in,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(40)),
+                rate_in: Some(3_000_000),
+                rate_out: Some(80_000_000),
+                loss_ppm: Some(30_000),
+            },
+        ),
+        (
+            lossy,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(40)),
+                rate_in: Some(60_000_000),
+                rate_out: Some(80_000_000),
+                loss_ppm: Some(150_000),
+            },
+        ),
+        (
+            missed,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(40)),
+                rate_in: Some(60_000_000),
+                rate_out: Some(80_000_000),
+                loss_ppm: Some(30_000),
+            },
+        ),
+    ]);
+    paths.record_miss(missed, now);
+
+    assert_eq!(
+        paths.holder_egress_rate(&fast_in, HOLDER_EGRESS_BYTES_PER_SEC),
+        HOLDER_EGRESS_BYTES_PER_SEC
+    );
+    assert_eq!(
+        paths.holder_egress_rate(&slow_in, HOLDER_EGRESS_BYTES_PER_SEC),
+        HOLDER_EGRESS_BYTES_PER_SEC
+    );
+    assert_eq!(
+        paths.push_arrival_homogeneous(&fast_in, 65_536, 65_536, 78, HOLDER_EGRESS_BYTES_PER_SEC),
+        paths.push_arrival_homogeneous(&slow_in, 65_536, 65_536, 78, HOLDER_EGRESS_BYTES_PER_SEC),
+    );
+    assert!(
+        paths.holder_egress_rate(&lossy, HOLDER_EGRESS_BYTES_PER_SEC) < HOLDER_EGRESS_BYTES_PER_SEC
+    );
+    assert!(
+        paths.holder_egress_rate(&missed, HOLDER_EGRESS_BYTES_PER_SEC)
+            < HOLDER_EGRESS_BYTES_PER_SEC
+    );
+    assert!(
+        paths.push_arrival_homogeneous(&lossy, 65_536, 65_536, 78, HOLDER_EGRESS_BYTES_PER_SEC)
+            > paths.push_arrival_homogeneous(
+                &fast_in,
+                65_536,
+                65_536,
+                78,
+                HOLDER_EGRESS_BYTES_PER_SEC
+            )
+    );
+}
+
+#[cfg(not(zakura_sim))]
+#[test]
+fn cached_relay_path_matches_live_scoring_after_refresh() {
+    let mut paths = PeerPaths::new();
+    let peer = node_id(1);
+    for i in 0..4 {
+        if i > 0 {
+            paths.observe(
+                node_id(i),
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(17 * u64::from(i))),
+                    rate_out: Some(8_000_000 * u64::from(i)),
+                    loss_ppm: Some(60_000 / u32::from(i)),
+                    ..Default::default()
+                },
+            );
+            paths.record_miss(peer, Instant::now());
+        }
+        for id in [peer, node_id(5)] {
+            let cached = paths.relay_path(&id);
+            for ahead in [0, 8387, 4_000_000, 256_000_000] {
+                assert_eq!(
+                    cached.eta(ahead, 8387),
+                    paths.ranked_seed_time(&id, ahead, 8387)
+                );
+            }
+        }
+    }
+}

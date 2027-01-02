@@ -1,4 +1,10 @@
-# BPv1 protocol specification
+# BPv1 block propagation
+
+The v2 node registers [stream version 6](bpv1-v6.md). The remainder of this
+document records the earlier protocol for historical tests and shared types.
+Its stream negotiation and delivery instructions no longer describe v2.
+
+## Earlier BPv1 design
 
 Status: protocol draft, third revision (BPv1). Earlier revisions called this
 protocol Dogwood. This document defines the proposed behavior, amended with

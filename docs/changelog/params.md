@@ -32,6 +32,9 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `MAX_PENDING` | `zakura-node-services/src/mempool/port.rs` | 500 → 4,096 transactions | BPv1 v6 | Allow a burst of inbound transactions to wait for parallel checks. |
+| `MAX_READMITTING` | Same file | 400 → 1,024 transactions | BPv1 v6 | Let the pool recheck transactions after a tip change alongside new submissions. |
+| `MAX_RELAYED` | Same file | 250 → 2,048 transactions | BPv1 v6 | Give concurrent peers more fetch capacity while reserving half of the pending slots for other work. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,752,904` → `3,773,636` | [#3203](https://github.com/zakura-core/zakura/pull/3203) | Extend Mainnet support to January 11, 2027 at approximately 19:00 UTC, projected from block 3,736,000 at 25 seconds per block. |
 | `Gossip::rpc_timeout` | `crates/zakura-node-services/src/mempool/gossip.rs` | 5s RPC wait → 7s admission deadline | [#3202](https://github.com/zakura-core/zakura/pull/3202) | Replace `UNKNOWN_PARENT_WAIT` with a deadline enforced by the pool so a local submission cannot enter after its cancellation. |
 | `SPENT_LOOKUP_TIMEOUT` | `crates/zakura-rpc/src/methods/unspendable_input.rs` | new → 250ms | [#3202](https://github.com/zakura-core/zakura/pull/3202) | Bound the entire preliminary input check before falling back to ordinary submission. |

@@ -470,6 +470,20 @@ impl<T> Receiver<T> {
         }
     }
 
+    /// Receive one batch at a single scheduling point, as Tokio does.
+    #[track_caller]
+    pub fn recv_many<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<T>,
+        limit: usize,
+    ) -> impl Future<Output = usize> + 'a {
+        let site = Location::caller();
+        async move {
+            point(Op::Recv, site);
+            self.rx_mut().recv_many(buffer, limit).await
+        }
+    }
+
     /// Takes a message if one is queued now.
     #[track_caller]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {

@@ -14,8 +14,9 @@ use zakura_chain::{
 
 use zakura_rt::collections::HashMap;
 
+#[cfg(any(test, feature = "p2p-fuzz"))]
+use super::codec::EncodedBody;
 use super::{
-    codec::EncodedBody,
     profile::Coding,
     tree::{encoding_id, verify_part_proof, Bpv1Hash, PartTree, VerifiedPart},
 };
@@ -51,6 +52,7 @@ impl std::fmt::Debug for Compact {
 impl Compact {
     /// Dense templates carry more hints and require more pool matches per part.
     /// Only proposers apply this cutoff. Receivers accept any valid layout.
+    #[cfg(test)]
     pub(super) fn should_propose(coding: &Coding) -> bool {
         // Allow 16 transactions per source part on average in a 64-part stripe.
         const MAX_AFTER_COINBASE: u32 = 1_024;
@@ -67,6 +69,7 @@ impl Compact {
         (count > 0 && leaves > 0 && len <= MAX_BYTES).then_some(len)
     }
 
+    #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn prepare(
         encoded: &EncodedBody,
         ids: &[UnminedTxId],
@@ -75,6 +78,7 @@ impl Compact {
         Self::prepare_until(encoded, ids, lengths, || false)
     }
 
+    #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn prepare_until(
         encoded: &EncodedBody,
         ids: &[UnminedTxId],

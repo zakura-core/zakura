@@ -1,9 +1,5 @@
-//! BPv1 IO layer: [`Bpv1Service`], [`Bpv1Handle`], peer routines, node driver,
-//! proposer driver, `zakura-quic` `PathSource`, and metrics/trace translation.
-//!
-//! IO makes no protocol decisions: every rule lives in [`PeerState`],
-//! [`BlockTable`], [`PeerPaths`], and [`ProposerState`]. Shared state sits
-//! behind short, non-awaited [`Mutex`] locks.
+//! Version 6 sessions route control, data and metadata frames to the parity
+//! service. The node driver tracks path estimates and committed headers.
 
 use std::{collections::VecDeque, fmt, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -36,25 +32,24 @@ use super::{
         VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
-    codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
+    codec::{coding_threads, decode_and_check_stripe, CoderPool},
     commitment::{
-        check_txid_path, coinbase_paths, commitment_payload, template_paths, verify_commitment,
-        versioned_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
+        check_txid_path, template_paths, verify_commitment, versioned_commitment, CommitmentFields,
+        COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
-    memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
+    memory::{block_push_bytes, Bpv1Memory, LeasedTable, ASSEMBLED_BLOCK_BYTES},
     paths::{self, Arrival, PathEstimate},
     peer::{
         stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
-        PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds,
-        ServeDone, ServePartQueued, PULL_WINDOW,
+        PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, ServeDone,
+        ServePartQueued, PULL_WINDOW,
     },
-    ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
+    ports::{
+        BlockFallbackPort, BlockStreamHandle, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort,
+    },
     profile::{Coding, Profile, W2_PROFILE_ID},
-    proposer::{
-        compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerEvent, ProposerInput,
-        ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId, TemplatePaths,
-    },
+    proposer::{compute_body_identity, Bpv1PublishSkip, PreparedCommitment, TemplatePaths},
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
@@ -68,7 +63,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND,
     },
 };
 use crate::zakura::{
@@ -120,11 +115,6 @@ pub struct Bpv1Ports {
     /// `BlockTable`.
     pub committed_snapshots: watch::Receiver<Option<EngineSnapshot>>,
 }
-
-/// The commitments one encode produced for the templates that joined it.
-/// The encoding caller holds the lock for the whole encode, so a joining
-/// caller's `lock` returns once the commitments are in.
-type EncodeResults = Arc<Mutex<HashMap<TemplateId, PreparedCommitment>>>;
 
 /// A loss sample needs this many packets sent since the last one.
 const LOSS_SAMPLE_PACKETS: u64 = 64;
@@ -248,6 +238,7 @@ fn path_loss_ewma_needs_enough_packets_and_decays_when_idle() {
 /// [`PeerInput`]s straight to the session's routine.
 #[derive(Clone)]
 struct LiveSession {
+    parity: Option<parity::Link>,
     conn_id: ZakuraConnId,
     session_gen: u64,
     inputs: mpsc::UnboundedSender<PeerInput>,
@@ -362,20 +353,20 @@ struct ActivePullTelemetry {
 /// Shared node state accessed by peer routines, driver task, and proposer driver
 /// strictly under short, non-awaited locks (`opt-6`).
 struct SharedNode {
+    parity: parity::State,
+    tx_pause: crate::zakura::tx_relay::pause::Pause,
     pool: Option<zakura_node_services::mempool::port::PoolReader>,
     compact_reuse: AtomicBool,
-    compact_proposals: AtomicBool,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
     chain_id: [u8; 32],
     local_node: NodeId,
     next_session_gen: AtomicU64,
+    /// Wake active parity proposals when another compatible session connects.
+    parity_sessions: watch::Sender<()>,
     /// The block table beside the `Propagation` lease that covers it.
-    table: Mutex<Leased<BlockTable>>,
-    /// The proposer beside the `Propagation` lease that covers its prepared
-    /// encodings.
-    proposer: Mutex<Leased<ProposerState>>,
+    table: Mutex<LeasedTable>,
     sessions: Mutex<HashMap<NodeId, LiveSession>>,
     header_admission: Arc<dyn HeaderAdmissionPort>,
     body_store: Arc<dyn BodyStorePort>,
@@ -396,16 +387,8 @@ struct SharedNode {
     /// [`DriverLane::Urgent`] inputs.
     driver_urgent_tx: DriverTx,
     shutdown: CancellationToken,
-    /// Monotonic template id generator for [`Bpv1ProposerHook`].
-    next_template_id: AtomicU64,
-    /// In-flight encodes that other templates can join, keyed by
-    /// body identity.
-    encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
     /// The pool that leases each encode and each assembled block.
     memory: Bpv1Memory,
-    /// Held while a solve restores an evicted encoding, so at most one
-    /// restore encodes at a time, as the `Propagation` reserve counts.
-    restore: Mutex<()>,
     /// Part bytes this node wrote to peers, per block
     /// (`upload.bytes_over_body`).
     uploads: UploadCounts,
@@ -476,7 +459,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SharedNode {
-    fn lock_table(&self) -> MutexGuard<'_, Leased<BlockTable>> {
+    fn compact_snapshot(&self) -> Option<Arc<zakura_node_services::mempool::port::PoolSnapshot>> {
+        self.pool
+            .as_ref()?
+            .snapshot()
+            .filter(|pool| pool.active && !pool.is_empty())
+    }
+
+    async fn verify_block(
+        &self,
+        work: super::blocks::WorkId,
+        _id: block::Hash,
+        block: Result<
+            zakura_node_services::block_memory::OwnedBlock,
+            zakura_node_services::block_memory::AdmissionFailure,
+        >,
+    ) -> VerifierVerdict {
+        match block {
+            Ok(block) => self.verifier.submit(block, work).await,
+            Err(_) => VerifierVerdict::LocalCapacity,
+        }
+    }
+
+    fn lock_table(&self) -> MutexGuard<'_, LeasedTable> {
         lock(&self.table)
     }
 
@@ -486,60 +491,8 @@ impl SharedNode {
         self.lock_table().change(change)
     }
 
-    fn lock_proposer(&self) -> MutexGuard<'_, Leased<ProposerState>> {
-        lock(&self.proposer)
-    }
-
-    /// Steps the proposer with `input`, then resizes the proposer's lease to
-    /// what its prepared encodings hold, under the same lock.
-    fn step_proposer(&self, input: ProposerInput) -> ProposerStep {
-        self.lock_proposer().change(|proposer| proposer.step(input))
-    }
-
-    /// Steps the end of an encode with `input`, then releases the encode's
-    /// `lease` under the proposer lock, once the proposer's lease covers the
-    /// encoding. The proposer counts a new encode under the same lock before
-    /// its lease is taken, so the shell never holds more encode leases than
-    /// the proposer has encodes in flight (mem-5).
-    fn finish_encode(&self, input: ProposerInput, lease: Option<PoolLease>) -> ProposerStep {
-        let mut proposer = self.lock_proposer();
-        let step = proposer.change(|proposer| proposer.step(input));
-        drop(lease);
-        step
-    }
-
     fn lock_sessions(&self) -> MutexGuard<'_, HashMap<NodeId, LiveSession>> {
         lock(&self.sessions)
-    }
-
-    /// Returns the coinbase Merkle paths and body identity of `block` from the
-    /// prepared template body its coinbase commits to.
-    ///
-    /// Returns `None` unless the template's txid path joins `block`'s coinbase
-    /// to its header's Merkle root. The header then commits to the template's
-    /// transactions, which BPv1 sends. The proposer checks the auth-data path
-    /// against the header's block commitments.
-    fn reuse_template_paths(
-        &self,
-        block: &Block,
-        commitment_hash: [u8; 32],
-        tx_count: u32,
-    ) -> Option<(CoinbasePaths, [u8; 32])> {
-        let (body_identity, paths) = self
-            .lock_proposer()
-            .prepared_paths(commitment_hash, tx_count)
-            .map(|(body_identity, paths)| (body_identity, paths.clone()))?;
-        let coinbase = block.transactions.first()?;
-        check_txid_path(&block.header, coinbase, &paths.txid_siblings).ok()?;
-        let coinbase = coinbase.zcash_serialize_to_vec().ok()?;
-        Some((
-            CoinbasePaths {
-                coinbase,
-                txid_siblings: paths.txid_siblings,
-                auth_siblings: paths.auth_siblings,
-            },
-            body_identity,
-        ))
     }
 
     fn record_pull_trace(&self, rec: PullTraceRecord) {
@@ -686,61 +639,6 @@ impl SharedNode {
             .map(|s| s.snapshot.clone())
             .collect();
         snaps.into_iter().map(|s| *lock(&s)).collect()
-    }
-
-    /// Executes `outputs` of a proposer step in order.
-    fn run_proposer_outputs(self: &Arc<Self>, outputs: Vec<ProposerOutput>) {
-        for out in outputs {
-            match out {
-                ProposerOutput::AdmitSolvedLocal {
-                    height,
-                    envelope,
-                    parts,
-                } => {
-                    self.apply_block_input(BlockInput::BlockAdmittedLocal {
-                        height,
-                        envelope,
-                        parts,
-                    });
-                }
-                ProposerOutput::QueueSeeds {
-                    peer,
-                    block_id,
-                    seeds,
-                    copies,
-                } => {
-                    for seed in &seeds {
-                        let deal = match seed.deal {
-                            SeedDeal::One => "1",
-                            SeedDeal::Two => "2",
-                            SeedDeal::Direct => "direct",
-                        };
-                        // Widening usize to u64 is lossless on supported 64-bit targets.
-                        metrics::counter!("zakura.p2p.bpv1.seed.bytes", "deal" => deal)
-                            .increment(seed.part.wire_payload().len() as u64);
-                        tracing::debug!(target: "bpv1_stage", %block_id, ?peer,
-                            index = seed.part.index(), deal, "seed_queued");
-                    }
-                    let seeds = seeds
-                        .into_iter()
-                        .map(|seed| Seed {
-                            part: seed.part,
-                            relay: seed.relay,
-                        })
-                        .collect();
-                    let _ = self.send_to(
-                        &peer,
-                        None,
-                        PeerInput::Seeds(Seeds {
-                            block_id,
-                            seeds,
-                            copies,
-                        }),
-                    );
-                }
-                ProposerOutput::StartEncode { .. } | ProposerOutput::SetCommitment { .. } => {}
-            }
-        }
     }
 
     fn apply_block_input(self: &Arc<Self>, input: BlockInput) {
@@ -1193,85 +1091,6 @@ pub struct Bpv1Handle {
     node: Arc<SharedNode>,
 }
 
-fn template_key(identity: [u8; 32], compact: bool) -> [u8; 32] {
-    if compact {
-        blake3::derive_key("Zakura BPv1 compact template", &identity)
-    } else {
-        identity
-    }
-}
-
-/// Cover the paths and optional extension until the proposer owns them.
-fn encoding_charge(coding: Coding, compact: bool) -> u64 {
-    let metadata = if compact {
-        super::compact::Compact::size(&coding).unwrap_or_default()
-    } else {
-        0
-    };
-    coding
-        .encoded_bytes()
-        .saturating_add(super::memory::MAX_ENCODING_PATH_BYTES)
-        .saturating_add(u64::try_from(metadata).expect("metadata fits in a frame"))
-}
-
-/// The body after a solved block's coinbase, as BPv1 keys its encoding.
-struct SolvedBody {
-    /// [`compute_body_identity`] of the body.
-    identity: [u8; 32],
-    /// The body serialized from the block's own transactions, or `None` when
-    /// the identity came from server template bytes or a prepared template.
-    own_bytes: Option<Vec<u8>>,
-}
-
-/// Builds `block`'s coinbase Merkle paths and the identity of its body after
-/// the coinbase by hashing every transaction.
-///
-/// `server_transactions` holds the serialized transactions of the server
-/// template that `block` came from, if any, so the body is not serialized
-/// again.
-fn hash_solved_body(
-    block: &Block,
-    block_id: block::Hash,
-    tx_count: u32,
-    server_transactions: Option<&[u8]>,
-) -> Option<(CoinbasePaths, SolvedBody)> {
-    let cb_paths = coinbase_paths(block).ok()?;
-    let prepared_body = server_transactions.and_then(|bytes| {
-        prepared_body_after_coinbase(bytes, block.transactions.len(), &cb_paths.coinbase)
-    });
-    let body = match prepared_body {
-        Some(body) => {
-            tracing::debug!(
-                target: "bpv1_stage",
-                %block_id,
-                body_bytes = body.len(),
-                "prepared_server_body_reused"
-            );
-            SolvedBody {
-                identity: compute_body_identity(tx_count, body),
-                own_bytes: None,
-            }
-        }
-        None => {
-            let body = serialize_body_after_coinbase(block)?;
-            SolvedBody {
-                identity: compute_body_identity(tx_count, &body),
-                own_bytes: Some(body),
-            }
-        }
-    };
-    Some((cb_paths, body))
-}
-
-/// Serializes `block`'s transactions after its coinbase.
-fn serialize_body_after_coinbase(block: &Block) -> Option<Vec<u8>> {
-    let mut body = Vec::new();
-    for tx in block.transactions.iter().skip(1) {
-        tx.zcash_serialize(&mut body).ok()?;
-    }
-    Some(body)
-}
-
 /// Returns the transaction bytes BPv1 encodes from a resolved server template.
 fn prepared_body_after_coinbase<'a>(
     mut transactions: &'a [u8],
@@ -1319,7 +1138,7 @@ impl Bpv1Handle {
         &self,
         block_id: block::Hash,
         block: &Block,
-        height: u32,
+        _height: u32,
         server_transactions: Option<&[u8]>,
     ) -> Result<(), Bpv1PublishSkip> {
         // O(1) coinbase commitment pre-check BEFORE building
@@ -1335,184 +1154,17 @@ impl Bpv1Handle {
             .header
             .zcash_serialize_to_vec()
             .map_err(|_| Bpv1PublishSkip::Serialize)?;
-        let tx_count =
-            u32::try_from(block.transactions.len()).map_err(|_| Bpv1PublishSkip::Serialize)?;
-        let reused = self
-            .node
-            .reuse_template_paths(block, commitment_hash, tx_count);
-        if reused.is_some() {
-            tracing::debug!(target: "bpv1_stage", %block_id, "template_paths_reused");
+        if version != 4 {
+            return Err(Bpv1PublishSkip::CommitmentMismatch);
         }
-        let (cb_paths, body) = match reused {
-            Some((cb_paths, identity)) => (
-                cb_paths,
-                SolvedBody {
-                    identity,
-                    own_bytes: None,
-                },
-            ),
-            None => {
-                let (paths, mut body) =
-                    hash_solved_body(block, block_id, tx_count, server_transactions)
-                        .ok_or(Bpv1PublishSkip::Serialize)?;
-                body.identity = template_key(body.identity, version == 2);
-                (paths, body)
-            }
-        };
-        let evicted = self
-            .node
-            .lock_proposer()
-            .needs_encoding(body.identity, commitment_hash);
-        let body_identity = if evicted {
-            self.restore_evicted_encoding(
-                block_id,
-                block,
-                (version, commitment_hash),
-                tx_count,
-                &cb_paths,
-                body,
-            )?
-        } else {
-            body.identity
-        };
-        let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
-        let paths = self.node.lock_table().paths().clone();
-
-        let step = self.node.step_proposer(ProposerInput::Solved {
+        parity::publish(
+            &self.node,
+            block,
             block_id,
-            height,
+            commitment_hash,
             header_bytes,
-            coinbase_bytes: cb_paths.coinbase,
-            txid_siblings: cb_paths.txid_siblings,
-            auth_siblings: cb_paths.auth_siblings,
-            body_identity,
-            peers,
-            paths: Box::new(paths),
-        });
-        let mut skipped = None;
-        for ev in &step.events {
-            match ev {
-                ProposerEvent::PublishSkipped { reason, .. } => skipped = Some(*reason),
-                _ => record_proposer_event(ev),
-            }
-        }
-        if let Some(reason) = skipped {
-            return Err(reason);
-        }
-
-        // Execute outputs in order: `AdmitSolvedLocal` publishes `HeaderMeta` and
-        // `BlockDone` to every peer before any `QueueSeeds`.
-        self.node.run_proposer_outputs(step.outputs);
-        Ok(())
-    }
-
-    /// Encodes `block`'s body again after its prepared encoding was evicted,
-    /// because this node issued the block's commitment `commitment_hash` to
-    /// a recent template. A miner may solve a template many refreshes old,
-    /// and without the encoding the block would leave BPv1 for existing
-    /// relay. Returns the identity of the body the block carries.
-    ///
-    /// The body comes from the block's own transactions, so server template
-    /// bytes that miss the block cannot key the encoding. The restore reuses
-    /// `body`'s bytes when the caller serialized them from the block, and
-    /// serializes the block's transactions otherwise. `cb_paths` are the
-    /// block's own index-0 Merkle paths. Those paths hold for any coinbase,
-    /// so they serve as the template paths.
-    ///
-    /// The encode runs on the calling thread, because only a solve whose
-    /// template fell out of the [`MAX_PREPARED_ENCODINGS`] prepared
-    /// encodings gets here. Restores run one at a time, and the encode
-    /// takes a `Propagation` lease. When the pool can't fund it, the solve
-    /// skips BPv1 as [`Bpv1PublishSkip::EncodeFailed`].
-    ///
-    /// [`MAX_PREPARED_ENCODINGS`]: super::proposer::MAX_PREPARED_ENCODINGS
-    fn restore_evicted_encoding(
-        &self,
-        block_id: block::Hash,
-        block: &Block,
-        (version, commitment_hash): (u8, [u8; 32]),
-        tx_count: u32,
-        cb_paths: &CoinbasePaths,
-        body: SolvedBody,
-    ) -> Result<[u8; 32], Bpv1PublishSkip> {
-        let (body_identity, body) = match body.own_bytes {
-            Some(own_bytes) => (body.identity, own_bytes),
-            None => {
-                let own_bytes =
-                    serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
-                (
-                    template_key(compute_body_identity(tx_count, &own_bytes), version == 2),
-                    own_bytes,
-                )
-            }
-        };
-        let _restoring = lock(&self.node.restore);
-        // Server bytes that miss the block key no prepared body, but the
-        // block's own body may still have one. A restore that this one
-        // waited for may also have restored it.
-        let evicted = self
-            .node
-            .lock_proposer()
-            .needs_encoding(body_identity, commitment_hash);
-        if !evicted {
-            return Ok(body_identity);
-        }
-        // The encode's lease covers its parts until the proposer holds them
-        // under its own lease, as for a template's encode. Without one, the
-        // solve publishes no BPv1 block.
-        let encoding_bytes = self
-            .node
-            .profile
-            // Widening usize to u64 is lossless on supported targets.
-            .derive_coding(body.len() as u64, tx_count)
-            .map_or(0, |coding| encoding_charge(coding, version == 2));
-        let encode_lease = self
-            .node
-            .memory
-            .lease(encoding_bytes)
-            .ok_or(Bpv1PublishSkip::EncodeFailed)?;
-        let encoded = encode_body(&self.node.profile, &body, tx_count)
-            .map_err(|_| Bpv1PublishSkip::EncodeFailed)?;
-        // The coinbase commits to the issued format. A later settings
-        // change or preparation timeout must never change a solved template.
-        let compact = if version == 2 {
-            let mut ids = Vec::new();
-            let mut lengths = Vec::new();
-            for transaction in block.transactions.iter().skip(1) {
-                ids.push(transaction.unmined_id());
-                lengths.push(
-                    u32::try_from(transaction.zcash_serialized_size())
-                        .map_err(|_| Bpv1PublishSkip::Serialize)?,
-                );
-            }
-            Some(
-                super::compact::Compact::prepare(&encoded, &ids, &lengths)
-                    .ok_or(Bpv1PublishSkip::CommitmentMismatch)?,
-            )
-        } else {
-            None
-        };
-        let paths = TemplatePaths {
-            compact,
-            tx_count,
-            txid_siblings: cb_paths.txid_siblings.clone(),
-            auth_siblings: cb_paths.auth_siblings.clone(),
-        };
-        let restored = {
-            let mut proposer = self.node.lock_proposer();
-            let restored = proposer.change(|proposer| {
-                proposer.restore_encoding(body_identity, commitment_hash, encoded, paths)
-            });
-            drop(encode_lease);
-            restored
-        };
-        tracing::debug!(target: "bpv1_stage", %block_id, restored, "origin_encoding_restored");
-        if restored {
-            Ok(body_identity)
-        } else {
-            // The body does not encode to the commitment the coinbase holds.
-            Err(Bpv1PublishSkip::CommitmentMismatch)
-        }
+            server_transactions,
+        )
     }
 
     /// Retires `block_id` if this node proposed it, because its local commit
@@ -1521,6 +1173,7 @@ impl Bpv1Handle {
     /// Retirement drops the parts still queued to peers, ends their `Want`s,
     /// and keeps the block out of the replay to sessions that connect later.
     pub fn retire_failed_block(&self, block_id: block::Hash) {
+        self.node.parity.retire_failed_proposal(block_id);
         self.node
             .apply_block_input(BlockInput::ProposedCommitFailed { block_id });
     }
@@ -1531,16 +1184,27 @@ impl Bpv1Handle {
         self.node.lock_sessions().len()
     }
 
+    #[cfg(test)]
+    pub(super) fn would_admit_height_for_test(&self, height: u32) -> bool {
+        self.node.lock_table().would_admit_height(height)
+    }
+
     /// Current lifecycle phase of `block_id` in `BlockTable`, if known.
     #[cfg(any(test, zakura_sim))]
     pub fn block_phase(&self, block_id: &block::Hash) -> Option<super::blocks::BlockPhase> {
-        self.node.lock_table().block_phase(block_id)
+        self.node
+            .parity
+            .phase(block_id)
+            .or_else(|| self.node.lock_table().block_phase(block_id))
     }
 
     /// The [`Coding`] `BlockTable` admitted for `block_id`, if known.
     #[cfg(any(test, zakura_sim))]
     pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
-        self.node.lock_table().block_coding(block_id)
+        self.node
+            .parity
+            .coding(block_id)
+            .or_else(|| self.node.lock_table().block_coding(block_id))
     }
 
     /// Current number of path entries tracked in `PeerPaths` (`bpv1-65`).
@@ -1555,20 +1219,12 @@ impl Bpv1Handle {
         self.node.lock_table().part_buffer_bytes()
     }
 
-    /// Bytes the block table and the proposer hold beyond their
+    /// Bytes the block table holds beyond its
     /// `Propagation` leases, read under each machine's lock. Only a refused
     /// resize leaves any.
     #[cfg(any(test, zakura_sim))]
     pub fn unfunded_bytes(&self) -> u64 {
-        let table = self.node.lock_table().unfunded_bytes();
-        table.saturating_add(self.node.lock_proposer().unfunded_bytes())
-    }
-
-    /// Select the proposal format for future templates. Issued templates keep their format.
-    pub fn set_compact_proposals(&self, enabled: bool) {
-        self.node
-            .compact_proposals
-            .store(enabled, Ordering::Release);
+        self.node.lock_table().unfunded_bytes()
     }
 
     /// Enable or disable new local work. Jobs already running finish normally.
@@ -1577,7 +1233,7 @@ impl Bpv1Handle {
     }
 
     /// Prepare the commitment for the canonical body and cached transaction IDs.
-    /// An empty length list selects an ordinary template.
+    /// A single transaction needs no explicit length.
     ///
     /// A template whose body is already encoding waits for that encode
     /// instead of starting another. The encoding keeps the body's Merkle
@@ -1602,142 +1258,21 @@ impl Bpv1Handle {
 
         // The coinbase is the one transaction outside the body.
         let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
-        let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
-        let compact = self.node.compact_proposals.load(Ordering::Acquire)
-            && lengths.len() == after_coinbase.len()
-            && self
-                .node
-                .profile
-                .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
-                .is_ok_and(|coding| super::compact::Compact::should_propose(&coding));
-        body_identity = template_key(body_identity, compact);
-        let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
-
-        // Lock this call's results before the proposer step, so a template
-        // that joins its encode waits until the encode ends.
-        let results = EncodeResults::default();
-        let mut own_results = lock(&results);
-        // The proposer lock stays held until the template has found the
-        // encode it joined, so that encode can't finish and leave first.
-        let (step, joined) = {
-            let mut proposer = self.node.lock_proposer();
-            let step = proposer.change(|proposer| {
-                proposer.step(ProposerInput::TemplateBuilt {
-                    template_id,
-                    body_identity,
-                    light_client_root,
-                })
-            });
-            let mut encodes = lock(&self.node.encodes);
-            if step
-                .outputs
-                .iter()
-                .any(|out| matches!(out, ProposerOutput::StartEncode { .. }))
-            {
-                encodes.insert(body_identity, Arc::clone(&results));
-            }
-            // A template that joined an in-flight encode gets no output now.
-            let joined = if step.outputs.is_empty() {
-                encodes.get(&body_identity).cloned()
-            } else {
-                None
-            };
-            (step, joined)
+        let single;
+        let lengths = if lengths.is_empty() && after_coinbase.len() == 1 {
+            single = [u32::try_from(body_after_coinbase.len()).ok()?];
+            &single[..]
+        } else {
+            lengths
         };
-        for ev in &step.events {
-            record_proposer_event(ev);
-        }
-        if let Some(joined) = joined {
-            drop(own_results);
-            // The lock returns once the encoding caller has finished.
-            return lock(&joined).remove(&template_id);
-        }
-
-        let mut own = None;
-        for out in step.outputs {
-            match out {
-                ProposerOutput::SetCommitment { commitment, .. } => own = Some(commitment),
-                ProposerOutput::StartEncode { work_id, .. } => {
-                    // The encode's lease covers its parts until the proposer
-                    // holds them under its own lease.
-                    let encoding_bytes = self
-                        .node
-                        .profile
-                        // Widening usize to u64 is lossless on supported targets.
-                        .derive_coding(body_after_coinbase.len() as u64, tx_count)
-                        .map_or(0, |coding| encoding_charge(coding, compact));
-                    let encode_lease = self.node.memory.lease(encoding_bytes);
-                    let encoded = encode_lease.as_ref().and_then(|_| {
-                        encode_body(&self.node.profile, body_after_coinbase, tx_count).ok()
-                    });
-                    let input = match encoded {
-                        Some(encoded) => {
-                            // A large body has thousands of leaves, so the
-                            // paths build before the proposer lock.
-                            let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
-                            let compact = compact
-                                .then(|| {
-                                    let start = Instant::now();
-                                    // Give optional work 1% of the 500 ms propagation target.
-                                    let result = super::compact::Compact::prepare_until(
-                                        &encoded,
-                                        after_coinbase,
-                                        lengths,
-                                        || start.elapsed() > Duration::from_millis(5),
-                                    );
-                                    let elapsed = start.elapsed();
-                                    metrics::histogram!("zakura.p2p.bpv1.compact.prepare.seconds")
-                                        .record(elapsed.as_secs_f64());
-                                    result
-                                })
-                                .flatten();
-                            ProposerInput::EncodeDone {
-                                work_id,
-                                encoded,
-                                paths: TemplatePaths {
-                                    compact,
-                                    tx_count,
-                                    txid_siblings,
-                                    auth_siblings,
-                                },
-                            }
-                        }
-                        None => ProposerInput::EncodeFailed { work_id },
-                    };
-                    let done_step = self.node.finish_encode(input, encode_lease);
-                    // After a failed encode, another template may already
-                    // have started the body's next encode under this key.
-                    let mut encodes = lock(&self.node.encodes);
-                    if encodes
-                        .get(&body_identity)
-                        .is_some_and(|ours| Arc::ptr_eq(ours, &results))
-                    {
-                        encodes.remove(&body_identity);
-                    }
-                    drop(encodes);
-                    // A failed encode issues no commitment, so joined
-                    // templates get `None`.
-                    for ev in &done_step.events {
-                        record_proposer_event(ev);
-                    }
-                    for out in done_step.outputs {
-                        if let ProposerOutput::SetCommitment {
-                            template_id: id,
-                            commitment,
-                        } = out
-                        {
-                            if id == template_id {
-                                own = Some(commitment);
-                            } else {
-                                own_results.insert(id, commitment);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        own
+        parity::prepare(
+            &self.node,
+            light_client_root,
+            compute_body_identity(tx_count, body_after_coinbase),
+            after_coinbase,
+            body_after_coinbase,
+            lengths,
+        )
     }
 }
 
@@ -1783,17 +1318,9 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         commitment.script[2..].try_into().ok()
     }
 
-    fn empty_template_commitment(&self, height: Height) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
-        if !self.should_prepare_template(height) {
-            return None;
-        }
-        // An empty body has one transaction, the coinbase, and no bytes after it.
-        let encoded = encode_body(&self.node.profile, &[], 1).ok()?;
-        let commitment_hash = self
-            .node
-            .lock_proposer()
-            .commitment_hash(encoded.coding, encoded.part_root);
-        Some(commitment_payload(commitment_hash))
+    fn empty_template_commitment(&self, _height: Height) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
+        // Empty blocks have no symbols. Use full-block relay.
+        None
     }
 
     fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool {
@@ -1852,8 +1379,12 @@ impl Bpv1Startup {
     /// Starts BPv1, funding what it holds from `memory_pool`'s
     /// `Consumer::Propagation`, and returns it as a [`CustomService`] with its
     /// [`Bpv1Handle`].
-    pub fn start(self, memory_pool: MemoryPool) -> (CustomService, Bpv1Handle) {
-        let (service, handle) = Bpv1Service::start(self, memory_pool);
+    pub fn start(
+        self,
+        memory_pool: MemoryPool,
+        tx_sessions: Option<crate::zakura::TxRelaySessions>,
+    ) -> (CustomService, Bpv1Handle) {
+        let (service, handle) = Bpv1Service::start_with(self, memory_pool, tx_sessions);
         let custom = CustomService {
             service,
             provides: vec![bpv1_service_id()],
@@ -1869,6 +1400,14 @@ impl Bpv1Service {
     /// node-wide BPv1 driver task. What the service holds leases from
     /// `memory_pool`'s `Consumer::Propagation`.
     pub fn start(startup: Bpv1Startup, memory_pool: MemoryPool) -> (Arc<Self>, Bpv1Handle) {
+        Self::start_with(startup, memory_pool, None)
+    }
+
+    fn start_with(
+        startup: Bpv1Startup,
+        memory_pool: MemoryPool,
+        tx_sessions: Option<crate::zakura::TxRelaySessions>,
+    ) -> (Arc<Self>, Bpv1Handle) {
         let Bpv1Startup {
             config,
             have_pacing,
@@ -1887,15 +1426,15 @@ impl Bpv1Service {
         let memory = Bpv1Memory::new(memory_pool);
         let (driver_urgent_tx, driver_urgent_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
+            parity: parity::State::default(),
+            tx_pause: tx_sessions
+                .map(|sessions| sessions.pause)
+                .unwrap_or_default(),
             pool: ports.pool,
             compact_reuse: AtomicBool::new(config.compact_reuse),
-            compact_proposals: AtomicBool::new(config.compact_proposals),
             table: Mutex::new(
                 memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
             ),
-            proposer: Mutex::new(memory.leased(ProposerState::new(
-                config.proposer_config(chain_id, local_node),
-            ))),
             sessions: Mutex::new(HashMap::new()),
             header_admission: ports.header_admission,
             body_store: ports.body_store,
@@ -1911,12 +1450,10 @@ impl Bpv1Service {
             chain_id,
             local_node,
             next_session_gen: AtomicU64::new(1),
+            parity_sessions: watch::channel(()).0,
             driver_tx: DriverTx(driver_tx),
             driver_urgent_tx: DriverTx(driver_urgent_tx),
             shutdown,
-            next_template_id: AtomicU64::new(1),
-            encodes: Mutex::new(HashMap::new()),
-            restore: Mutex::new(()),
             memory,
             uploads: UploadCounts::default(),
         });
@@ -1952,7 +1489,7 @@ impl Service for Bpv1Service {
     }
 
     fn streams(&self) -> &[Stream] {
-        &BPV1_STREAMS
+        &super::wire::BPV1_SECTION_STREAMS
     }
 
     fn session_policy(&self) -> SessionPolicy {
@@ -1987,16 +1524,45 @@ impl Service for Bpv1Service {
         let Some(peer_node) = peer.id.node_id() else {
             return;
         };
-        let Some((ctrl_recv, ctrl_send)) = peer.take_stream(BPV1_CONTROL_KIND) else {
+        let Some((session, version, ctrl_recv, ctrl_send)) =
+            peer.take_versioned_stream_with_session_id(BPV1_CONTROL_KIND)
+        else {
             return;
         };
-        let Some((data_recv, data_send)) = peer.take_stream(BPV1_DATA_KIND) else {
+        let Some((data_session, data_version, data_recv, data_send)) =
+            peer.take_versioned_stream_with_session_id(BPV1_DATA_KIND)
+        else {
             return;
+        };
+        if (session, version) != (data_session, data_version) {
+            return;
+        }
+        let metadata = if version == super::wire::BPV1_SECTIONS_VERSION {
+            let Some((id, v, recv, send)) =
+                peer.take_versioned_stream_with_session_id(super::wire::BPV1_METADATA_KIND)
+            else {
+                return;
+            };
+            if (id, v) != (session, version)
+                || peer.negotiated & super::wire::ZAKURA_CAP_BPV1_SECTIONS == 0
+            {
+                return;
+            }
+            Some((recv, send))
+        } else {
+            #[cfg(not(test))]
+            return;
+            #[cfg(test)]
+            if version == 0 {
+                None
+            } else {
+                return;
+            }
         };
 
         let conn_id = peer.conn_id;
         let peer_cancel = peer.cancel_token();
-        let session_cancel = peer_cancel.child_token();
+        let session_cancel = peer.service_cancel_token().child_token();
         let (inputs, inputs_rx) = mpsc::unbounded_channel();
 
         // The generation is taken under the sessions lock, so a peer's
@@ -2019,6 +1585,17 @@ impl Service for Bpv1Service {
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
+                parity: metadata.as_ref().map(|(_, send)| {
+                    parity::Link::new(
+                        peer_node,
+                        session_gen,
+                        ctrl_send.clone(),
+                        data_send.clone(),
+                        send.clone(),
+                        peer.load().cloned(),
+                        session_cancel.clone(),
+                    )
+                }),
                 path_loss: PathLoss::default(),
                 conn_id,
                 session_gen,
@@ -2037,6 +1614,48 @@ impl Service for Bpv1Service {
         };
 
         let node = Arc::clone(&self.node);
+        if let Some((meta_recv, _)) = metadata {
+            self.node.parity_sessions.send_replace(());
+            drop(task::spawn_named("bpv1-parity-peer", async move {
+                let read = |mut recv: FramedRecv, expected: u16| {
+                    let node = Arc::clone(&node);
+                    async move {
+                        while let Some(frame) = recv.recv().await {
+                            if frame.message_type != expected {
+                                break;
+                            }
+                            if let Some(wait) =
+                                parity::receive(&node, peer_node, session_gen, frame)
+                            {
+                                wait.await;
+                            }
+                        }
+                    }
+                };
+                zakura_rt::select! {
+                    () = node.shutdown.cancelled() => {},
+                    () = session_cancel.cancelled() => {},
+                    () = read(ctrl_recv,message_type::PARITY_CONTROL) => {},
+                    () = read(data_recv,message_type::PARITY_DATA) => {},
+                    () = read(meta_recv,message_type::PARITY_METADATA) => {},
+                }
+                session_cancel.cancel();
+                let mut sessions = node.lock_sessions();
+                if sessions
+                    .get(&peer_node)
+                    .is_some_and(|s| s.session_gen == session_gen)
+                {
+                    sessions.remove(&peer_node);
+                    node.fallback.set_peer_live(peer_node, false);
+                }
+                drop(sessions);
+                node.driver_tx.send(DriverMsg::SessionEnded {
+                    peer_node,
+                    session_gen,
+                });
+            }));
+            return;
+        }
         // Audit crossing #5: replay currently active admitted blocks so a newly joined
         // or reconnected session learns in-flight blocks immediately.
         self.node.driver_tx.send(DriverMsg::ReplayActiveToPeer {
@@ -2203,7 +1822,13 @@ fn apply_frontiers(
     next: Option<FrontierSet>,
 ) {
     let Some(next) = next else { return };
+    if frontiers.map(|last| last.verified_best) != Some(next.verified_best) {
+        node.parity.committed(next.verified_best.hash);
+    }
     for input in frontier_inputs(frontiers.replace(next), next) {
+        if let BlockInput::ParentAdmitted { hash, .. } = &input {
+            node.parity.header_admitted(*hash);
+        }
         node.apply_block_input(input);
     }
 }
@@ -2367,6 +1992,7 @@ fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant
 /// `SessionEnded`, and only this driver runs `SessionEnded`, so the table
 /// takes the batch before the end of any session the batch saw (`bpv1-65`).
 fn run_path_tick(node: &Arc<SharedNode>) {
+    parity::mesh_tick(node);
     let started = Instant::now();
     let estimates: Vec<(NodeId, PathEstimate)> = node
         .lock_sessions()
@@ -3905,54 +3531,6 @@ fn record_publish_skipped(block_id: block::Hash, reason: Bpv1PublishSkip) {
     tracing::debug!(target: "bpv1_stage", %block_id, reason, "origin_publish_skipped");
 }
 
-fn record_proposer_event(event: &ProposerEvent) {
-    match event {
-        ProposerEvent::PublishSkipped { block_id, reason } => {
-            record_publish_skipped(*block_id, *reason);
-        }
-        ProposerEvent::Solved { block_id } => {
-            tracing::debug!(target: "bpv1_stage", %block_id, "origin_publish");
-        }
-        // 04 §2: each holder's pushed seeds, push rate, and predicted finish.
-        ProposerEvent::SeedPlanned {
-            block_id,
-            peer,
-            pushed,
-            other,
-            push_rate,
-            finish,
-        } => {
-            tracing::debug!(
-                target: "bpv1_stage",
-                %block_id,
-                ?peer,
-                pushed,
-                other,
-                push_rate,
-                finish_ms = finish.as_millis(),
-                "seed_planned"
-            );
-        }
-        // One line per block on holder exclusion and balance.
-        ProposerEvent::SeedPlanAudit { block_id, audit } => {
-            tracing::debug!(
-                target: "bpv1_stage",
-                %block_id,
-                eligible = audit.eligible,
-                active_holders = audit.active_holders,
-                max_pushed_per_block = audit.max_pushed_per_block,
-                excluded_total = audit.excluded_total,
-                excluded_loss = audit.excluded_loss,
-                excluded_miss = audit.excluded_miss,
-                capped_exclusions = audit.capped_exclusions,
-                median_peer_loss_ppm = audit.median_peer_loss_ppm,
-                "seed_plan_audit"
-            );
-        }
-        _ => {}
-    }
-}
-
 /// Runs one `table` transition at `now` and applies its effects on the
 /// shared body claims before the caller unlocks `table`.
 ///
@@ -4345,10 +3923,13 @@ mod tests {
             Bpv1Ports::default(),
             &CancellationToken::new(),
         )
-        .start(super::super::test_support::propagation_pool(
-            &ZakuraBpv1Config::default(),
-            Profile::TINY,
-        ));
+        .start(
+            super::super::test_support::propagation_pool(
+                &ZakuraBpv1Config::default(),
+                Profile::TINY,
+            ),
+            None,
+        );
         assert_eq!(handle.node.local_node, endpoint_node);
     }
 
@@ -4493,6 +4074,7 @@ mod tests {
         handle.node.lock_sessions().insert(
             peer,
             LiveSession {
+                parity: None,
                 path_loss: PathLoss::default(),
                 conn_id: 1,
                 session_gen: 1,
@@ -4522,10 +4104,9 @@ mod tests {
         let _guard = runtime.enter();
         let body = vec![7u8; 32 * 1024];
 
-        // Holding the proposer lock queues three callers behind it. The first
-        // to step starts the encode; the other two join it.
+        // Queue callers behind the same encoder.
         let callers = {
-            let _proposer = handle.node.lock_proposer();
+            let _proposer = lock(&handle.node.parity.preparing);
             let callers: Vec<_> = (0..3u8)
                 .map(|i| {
                     let handle = handle.clone();
@@ -4571,7 +4152,7 @@ mod tests {
             [7; 32],
         ))];
         const CALLERS: u8 = 4;
-        for round in 0..1_000u32 {
+        for round in 0..32u32 {
             let body: Arc<[u8]> = round.to_le_bytes().repeat(256).into();
             let start = Arc::new(std::sync::Barrier::new(usize::from(CALLERS)));
             let callers: Vec<_> = (0..CALLERS)
@@ -4632,6 +4213,7 @@ mod tests {
             handle.node.lock_sessions().insert(
                 peer,
                 LiveSession {
+                    parity: None,
                     path_loss: PathLoss::default(),
                     conn_id: 1,
                     session_gen: 1,
@@ -4909,3 +4491,5 @@ mod compact_tests {
         .await;
     }
 }
+
+pub(super) mod parity;

@@ -8,7 +8,8 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 use tower::{Service, ServiceExt};
-use zakura_chain::{block, parameters::Network};
+use zakura_chain::{block, parameters::Network, transaction::UnminedTx};
+use zakura_consensus::stream_verify::{BlockStreamSession, StreamBlockCoding, StreamBlockVerifier};
 use zakura_node_services::{
     block_memory::{BlockHandle, DecodedBlockPool, OwnedBlock},
     body_claims::SharedBodyClaims,
@@ -16,9 +17,10 @@ use zakura_node_services::{
 
 use zakura_network::zakura::{
     bpv1::{
-        classify_body_verification_class, BlockVerifierPort, Bpv1Ports, Bpv1Startup, HavePacing,
-        HeaderChainAdmissionAdapter, MemoryBodyStore, NodeId, PortFuture, VerifierVerdict, WorkId,
-        ZakuraBpv1Config, NODE_PROFILE, VERIFY_DEADLINE,
+        classify_body_verification_class, BlockStreamHandle, BlockVerifierPort, Bpv1Ports,
+        Bpv1Startup, Coding, HavePacing, HeaderChainAdmissionAdapter, MemoryBodyStore, NodeId,
+        PortFuture, Profile, VerifierVerdict, WorkId, ZakuraBpv1Config, NODE_PROFILE,
+        VERIFY_DEADLINE,
     },
     ZakuraHeaderSyncDriverStartup,
 };
@@ -52,6 +54,7 @@ const SUBMIT_TIMEOUT: Duration = VERIFY_DEADLINE;
 pub(crate) struct RouterBlockVerifierAdapter<V> {
     router: V,
     coordinator: Arc<SyncCoordinator>,
+    stream_verifier: Option<StreamBlockVerifier>,
 }
 
 impl<V> RouterBlockVerifierAdapter<V> {
@@ -59,7 +62,35 @@ impl<V> RouterBlockVerifierAdapter<V> {
         Self {
             router,
             coordinator,
+            stream_verifier: None,
         }
+    }
+
+    pub(crate) fn with_stream_verifier(mut self, stream_verifier: StreamBlockVerifier) -> Self {
+        self.stream_verifier = Some(stream_verifier);
+        self
+    }
+}
+
+struct ConsensusStreamHandle {
+    session: BlockStreamSession,
+}
+
+impl BlockStreamHandle for ConsensusStreamHandle {
+    fn schedule_parse(&self, job: Box<dyn FnOnce() + Send>) {
+        self.session.schedule_parse(job);
+    }
+
+    fn push_recovered(&self, transactions: Vec<UnminedTx>) {
+        self.session.push_recovered(transactions);
+    }
+
+    fn publish_partial(&self) -> PortFuture<'_, ()> {
+        Box::pin(self.session.publish_partial())
+    }
+
+    fn abort(&self) {
+        self.session.abort();
     }
 }
 
@@ -110,6 +141,32 @@ where
             });
             verdict
         })
+    }
+
+    fn start_stream(
+        &self,
+        profile: Profile,
+        block_id: block::Hash,
+        header_bytes: Vec<u8>,
+        coinbase_bytes: Vec<u8>,
+        coding: Coding,
+    ) -> Option<Arc<dyn BlockStreamHandle>> {
+        let verifier = self.stream_verifier.as_ref()?;
+        let body_bytes = usize::try_from(coding.body_bytes).ok()?;
+        let session = verifier.start_block(
+            block_id,
+            header_bytes,
+            coinbase_bytes,
+            StreamBlockCoding {
+                stripes: coding.stripes as usize,
+                k: coding.k as usize,
+                part_bytes: coding.part_bytes as usize,
+                body_bytes,
+                tx_count: coding.tx_count as usize,
+                max_block_bytes: profile.max_block_bytes,
+            },
+        )?;
+        Some(Arc::new(ConsensusStreamHandle { session }))
     }
 }
 

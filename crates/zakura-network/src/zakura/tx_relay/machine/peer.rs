@@ -15,8 +15,8 @@ use zakura_rt::collections::{HashMap, HashSet};
 #[cfg(doc)]
 use super::MAX_SERVES;
 use super::{
-    CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, HAVE_CREDIT, INITIAL_WINDOW,
-    KNOWN_CAP, MAX_OUTSTANDING_BYTES, MIN_RATE, SENDER_ALLOWANCE,
+    wanted::Chance, CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, HAVE_CREDIT,
+    INITIAL_WINDOW, KNOWN_CAP, MAX_OUTSTANDING_BYTES, MIN_RATE, SENDER_ALLOWANCE,
 };
 
 /// What the peer said in its `Hello`.
@@ -44,8 +44,8 @@ pub(crate) struct Pending {
 pub(crate) struct Reserving {
     /// The id's pending entry.
     pub(crate) pending: Pending,
-    /// The backoff whose probe this call is, if it is one.
-    pub(crate) probe: Option<u64>,
+    /// The chance it was made with, if the pool was full.
+    pub(crate) chance: Option<Chance>,
     /// Names the call.
     pub(crate) call: CallId,
 }
@@ -75,6 +75,8 @@ pub(crate) struct Request {
     /// was out, and so skipped its advert. If the peer then answers
     /// `NotFound`, the advert's delay counts from here.
     pub(crate) admission_seen: Option<Time>,
+    /// The pool reported that a block mined this outstanding transaction.
+    pub(crate) mined: bool,
 }
 
 /// One peer's session.
@@ -256,6 +258,24 @@ impl PeerState {
             || self.submissions.contains(id)
     }
 
+    /// Apply a mined run to the entries this peer holds. Keep information
+    /// learned after the removal, just as in the single-change path.
+    pub(super) fn forget_mined(&mut self, run: &super::feed::MinedRun) {
+        self.announced
+            .retain(|id, at| run.ids.get(id).is_none_or(|seq| *at >= *seq));
+        for (id, request) in &mut self.requests {
+            if run.ids.contains_key(id) {
+                request.mined = true;
+                request.admission_seen = None;
+            }
+        }
+        self.known
+            .retain(|short, at| run.shorts.get(short).is_none_or(|seq| at >= *seq));
+        self.parked
+            .retain(|short, _| !run.shorts.contains_key(short));
+        self.held.retain(|id| !run.ids.contains_key(id));
+    }
+
     /// `id`, with short id `short`, left the pool at change-log position
     /// `seq`. What this session learned about it before then goes. What it
     /// learned later stays. A re-admission is a new one, so an outstanding
@@ -351,6 +371,7 @@ impl PeerState {
                 reservation: Some(reservation),
                 gives_up_at: None,
                 admission_seen: None,
+                mined: false,
             },
         );
         let outstanding: u64 = self
@@ -791,6 +812,16 @@ impl Known {
     #[cfg(any(test, zakura_sim))]
     pub(crate) fn len(&self) -> usize {
         self.by_short.len()
+    }
+
+    fn retain(&mut self, keep: impl Fn(&u64, u64) -> bool) {
+        self.by_short.retain(|short, (position, at)| {
+            if keep(short, *at) {
+                return true;
+            }
+            self.order.remove(position);
+            false
+        });
     }
 
     /// Forgets `short`.

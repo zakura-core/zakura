@@ -369,6 +369,22 @@ impl ReactorState {
         }
     }
 
+    /// Record that `peer`'s session refused `target` for a locator that held
+    /// the finalized anchor. See [`PeerSchedule::refuted_target`].
+    pub(super) fn refute_target(&mut self, peer: &ZakuraPeerId, target: block::Hash) {
+        if let Some(schedule) = self.peers.get_mut(peer) {
+            schedule.refuted_target = Some(target);
+        }
+    }
+
+    /// Whether `peer`'s session refused `target`. See
+    /// [`PeerSchedule::refuted_target`].
+    pub(super) fn is_refuted(&self, peer: &ZakuraPeerId, target: block::Hash) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|schedule| schedule.refuted_target == Some(target))
+    }
+
     /// Forget `key`'s read, which IO refused for lack of locator capacity, and
     /// keep the peer's offer for a later pass.
     pub(super) fn refuse_locator(&mut self, key: &LocatorKey) {
@@ -1164,6 +1180,22 @@ pub(super) struct PeerSchedule {
     /// stall, or repair preemption also keeps its offer until the blocker clears.
     /// Failed locator reads, sends, and ordinary attempts remain spent.
     pub(super) status_spent: bool,
+    /// The latest target that this session refused with `NoLocatorIntersection`
+    /// for an `Open` whose locator held this node's finalized anchor. Ordinary
+    /// discovery skips the target for the rest of the session.
+    ///
+    /// The refusal proves that the anchor is not an ancestor of the target. A
+    /// target's hash fixes its ancestry, and finality only advances, so no
+    /// later locator can meet the target's path. A later `Status` for the same
+    /// target with another work anchor or other limits changes neither fact.
+    /// A peer that sends a false refusal only stops this node from fetching
+    /// the target from that peer.
+    ///
+    /// One target bounds the record. A peer stuck on one tip is refused once.
+    /// A forked peer whose tip advances is refused once per new tip, and a peer
+    /// that returns to an older refused tip is refused once more. A new session
+    /// starts without a record, like the rest of this schedule.
+    pub(super) refuted_target: Option<block::Hash>,
     /// Consecutive requests this peer's sessions answered with nothing usable,
     /// since it last supplied usable work. See [`ReactorState::departed_strikes`].
     pub(super) unproductive_requests: u32,

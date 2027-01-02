@@ -1065,12 +1065,12 @@ async fn explicit_outcomes_are_nonpunitive_and_reschedule_after_status_refresh()
     };
 
     // `HistoryPruned` pauses or downgrades the peer instead; the
-    // `aux_fallback` tests cover it.
+    // `aux_fallback` tests cover it. `NoLocatorIntersection` can refute the
+    // target for the session; the refusal tests below cover it.
     for outcome in [
         HeadersOutcomeCode::TargetNotRetained,
         HeadersOutcomeCode::TargetNotSelected,
         HeadersOutcomeCode::SubscriptionSuperseded,
-        HeadersOutcomeCode::NoLocatorIntersection,
     ] {
         handle
             .send(Event::Status {
@@ -1130,6 +1130,236 @@ async fn explicit_outcomes_are_nonpunitive_and_reschedule_after_status_refresh()
 
     shutdown.cancel();
     task.await.expect("the reactor exits cleanly");
+}
+
+/// A reactor whose selected tip is its finalized anchor, with `peer()`
+/// connected on session 0. Returns the reactor, its actions, the session's
+/// outbound frames, and the anchor.
+fn refusal_fixture() -> (
+    HeaderSyncReactor,
+    mpsc::Receiver<HeaderPortOperation>,
+    crate::zakura::FramedRecv,
+    zakura_header_chain::Frontier,
+) {
+    let mut startup = startup(CancellationToken::new());
+    let anchor = zakura_header_chain::Frontier::new(startup.anchor.0, startup.anchor.1);
+    let (_snapshots_tx, snapshots_rx) = watch::channel(Some(committed_snapshot(anchor)));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let (_handle, actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the refusal fixture starts");
+    let (send, mut outbound) = framed_channel(16);
+    reactor.handle_peer_connected(PeerSession::from_parts(
+        peer(),
+        send,
+        CancellationToken::new(),
+    ));
+    outbound.try_recv().expect("the initial status is sent");
+    (reactor, actions, outbound, anchor)
+}
+
+/// A `Status` above `anchor` that advertises `tip`.
+fn tip_status(anchor: zakura_header_chain::Frontier, tip: block::Hash) -> Status {
+    Status {
+        work_anchor_height: anchor.height,
+        work_anchor_hash: anchor.hash,
+        selected_tip_height: block::Height(2),
+        selected_tip_hash: tip,
+        suffix_cumulative_work: zakura_chain::work::difficulty::U256::from(2_u8),
+        oldest_retained_height: anchor.height,
+        max_headers_per_response: 1,
+        max_subscriptions: 1,
+        max_message_bytes: 2_000_000,
+        tree_aux_schema_mask: 0,
+    }
+}
+
+/// Deliver `status` from `peer()`'s session `session_id`. Return the `Open`
+/// that the reactor sends with `locator`, or `None` when it stages nothing.
+fn offer(
+    reactor: &mut HeaderSyncReactor,
+    actions: &mut mpsc::Receiver<HeaderPortOperation>,
+    outbound: &mut crate::zakura::FramedRecv,
+    session_id: u64,
+    status: Status,
+    locator: &zakura_header_chain::HeaderLocator,
+) -> Option<v9::SubscribeHeaders> {
+    let target = status.selected_tip_hash;
+    reactor.handle_event(Event::Status {
+        peer: peer(),
+        session_id,
+        status,
+    });
+    let scope = match actions.try_recv() {
+        Ok(HeaderPortOperation::QueryHeaderLocator {
+            target_tip_hash,
+            scope,
+            ..
+        }) if target_tip_hash == target => scope,
+        Ok(other) => panic!("expected a locator query for the target, got {other:?}"),
+        Err(_) => {
+            assert!(
+                outbound.try_recv().is_err(),
+                "an unstaged status sends nothing"
+            );
+            return None;
+        }
+    };
+    reactor.handle_event(Event::HeaderLocatorReady {
+        peer: peer(),
+        session_id,
+        target_tip_hash: target,
+        scope,
+        locator: Some(locator.clone()),
+    });
+    Some(update(
+        outbound.try_recv().expect("the locator starts an `Open`"),
+    ))
+}
+
+/// End `open` on `peer()`'s session `session_id` with `NoLocatorIntersection`.
+fn refuse(reactor: &mut HeaderSyncReactor, session_id: u64, open: &v9::SubscribeHeaders) {
+    reactor.deliver_outcome(
+        peer(),
+        session_id,
+        HeadersOutcome {
+            subscription_id: open.subscription_id,
+            initial_target_tip_hash: open.initial_target_tip_hash,
+            outcome: HeadersOutcomeCode::NoLocatorIntersection,
+        },
+    );
+}
+
+/// `NoLocatorIntersection` for a locator that held the finalized anchor proves
+/// that the anchor is not an ancestor of the target. The session never opens
+/// that target again, whatever work anchor or limits a later `Status` carries,
+/// and the refusal costs no strike. Another target from the peer still opens.
+#[test]
+fn a_refusal_of_the_finalized_anchor_refutes_the_target_for_the_session() {
+    let (mut reactor, mut actions, mut outbound, anchor) = refusal_fixture();
+    let with_anchor = zakura_header_chain::HeaderLocator::for_continuation(anchor);
+    let (refuted, next) = (block::Hash([0x42; 32]), block::Hash([0x43; 32]));
+    let open = offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, refuted),
+        &with_anchor,
+    )
+    .expect("the first status opens its target");
+    refuse(&mut reactor, 0, &open);
+
+    let mut readvertised = tip_status(anchor, refuted);
+    readvertised.work_anchor_hash = block::Hash([0x24; 32]);
+    readvertised.max_headers_per_response = 2;
+    for status in [tip_status(anchor, refuted), readvertised] {
+        assert!(
+            offer(
+                &mut reactor,
+                &mut actions,
+                &mut outbound,
+                0,
+                status,
+                &with_anchor
+            )
+            .is_none(),
+            "the session never opens a refuted target again"
+        );
+    }
+    assert_eq!(reactor.state.peers[&peer()].unproductive_requests, 0);
+
+    let open = offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, next),
+        &with_anchor,
+    )
+    .expect("a new target from the same peer opens");
+    // The record holds one target, so refusing the new one forgets the old one.
+    refuse(&mut reactor, 0, &open);
+    assert!(offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, refuted),
+        &with_anchor
+    )
+    .is_some());
+}
+
+/// A locator without the finalized anchor proves nothing about it, so its
+/// `NoLocatorIntersection` leaves the target open to the next `Status`.
+#[test]
+fn a_refusal_without_the_finalized_anchor_refutes_nothing() {
+    let (mut reactor, mut actions, mut outbound, anchor) = refusal_fixture();
+    let target = block::Hash([0x42; 32]);
+    let without_anchor = zakura_header_chain::HeaderLocator::for_continuation(
+        zakura_header_chain::Frontier::new(block::Height(1), block::Hash([0x41; 32])),
+    );
+    let open = offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, target),
+        &without_anchor,
+    )
+    .expect("the first status opens its target");
+    refuse(&mut reactor, 0, &open);
+    assert!(offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, target),
+        &without_anchor
+    )
+    .is_some());
+}
+
+/// A refused target belongs to the session that refused it, so the peer's
+/// next session opens it again.
+#[test]
+fn a_new_session_starts_without_refuted_targets() {
+    let (mut reactor, mut actions, mut outbound, anchor) = refusal_fixture();
+    let with_anchor = zakura_header_chain::HeaderLocator::for_continuation(anchor);
+    let target = block::Hash([0x42; 32]);
+    let open = offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        0,
+        tip_status(anchor, target),
+        &with_anchor,
+    )
+    .expect("the first status opens its target");
+    refuse(&mut reactor, 0, &open);
+
+    reactor.handle_event(Event::PeerDisconnected {
+        peer: peer(),
+        session_id: 0,
+        reason: "test",
+    });
+    let (send, mut outbound) = framed_channel(16);
+    reactor.handle_peer_connected(PeerSession::from_parts_with_session_id(
+        peer(),
+        1,
+        send,
+        CancellationToken::new(),
+    ));
+    outbound.try_recv().expect("the initial status is sent");
+    assert!(offer(
+        &mut reactor,
+        &mut actions,
+        &mut outbound,
+        1,
+        tip_status(anchor, target),
+        &with_anchor
+    )
+    .is_some());
 }
 
 /// A peer that reorganizes ends its subscription with

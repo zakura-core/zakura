@@ -1378,7 +1378,8 @@ impl HeaderSyncReactor {
                     ),
                 ),
                 eligible: target.is_discovery_eligible(local)
-                    && self.negotiated_response_limits(&target.status).1 != 0,
+                    && self.negotiated_response_limits(&target.status).1 != 0
+                    && !self.state.is_refuted(&peer, target_tip_hash),
                 work: self
                     .peer_work_queue
                     .active(&peer)
@@ -2145,6 +2146,20 @@ impl HeaderSyncReactor {
             )
             .increment(1);
         } else {
+            // `NoLocatorIntersection` answers only an `Open`, before any page,
+            // so `sent_locator` is the `Open`'s locator. When it held the
+            // finalized anchor, no later locator can meet the target's path.
+            let anchor = active.target.scope.branch.anchor_hash;
+            if ended.outcome == HeadersOutcomeCode::NoLocatorIntersection
+                && active
+                    .sent_locator
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.hash == anchor)
+            {
+                self.state
+                    .refute_target(&peer, active.target.status.selected_tip_hash);
+            }
             self.retire_peer_work(&peer, terminal_outcome);
             metrics::counter!(
                 "sync.header.target.outcome",

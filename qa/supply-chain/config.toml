@@ -506,114 +506,114 @@ version = "0.52.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.zakura-address]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bellman]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bls12-381]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-equihash]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-gadgets]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-poseidon]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-proofs]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-hinoki]]
-version = "0.7.1"
+version = "0.8.0"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 uses Hinoki for NU9 proofs. This exact-version exemption is pending direct review."
+notes = "Common 8.0.0-alpha.14 uses Hinoki for NU9 proofs. This exact-version exemption is pending direct review."
 
 [[exemptions.zakura-jubjub]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-note-encryption]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard-legacy]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pairing]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pasta-curves]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-primitives]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-protocol]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-recovery-primitives]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-reddsa]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-redjubjub]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sapling-crypto]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sinsemilla]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-transparent]]
-version = "8.0.0-alpha.12"
+version = "8.0.0-alpha.14"
 criteria = "safe-to-deploy"
-notes = "Common 8.0.0-alpha.12 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common 8.0.0-alpha.14 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
 version = "0.0.5"
